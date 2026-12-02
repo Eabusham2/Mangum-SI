@@ -1,4 +1,5 @@
 """Actual WAV and ledger boundaries; synthetic original-region arithmetic only."""
+from contextlib import nullcontext
 from hashlib import sha256
 from inspect import unwrap
 from threading import RLock
@@ -68,7 +69,8 @@ def test_connected_audio_chat_accepts_one_typed_real_source_and_retry_does_not_d
     def admit(cue, digest, *, cancelled):
         assert digest == audio["inputSha256"] and not cancelled()
         cues["owned"] = cue.clone()
-        return regional
+        return tuple({"regionId": row["regionId"], "assembly_id": row["assemblyId"],
+            "sourceParentId": f"source-{i}", "novelty": .5} for i, row in enumerate(regional))
     brain.memory._learn_admitted_chat_audio = admit
     brain.memory._accepted_chat_audio_cue = lambda rows, digest: cues["owned"] if rows == regional and digest == audio["inputSha256"] else None
     brain.memory.vector_for_text = lambda *_: pytest.fail("raw audio cannot learn or condition a fabricated text input")
@@ -94,12 +96,12 @@ def test_connected_audio_chat_accepts_one_typed_real_source_and_retry_does_not_d
     assert accepted[0] == accepted[1] and len(commits) == 1 and len(calls) == 6
 
 
-def test_retained_audio_cue_reads_the_original_packed_regional_associations(connected_app):
+def test_retained_audio_cue_reads_the_original_packed_regional_associations():
     from omni_core.mini_connected_memory import MiniConnectedMemory
 
-    _rpc, brain, _commits, _learned, _stores = connected_app
     memory = MiniConnectedMemory.__new__(MiniConnectedMemory)
-    memory._require, memory._dimensions, memory._policy = lambda: None, (4, 4), brain.resource_policy
+    memory._require, memory._dimensions = lambda: None, (4, 4)
+    memory._policy = SimpleNamespace(reserve_ram=lambda *_: nullcontext())
     memory._members = []
     digest = "c" * 64
     local = sha256(("assembly:" + sha256(("sensory:audio-conversation:native-audio:" + digest).encode()).hexdigest()).encode()).hexdigest()[:24]
@@ -110,13 +112,15 @@ def test_retained_audio_cue_reads_the_original_packed_regional_associations(conn
             signatures.append((fingerprint, kind, source, source_label, importance))
             current.assembly_by_id[local] = {"kind": kind, "source": source}
             current.assembly_vectors[local] = part.clone()
-            return {"assembly_id": local, "assemblies_created": 1}
+            return {"assembly_id": local, "assemblies_created": 1, "novelty": .6}
         owner.learn_vector = learn
-        memory._members.append(SimpleNamespace(memory=owner, identity=SimpleNamespace(region_id=f"mini-region-{i}"),
-            config=SimpleNamespace(vsa_dim=4)))
+        memory._members.append(SimpleNamespace(memory=owner,
+            identity=SimpleNamespace(region_id=f"mini-region-{i}", parent_id=f"source-{i}"), config=SimpleNamespace(vsa_dim=4)))
     cue = torch.tensor([.5, -.5, 0., .25, .5, -.25, .5, .5])
-    rows = memory._learn_admitted_chat_audio(cue, digest)
+    effects = memory._learn_admitted_chat_audio(cue, digest)
     assert signatures == [("native-audio:" + digest, "audio-conversation", "conversation-audio", "microphone", .7)] * 2
+    assert tuple((row["sourceParentId"], row["novelty"]) for row in effects) == (("source-0", .6), ("source-1", .6))
+    rows = [{"regionId": row["regionId"], "assemblyId": row["assembly_id"]} for row in effects]
     assert torch.equal(memory._accepted_chat_audio_cue(rows, digest), cue)
     with pytest.raises(ValueError, match="different regional owner"):
         memory._accepted_chat_audio_cue(rows[::-1], digest)

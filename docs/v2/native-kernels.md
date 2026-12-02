@@ -432,11 +432,49 @@ resource reservation bounds the number of live forwards; sampling and action
 handling still consume results in owner order. Shared device queues still
 finish their fixed group before starting another.
 
-Basic keeps Best Work forwards on the original, serial brain owner. With
-Acceleration on, a forward can use an already-measured CPU worker plan for an
-eligible packed projection. It does not tune during Best Work, change the
-selected device, or share the branch's cache or random state. A cold, stale,
-or unaffordable plan leaves the original projection in charge.
+Basic can try overlapping CPU branches when Acceleration is on, including
+full uncached forwards, cached decoding, and ordinary grown experts. Cached
+prefill that would publish rotary controls stays serial; ordinary uncached
+local phase calculations need no new control publication. The original owner
+thread still performs every packed read and rotary
+control check. Branches overlap only their private tensor and cache work, with
+separate invocation and fast-weight state. Connected Basic uses the same
+broker for each original region's condition and recall; those reads remain
+on the issuing host, while the source graph and regional activity are checked
+before delivery. The whole-wave gate compares their
+outputs, retained activity, and RNG to serial execution and selects overlap
+only after a complete timing win. It never changes the selected device or
+grants access to another brain.
+
+Cached prefill needing new rotary controls, active learning, optional
+accelerator placement, and unsupported controls retain the original serial
+path. That path can still reuse an already-measured CPU projection worker plan.
+The source wiring is not a measured claim of Basic whole-branch speedup.
+
+## Ultra typed Best Work waves
+
+Solo and connected Ultra CPU branches, and eligible native MPS branches, can
+enter the same whole-wave comparison gate. The
+proof includes all portable cortical activity and the uncommitted result
+candidate, not only output tensors. Source identities, retained pages,
+invocation state, sampling RNG, and complete round costs remain part of the
+comparison. Connected recall uses independently owned disposable readouts of
+the same original sources. Held working context is frozen through a read-only
+capsule for each private frame and result, never handed over as publication
+authority. A rejected or slower candidate retains serial execution.
+
+MPS uses fixed RCC-admitted cohorts: native scopes enter in order, every lane
+drains before any scope can leave, and scopes exit in reverse order. Stop
+releases waiting lanes; uncertain entry, drain, or retirement retains the
+native cleanup owner instead of retrying decoding or restoring misleading
+mode flags. Owned readback and real allocator/transfer observations remain
+required. App/world callback escapes are not allowed inside a cohort.
+
+This does not enable native whole-brain CUDA placement where Ultra's runtime
+does not support it. Unsupported configurations retain their original
+scheduling and eligible projection kernels on the selected device; nothing
+moves a brain to CPU or changes learning. No hardware or whole-brain speed
+result is claimed by the source wiring.
 
 ## Ultra floating-rate grouped decoding
 

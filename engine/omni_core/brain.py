@@ -534,7 +534,11 @@ class AdaptiveBrain:
         shared_parent_policy = ((_ultra_connected_plan if _ultra_connected_plan is not None else _ultra_restore_plan).constructor_policy(
             self.brain_id, self.storage_path, config) if ultra_native and _loading_checkpoint else None)
         primary_kv = getattr(self, "_mini_primary_kv_owner", None)
-        if mini_native and primary_kv is not None:
+        build_training_spill = getattr(self, "_mini_build_training_spill_owner", None)
+        if mini_native and build_training_spill is not None:
+            build_training_spill.require_current()
+            shared_parent_policy = build_training_spill.payer
+        elif mini_native and primary_kv is not None:
             shared_parent_policy = primary_kv.payer
         elif basic_connected:
             shared_parent_policy = _basic_connected_plan.constructor_policy(self, config)
@@ -1378,10 +1382,14 @@ class AdaptiveBrain:
         if budget is None or not budget["enabled"] or not budget["capacityMeasured"]:
             raise NeuralStateResourcePause("regional route awaits its measured enabled allocation", {"paused": True, "deviceBudget": budget})
 
-    def _regional_consumer(self):
+    def _regional_consumer(self, *, attach=True):
         from .regional_execution import RegionalExecutionConsumer, bind_regional_blocks
         from .model import DecoderBlock
         consumer = getattr(self, "_regional_execution", None)
+        if consumer is not None and not attach:
+            return consumer
+        regions = (("decoder." + name, module) for name, module in self.decoder.named_modules()
+                   if isinstance(module, DecoderBlock))
         if consumer is None:
             consumer = RegionalExecutionConsumer(owner_id=self.brain_id,
                 settings=lambda: copy.deepcopy((self.config.device_resource_settings or {}).get("regionalExecution",
@@ -1394,11 +1402,14 @@ class AdaptiveBrain:
                 training=lambda module: module.training or torch.is_grad_enabled(),
                 cancelled=lambda: bool(callable(getattr(self.working_attention_pager, "_cancelled", None)) and self.working_attention_pager._cancelled()),
                 validate_route=self._regional_validate_route)
+            if not attach:
+                consumer.register(regions)
+                return consumer
             self._regional_execution = consumer
             self.core_pager.regional_device_budget_provider = self._regional_packed_limits
         if self.resource_policy.device_resources is not None:
             self.resource_policy.device_resources.regional_execution_provider = consumer.status
-        bind_regional_blocks(consumer, (("decoder." + name, module) for name, module in self.decoder.named_modules() if isinstance(module, DecoderBlock)))
+        bind_regional_blocks(consumer, regions)
         self.core_pager.regional_execution_epoch = consumer.status()["epoch"]
         return consumer
 
@@ -1406,6 +1417,10 @@ class AdaptiveBrain:
         return self._regional_consumer().prepare(start=start, count=count, topology=topology)
 
     def regional_execution_status(self):
+        if getattr(self, "_cooperative_standard_owner", False) and getattr(self, "_regional_execution", None) is None:
+            # A cold status read must not install a competing routing callback
+            # and disqualify the stock, already-qualified Metal decode route.
+            return self._regional_consumer(attach=False).status()
         return self._regional_consumer().status()
 
     def regional_execution_activate(self, reviewed):
@@ -4086,6 +4101,7 @@ class AdaptiveBrain:
     def learn_tool_route_experience(
         self, *, utterance: str, tool_id: str, action: str,
         outcome: str, source: str, event_id: str = "",
+        turn_id: str = "",
         arguments: Optional[Mapping[str, Any]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
@@ -4096,13 +4112,20 @@ class AdaptiveBrain:
         self-generated text and generic ingest payloads never create targets.
         The host must bind these fields to its actual invocation receipt.
         """
-        from .unlearning_fence import reject_source
-        reject_source(self, logical_ids=("action:" + event_id,), hashes=(hashlib.sha256(utterance.encode("utf-8")).hexdigest(),))
         if (source != "host-tool-outcome" or outcome != "success"
                 or self.config.origin_kind != "ground-up"
                 or not hasattr(self.decoder, "tool_route_head")):
             return {"processed": False, "applied": False, "duplicate": False,
                     "ready": False, "steps": 0, "reason": "not-positive-host-evidence"}
+        from .unlearning_action_result import AutomaticActionResultRefused, admit_tool_route_source
+        try:
+            require_route_source = admit_tool_route_source(self, event_id=event_id, turn_id=turn_id,
+                utterance=utterance, tool_id=tool_id, action=action,
+                arguments=dict(arguments) if isinstance(arguments, Mapping) else None,
+                cancelled=cancel_check)
+        except AutomaticActionResultRefused:
+            return {"processed": False, "applied": False, "duplicate": False,
+                    "ready": False, "steps": 0, "reason": "forgetting-source-refused"}
         head = self.decoder.tool_route_head
         event_key = None
         if event_id:
@@ -4149,6 +4172,7 @@ class AdaptiveBrain:
             raise
         before_steps = self.counters["training_steps"]
         try:
+            require_route_source()
             result = self._train_tool_route_head(
                 [{"utterance": utterance, "toolId": tool_id, "action": action}],
                 maximum_steps=12, online=True,
@@ -4274,6 +4298,7 @@ class AdaptiveBrain:
                             with basic_control_counters(argument_head) if basic_tools else nullcontext():
                                 argument_head.grounded_route_updates[full_index].add_(1)
                         argument_training["fullArguments"] = full_training
+            require_route_source()
             if event_key is not None:
                 from .basic_brain_controls import basic_record_tool_experience
                 if not basic_record_tool_experience(head, event_key):
@@ -10965,7 +10990,15 @@ class AdaptiveBrain:
         assembly_id: str = "",
         source: str = "experience",
         salience: float = 0.5,
+        _regional_scope: Optional[Dict[str, Any]] = None,
     ) -> None:
+        if getattr(self, "_mini_connected_working_origin_ids", None) is not None:
+            from .mini_connected_resident_conditioning import require_scoped_resident_sources
+
+            require_scoped_resident_sources(self)
+        if _regional_scope is not None and (type(_regional_scope) is not dict
+                or _regional_scope.get("sourceGraphId") not in getattr(self, "_mini_connected_working_origin_ids", ())):
+            raise ValueError("Connected Mini recurring activity must belong to its original regional working owner")
         vector = idea.detach().cpu().reshape(-1)
         timestamp = _iso_now()
         salience = max(0.0, min(1.0, float(salience)))
@@ -10987,7 +11020,7 @@ class AdaptiveBrain:
                 and similarity >= self.memory_lifecycle.EPISODE_MERGE_COSINE
             )
 
-        if assembly_key:
+        if assembly_key and _regional_scope is None:
             preview = self.paged_working_memory.peek_hot(
                 hot_assembly_ids=(assembly_key,),
                 unfinished_ids=(),
@@ -11021,7 +11054,9 @@ class AdaptiveBrain:
             )
         for index, existing in enumerate(self.working_memory):
             item = self.workspace_items[index]
-            if not near_identical(existing, vector):
+            # A newly observed full-span cue must not overwrite the private
+            # coordinates of an inherited resident working row.
+            if item.get("connectedMiniWorkingScope") != _regional_scope or not near_identical(existing, vector):
                 continue
             self.working_memory[index] = (
                 existing.float() * 0.72 + vector.float() * 0.28
@@ -11056,6 +11091,7 @@ class AdaptiveBrain:
                 "enteredAt": str(restored_item.get("enteredAt", ""))
                 or timestamp,
                 "lastActiveAt": timestamp,
+                **({"connectedMiniWorkingScope": dict(_regional_scope)} if _regional_scope is not None else {}),
             }
         )
         resident_limit = max(
@@ -11089,6 +11125,10 @@ class AdaptiveBrain:
             )
             cold_vector = self.working_memory.pop(eviction)
             cold_item = self.workspace_items.pop(eviction)
+            if "connectedMiniWorkingScope" in cold_item:
+                # The immutable source archive still carries the exact scope.
+                # Once evicted this is an ordinary cold working-page copy.
+                cold_item = {key: value for key, value in cold_item.items() if key != "connectedMiniWorkingScope"}
             self.paged_working_memory.append(cold_vector, cold_item)
             cold_capacity = max(
                 0, self.config.working_memory_slots - resident_limit
@@ -11183,24 +11223,25 @@ class AdaptiveBrain:
 
         if not self.working_memory:
             return None
-        recent = torch.stack(self.working_memory).to(
-            self.device, dtype=torch.float32
+        from .mini_connected_resident_conditioning import (
+            WORKING_SCOPE, require_scoped_resident_sources, resident_working_vector, scoped_resident_working_vector,
         )
-        salience = torch.tensor(
-            [
-                max(0.01, float(item.get("salience", 0.5)))
-                * (1.0 + 0.1 * math.log1p(int(item.get("rehearsals", 1))))
-                for item in self.workspace_items
-            ],
-            dtype=torch.float32,
-            device=self.device,
-        )
-        recency = torch.linspace(
-            0.55, 1.0, recent.shape[0], device=self.device
-        )
-        weights = salience * recency
-        weights = weights / weights.sum()
-        return torch.tanh((recent * weights[:, None]).sum(dim=0, keepdim=True))
+
+        scoped = any(WORKING_SCOPE in item for item in self.workspace_items)
+        if scoped or getattr(self, "_mini_connected_working_origin_ids", None) is not None:
+            require_scoped_resident_sources(self)
+        if scoped:
+            from .mini_connected_decoder import MiniConnectedDecoder
+
+            if type(self.decoder) is not MiniConnectedDecoder or self.device.type != "cpu":
+                raise ValueError("Inherited resident scopes require their original Connected Mini CPU controller")
+            width, count = self.config.idea_dim, len(self.working_memory)
+            with self.resource_policy.reserve_ram(65536 + 16 * width * (count + 1) + 1024 * count,
+                    "Connected Mini original region resident conditioning"):
+                result = scoped_resident_working_vector(self.working_memory, self.workspace_items, tuple(self.decoder.widths))
+                require_scoped_resident_sources(self)
+                return result
+        return resident_working_vector(self.working_memory, self.workspace_items, self.device)
 
     def _working_memory_vector(self) -> Optional[torch.Tensor]:
         if self.config.memory_injection != "working-memory":
@@ -11326,12 +11367,32 @@ class AdaptiveBrain:
 
         activity = self._recent_token_activity()
         before = len(self.recent_token_context)
+        scoped = None
+        unscoped_pins, scoped_pins = set(), set()
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_connected_lifecycle_runtime import regional_lifecycles_for_dialogue
+
+            scoped = regional_lifecycles_for_dialogue(self, activity)
+            for record in self.pending_chat_slow_learning:
+                if not record.get("afterimageId"):
+                    continue
+                if "inheritedReplay" in record:
+                    from .mini_connected_replay_afterimage import inherited_replay_afterimage_pin
+
+                    pin = inherited_replay_afterimage_pin(record, self._mini_connected_cortex._descriptor)
+                    if pin is not None:
+                        scoped_pins.add(pin)
+                else:
+                    unscoped_pins.add(str(record["afterimageId"]))
+        else:
+            unscoped_pins = {str(record["afterimageId"]) for record in self.pending_chat_slow_learning if record.get("afterimageId")}
         self.recent_token_context = activity.cool(
             self.recent_token_context,
             self.memory_lifecycle.afterimage_items,
             self.memory_lifecycle.cycle,
-            protected_episode_ids={str(record.get("afterimageId", ""))
-                for record in self.pending_chat_slow_learning if record.get("afterimageId")},
+            protected_episode_ids=unscoped_pins,
+            scoped_lifecycles=scoped,
+            protected_scoped_episode_ids=scoped_pins,
         )
         removed = before - len(self.recent_token_context)
         self.counters["context_token_evictions"] += removed
@@ -11372,10 +11433,19 @@ class AdaptiveBrain:
     ) -> Tuple[List[int], List[int]]:
         """Build a bounded prompt from explicit recent working context."""
 
+        def require_scoped_history():
+            if getattr(self, "_mini_connected_mount", None) is not None:
+                from .mini_connected_lifecycle_runtime import regional_lifecycles_for_dialogue
+
+                regional_lifecycles_for_dialogue(self, self._recent_token_activity())
+
+        require_scoped_history()
         capacity = max(3, int(self.config.max_seq_len))
         if temporary_user_inputs:
-            return prompt_with_temporary_user_inputs(self.tokenizer, human, temporary_user_inputs,
+            selected = prompt_with_temporary_user_inputs(self.tokenizer, human, temporary_user_inputs,
                 self.recent_token_context, capacity=capacity, policy=self.resource_policy)
+            require_scoped_history()
+            return selected
         human_payload = self.tokenizer.encode(human)
         current_budget = capacity - 3
         if len(human_payload) > current_budget:
@@ -11407,6 +11477,7 @@ class AdaptiveBrain:
             }
             while history and history[0] not in role_boundaries:
                 history = history[1:]
+        require_scoped_history()
         return [self.tokenizer.bos_id] + history + current, history
 
     def _fast_synapse_checksum(self) -> str:
@@ -14973,10 +15044,14 @@ class AdaptiveBrain:
             raise ValueError("feedback text cannot be empty")
         if direction not in {"up", "down"}:
             raise ValueError("feedback direction must be up or down")
+        from .unlearning_replay import admit_feedback_source
+        require_feedback_source = admit_feedback_source(self, text, clean, message_id=message_id, trace_id=trace_id,
+            cancelled=getattr(self, "_learning_cancel_check", None))
         from .standard_connected_learning import has_standard_learning_owners
         if has_standard_learning_owners(self.decoder):
             from .standard_regional_feedback import apply_delayed_feedback
-            return apply_delayed_feedback(self, clean, direction, trace_id=trace_id, message_id=message_id)
+            return apply_delayed_feedback(self, clean, direction, trace_id=trace_id, message_id=message_id,
+                require_feedback_source=require_feedback_source)
         sign = 1 if direction == "up" else -1
         cue = self.memory.vector_for_text(clean)
         recalled_vector, recalled = self.memory.recall_vector(
@@ -14986,6 +15061,7 @@ class AdaptiveBrain:
         idea = self._idea_model_vector(active_vector).detach()
         parameter_before = self.parameter_checksum()
         synapse_before = self.router.synapses.decoded_weight_checksum()
+        require_feedback_source()
         stdp = self.router.apply_feedback(idea, sign)
         slow_learning: Optional[Dict[str, float]] = None
         if direction == "up" and self.config.online_learning:
@@ -15047,6 +15123,7 @@ class AdaptiveBrain:
             "rewardModel": False,
             "rlhf": False,
         }
+        require_feedback_source()
         self.events.append("neural-feedback", record)
         self.save()
         return {
@@ -17949,6 +18026,11 @@ class AdaptiveBrain:
             experience.update(assemblies_created=sum(row["assemblies_created"] for row in learned),
                 preview=app_admissions is not None, memory_settling={"previouslyAdmittedAppObservation": True}
                 if app_admissions is not None else {})
+            if learned and getattr(self, "_mini_connected_regional_lifecycles", None):
+                from .mini_connected_lifecycle_runtime import settle_regional_text_admissions
+
+                settled = settle_regional_text_admissions(self, learned, experience, cancelled=stopped)
+                experience["memory_settling"] = {"regionalLifecyclesAdvanced": len(settled), "afterimageId": ""}
             if defer_slow_learning:
                 job = self._enqueue_chat_slow_learning(turn_id=turn_id, input_sha256=digest,
                     human_message_id=message["id"], experience=experience,
@@ -19037,6 +19119,10 @@ class AdaptiveBrain:
                     tool_observation_provider=None, chat_control_callback=None,
                     suspension_check=None, suspend_callback=None):
         """Continue a verified token frontier, never readmit/replay its input."""
+        if getattr(self, "_mini_connected_mount", None) is not None:
+            from .mini_connected_lifecycle_runtime import regional_lifecycles_for_dialogue
+
+            regional_lifecycles_for_dialogue(self, self._recent_token_activity())
         from .best_work_cleanup import retry_best_work_retirements
         retry_best_work_retirements(self)
         from .generation_cursor import NativeGenerationSuspended, NativeGenerationCursor

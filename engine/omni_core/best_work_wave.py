@@ -26,6 +26,17 @@ STAGES = ("admitted-complete-activity-forks", "complete-connected-decoder-wave",
     "joined-full-output-and-invocation-proof", "private-activity-release")
 
 
+def _wave_retirement_pending(error):
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if any(value is not None and (name.endswith("retirement_owner") or name.endswith("cleanup_error"))
+               for name, value in vars(error).items()):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
 def _serial(requests, cancelled, reason, *, forward_scope=None):
     for request in requests:
         if forward_scope is None:
@@ -56,6 +67,7 @@ class BestWorkWaveExecutor:
         self.closed = False
         self.lease = None
         self.proof = None
+        self.basic_attempted = False
 
     def close(self):
         if not self.closed:
@@ -76,6 +88,12 @@ class BestWorkWaveExecutor:
                 if value.proof_signature() != signature:
                     raise RuntimeError("Standard private wave activity changed during its exact proof")
                 return result
+        if type(value).__name__ in ("UltraGenerationActivity", "UltraGenerationActivityState"):
+            from .ultra_best_work_wave import UltraBestWorkOps
+            from .ultra_native_cortical_runtime import UltraGenerationActivity, UltraGenerationActivityState
+
+            if type(ops) is UltraBestWorkOps and type(value) in (UltraGenerationActivity, UltraGenerationActivityState):
+                return self._metadata(ops, ops.portable_activity_contract(value))
         if type(value) is dict: return {key: self._metadata(ops, item) for key, item in value.items()}
         if type(value) in (tuple, list): return [self._metadata(ops, item) for item in value]
         if value is None or type(value) in (str, bool, int, float): return value
@@ -86,8 +104,14 @@ class BestWorkWaveExecutor:
         for request in requests:
             if request.error is not None: raise request.error
             logits, cache, state = request.result
-            rows.append([ops._hash_tensor(logits), None if cache is None else ops.cache_sha(cache),
-                ops._hash_tensor(state), self._metadata(ops, request.invocation.metadata_view())])
+            row = [ops._hash_tensor(logits), None if cache is None else ops.cache_sha(cache),
+                ops._hash_tensor(state), self._metadata(ops, request.invocation.metadata_view())]
+            if type(ops).__name__ == "UltraBestWorkOps":
+                from .ultra_best_work_wave import UltraBestWorkOps
+
+                if type(ops) is UltraBestWorkOps:
+                    row.append(ops.result_contract(request))
+            rows.append(row)
         return digest(rows)
 
     @staticmethod
@@ -98,6 +122,13 @@ class BestWorkWaveExecutor:
     def _forks(self, ops, requests, lifetime):
         result = []
         for original in requests:
+            if type(ops).__name__ == "UltraBestWorkOps":
+                from .ultra_best_work_wave import UltraBestWorkOps
+
+                if type(ops) is UltraBestWorkOps:
+                    # Hold the canonical working source before copying any
+                    # activity, and release it only after all fork custody.
+                    lifetime.enter_context(ops.fork_source_scope(original))
             fork = ops._fork(original.cache, str(self.brain.device)) if original.cache is not None else CacheFork()
             lifetime.callback(fork.close)
             snapshot = original.invocation.snapshot()
@@ -239,59 +270,72 @@ class BestWorkWaveExecutor:
             return _serial(requests, self.cancelled, "acceleration-off")
         from .basic_generation import basic_generation_domain
         basic = basic_generation_domain(brain.decoder)
+        def serial(ready, reason):
+            if basic is None: return _serial(ready, self.cancelled, reason)
+            with basic_prefix_wave(brain, ready):
+                if flags is None or getattr(brain.resource_policy, "_cooperative_basic_projection_auto", False) is not True:
+                    return _serial(ready, self.cancelled, reason)
+                from .basic_measured_projection import warm_basic_best_work_scope
+                return _serial(ready, self.cancelled, reason,
+                    forward_scope=lambda request: warm_basic_best_work_scope(brain, basic, request, flags))
         if basic is not None:
             # Suspend may arrive after the round stages these ready requests.
             if flags is not None and flags.events[2].is_set():
                 return {"concurrency": "serial-deferred-for-suspension", "suspended": True,
                     "peakConcurrentTasks": 0, "candidateHostEffects": 0, "speedupVerified": False}
-            # Each branch keeps its actual independent cache/invocation/RNG.
-            # The shared Basic owner Sources are exclusive and host-issued;
-            # serializing forwards does not remove or cap search branches.
-            with basic_prefix_wave(brain, requests):
-                if flags is not None and getattr(brain.resource_policy, "_cooperative_basic_projection_auto", False) is True:
-                    from .basic_measured_projection import warm_basic_best_work_scope
-                    return _serial(requests, self.cancelled, "basic-original-owner-lane",
-                        forward_scope=lambda request: warm_basic_best_work_scope(brain, basic, request, flags))
-                return _serial(requests, self.cancelled, "basic-original-owner-lane")
+            from .basic_best_work_reads import (BasicJoinedReadUnavailable, basic_joined_ready,
+                basic_read_cleanup_pending, private_basic_ttt_reads)
+            if ((self.basic_attempted and (self.reusable is None or self.reusable[1] is not True))
+                    or not basic_joined_ready(brain, basic, flags, requests)):
+                return serial(requests, "basic-original-owner-lane")
+            compare_prefix = False  # Basic forwards retain their private owner-issued activity, not a shared prefix bank.
         device = str(brain.device)
         if device == "mps:0": device = "mps"
         metal = device == "mps"
         cuda = device.startswith("cuda:") and device[5:].isascii() and device[5:].isdigit()
         gpu = metal or cuda
+        from .ultra_native_cortical_runtime import has_cortical_runtime
+        ultra = has_cortical_runtime(brain.decoder)
+        def wave_observers_clear():
+            if ultra and metal:
+                from .ultra_device_activity import ultra_cohort_eligible
+                return ultra_cohort_eligible(brain)
+            return _accelerator_join_observers_clear()
         def matches_device(value):
             if cuda: return str(value.device) == device
             return value.device.type == device
         if (not requests or len(requests) < 2 or flags is None or not (device == "cpu" or gpu)
-                or (gpu and not _accelerator_join_observers_clear()) or (metal and not torch.backends.mps.is_available())
+                or (gpu and not wave_observers_clear()) or (metal and not torch.backends.mps.is_available())
                 or any(not matches_device(request.window) or (gpu and request.cue is not None
                     and not matches_device(request.cue)) for request in requests)
                 or getattr(getattr(brain, "_regional_execution", None), "active", False)):
-            return _serial(requests, self.cancelled, "unsupported-owner-or-device")
+            return serial(requests, "unsupported-owner-or-device")
         cuda_home = qualified_cuda_home(brain, device) if cuda else None
         if cuda and cuda_home is None:
-            return _serial(requests, self.cancelled, "unsupported-owner-or-device")
+            return serial(requests, "unsupported-owner-or-device")
         compare_prefix = compare_prefix and not gpu
         def pause_requested():
             return bool(flags.events[2].is_set())
         deferred = {"concurrency": "joined-qualification-deferred-for-suspension", "suspended": True,
             "peakConcurrentTasks": 0, "candidateHostEffects": 0, "speedupVerified": False}
         from .standard_connected_runtime import connected_standard_routes
-        if (hasattr(brain.decoder, "_ultra_native_cortical_registry")
-                or connected_standard_routes(brain.decoder)
-                or any(vars(request.invocation).get("ultra_working_source") is not None for request in requests)):
+        if (ultra and device not in {"cpu", "mps"} or connected_standard_routes(brain.decoder)
+                or not ultra and any(vars(request.invocation).get("ultra_working_source") is not None for request in requests)):
             # These typed activity owners need a complete equality codec
             # before a private timing fork may borrow their live frontier.
             if pause_requested(): return deferred
-            return _serial(requests, self.cancelled, "typed-activity-proof-unavailable")
+            return serial(requests, "typed-activity-proof-unavailable")
+        if ultra:
+            compare_prefix = False  # Only the typed activity adapter may fork Ultra state.
         if any(pool.get("executionDevice", "cpu") != "cpu" for pool in
                 getattr(brain.working_attention_pager, "_retained_context_pools", ())):
             # This schedule has no accelerator transfer-completion/resource
             # qualification. Keep such paging intact on its ordinary owner.
-            return _serial(requests, self.cancelled, "accelerator-backed-context")
+            return serial(requests, "accelerator-backed-context")
         joined_safe = not requires_serial_standard_fence(brain.decoder)
         if not joined_safe and not compare_prefix:
             if pause_requested(): return deferred
-            return _serial(requests, self.cancelled, "standard-source-fence")
+            return serial(requests, "standard-source-fence")
         try:
             cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         except OSError:
@@ -299,7 +343,7 @@ class BestWorkWaveExecutor:
         cpu_slots = cpus // max(1, torch.get_num_threads()) if not gpu else 1
         width = joined_forward_width(len(requests), device="cuda" if cuda else device, cpu_slots=cpu_slots,
             private_cuda=cuda_home is not None and cuda_home[3] == 0)
-        if width < 2 and joined_safe: return _serial(requests, self.cancelled, "cpu-width-fallback")
+        if width < 2 and joined_safe: return serial(requests, "cpu-width-fallback")
         from .offload import NeuralStateResourcePause
         from .execution_compatibility import capture_execution_compatibility
         from .regional_execution import topology_identity
@@ -307,12 +351,18 @@ class BestWorkWaveExecutor:
         if self.lease is None:
             try:
                 self.lease = brain.resource_policy.reserve_ram(262144, "Best Work exact wave proof and schedule metadata")
-            except NeuralStateResourcePause:
-                return _serial(requests, self.cancelled, "qualification-metadata-admission")
+            except NeuralStateResourcePause as error:
+                if _wave_retirement_pending(error):
+                    raise
+                return serial(requests, "qualification-metadata-admission")
         if self.proof is None:
             # These constructors only hold weak owner references/counters.
             # Do not create/arm/bind a global Auto controller or any model.
-            if mini:
+            if ultra:
+                from .ultra_best_work_wave import UltraBestWorkHost, UltraBestWorkOps
+                host = UltraBestWorkHost(brain)
+                ops = UltraBestWorkOps(brain, host)
+            elif mini:
                 from .mini_best_work_wave import MiniBestWorkHost, MiniBestWorkOps
                 host = MiniBestWorkHost(brain)
                 ops = MiniBestWorkOps(brain, host)
@@ -330,6 +380,7 @@ class BestWorkWaveExecutor:
             host.cuda_lanes = None
         def rng_state():
             result = {"cpu": ops._hash_tensor(torch.get_rng_state())}
+            if basic is not None: result["basicOwner"] = ops._hash_tensor(basic._rng_state())
             if metal: result[device] = ops._hash_tensor(torch.mps.get_rng_state())
             elif cuda: result[device] = ops._hash_tensor(torch.cuda.get_rng_state(device))
             elif cuda_lanes is not None:
@@ -339,18 +390,20 @@ class BestWorkWaveExecutor:
         def observed_serial():
             self.reusable = None
             if pause_requested(): return deferred
-            return _serial(requests, self.cancelled, "router-transmission-observer")
+            return serial(requests, "router-transmission-observer")
         # This preparation is read-only. Unknown extension owners, capacity or
         # unsupported recall identity retain the ordinary path before dispatch.
         try:
             closure = ops._closure()
-            if mini and not ops.ready(closure, requests):
+            if (mini or ultra) and not ops.ready(closure, requests):
                 if pause_requested(): return deferred
-                return _serial(requests, self.cancelled, "mini-unprepared-frontier")
+                return serial(requests, "ultra-unprepared-frontier" if ultra else "mini-unprepared-frontier")
             live_transmissions = self._live_transmissions(closure)
-        except (ValueError, RuntimeError, AttributeError, NeuralStateResourcePause):
+        except (ValueError, RuntimeError, AttributeError, NeuralStateResourcePause) as error:
+            if isinstance(error, InterruptedError) or _wave_retirement_pending(error):
+                raise
             self.reusable = None
-            return _serial(requests, self.cancelled, "unqualified-frontier")
+            return serial(requests, "unqualified-frontier")
         if live_transmissions: return observed_serial()
         if mini and joined_safe and not compare_prefix and _accelerator_join_observers_clear():
             from .mini_connected_cuda_cohort import prepare_mini_best_work_cuda_lanes
@@ -364,7 +417,11 @@ class BestWorkWaveExecutor:
         def projected_wave(ready):
             return execute_admitted_forward_wave(ready, policy=brain.resource_policy, cancelled=self.cancelled,
                                                  branch_projection=cuda_lanes)
-        topology_now = host.topology_sha if mini else lambda: digest(topology_identity(brain._regional_topology()))
+        def joined_wave(ready):
+            return execute_admitted_forward_wave(ready, policy=brain.resource_policy, cancelled=self.cancelled,
+                **({"basic_owner": (brain, basic, flags)} if basic is not None else {}),
+                **({"ultra_owner": (brain, flags)} if ultra and metal else {}))
+        topology_now = host.topology_sha if mini or ultra else lambda: digest(topology_identity(brain._regional_topology()))
         try:
             scope = ops._scope(closure)
             source = ops._state(closure, scope, owner_session)
@@ -380,9 +437,11 @@ class BestWorkWaveExecutor:
                     "windowDtype": str(request.window.dtype), "cueDtype": None if request.cue is None else str(request.cue.dtype),
                     "layerLoop": request.layer_loop})
             reusable_key = digest([code, source, budget, topology, policy, geometry, device, cuda_home, width, torch.get_num_threads()])
-        except (ValueError, RuntimeError, AttributeError, NeuralStateResourcePause):
+        except (ValueError, RuntimeError, AttributeError, NeuralStateResourcePause) as error:
+            if isinstance(error, InterruptedError) or _wave_retirement_pending(error):
+                raise
             self.reusable = None
-            return _serial(requests, self.cancelled, "unqualified-frontier")
+            return serial(requests, "unqualified-frontier")
         def state_now(): return ops._state(closure, scope, owner_session)
         def unchanged():
             if (self.closed or self.cancelled() or not flags.current()
@@ -390,7 +449,7 @@ class BestWorkWaveExecutor:
                     or state_now() != source or digest(host._budgets()) != budget
                     or brain._regional_policy_sha() != policy
                     or topology_now() != topology
-                    or (gpu and not _accelerator_join_observers_clear())
+                    or (gpu and not wave_observers_clear())
                     or (cuda and qualified_cuda_home(brain, device) != cuda_home)
                     or capture_execution_compatibility(brain.device)["sha256"] != code):
                 raise RuntimeError("Best Work complete wave source/policy/runtime changed")
@@ -405,7 +464,7 @@ class BestWorkWaveExecutor:
             interleave = compare_prefix and not joined_safe and self._prefill_pair(requests)
             if not joined_safe and not prefix and not interleave:
                 if pause_requested(): return deferred
-                return _serial(requests, self.cancelled, "standard-source-fence")
+                return serial(requests, "standard-source-fence")
             if prefix:
                 reusable_key = digest([reusable_key, joined_safe, prefix,
                     [request.prefix_coordinates for request in requests],
@@ -428,8 +487,7 @@ class BestWorkWaveExecutor:
                 elif selected == "mini-cuda-lanes":
                     observed = projected_wave(requests)
                 else:
-                    observed = (execute_admitted_forward_wave(requests, policy=brain.resource_policy, cancelled=self.cancelled)
-                        if selected is True else _serial(requests, self.cancelled, "qualified-wave-not-faster"))
+                    observed = (joined_wave(requests) if selected is True else serial(requests, "qualified-wave-not-faster"))
                 unchanged()
                 if (rng_state() != rng_before
                         or digest([[ops._hash_tensor(request.window), ops._hash_tensor(request.cue)] for request in requests]) != inputs_before):
@@ -437,6 +495,11 @@ class BestWorkWaveExecutor:
                 return {**observed, "qualification": "inferred-schedule-same-declared-range-new-values",
                     "freshEqualityMeasured": False, "wholeSearchSpeedMeasured": False,
                     **({"concurrentRejection": self.reusable[2]} if len(self.reusable) > 2 else {})}
+            if basic is not None:
+                # No repeated private benchmark at each new token geometry.
+                # A receipt is reusable only for the exact declared range.
+                if self.basic_attempted: return serial(requests, "basic-unmeasured-range")
+                self.basic_attempted = True
             def frontier():
                 return digest([[ops._hash_tensor(request.window), ops._hash_tensor(request.cue),
                     None if request.cache is None else ops.cache_sha(request.cache),
@@ -464,11 +527,11 @@ class BestWorkWaveExecutor:
                 "asyncDevices": list(cuda_lanes.devices) if mode == "mini-cuda-lanes" else [device] if gpu else [],
                 "supported": True, "fallbackAcknowledged": False} for mode in modes]
             receipts, expected = [], None
-            complete_cost = {mode: [] for mode in modes} if prefix or interleave or gpu or cuda_lanes is not None else None
+            complete_cost = {mode: [] for mode in modes} if basic is not None or ultra or prefix or interleave or gpu or cuda_lanes is not None else None
             # Existing conservative three-sample nonoverlapping latency gate;
             # rotate the third plan when present, keeping the first serial
             # observation as the exact reference.
-            rejected_cuda = False
+            rejected_cuda = rejected_basic = rejected_ultra = False
             for sample in range(3):
                 order = ((0, 1, 2), (1, 2, 0), (2, 0, 1))[sample] if len(modes) == 3 else (
                     (0, 1) if sample % 2 == 0 else (1, 0))
@@ -477,9 +540,15 @@ class BestWorkWaveExecutor:
                     mode, environment = modes[index], nullcontext()
                     if mode == "mini-cuda-lanes" and rejected_cuda:
                         continue
+                    if basic is not None and mode == "joined" and rejected_basic:
+                        continue
+                    if ultra and mode == "joined" and rejected_ultra:
+                        continue
                     if prefix:
                         from .exact_prefix_reuse import isolated_best_work_prefix_scope
                         environment = isolated_best_work_prefix_scope(brain)
+                    elif basic is not None:
+                        environment = private_basic_ttt_reads()
                     outside_started = perf_counter_ns() if complete_cost is not None else 0
                     mismatch = False
                     receipt = None
@@ -497,14 +566,13 @@ class BestWorkWaveExecutor:
                                         if mode == "serial-prefix-data":
                                             observed = self._run_prefix_data(trials, prefix, private)
                                         elif mode == "joined":
-                                            observed = execute_admitted_forward_wave(trials,
-                                                policy=brain.resource_policy, cancelled=self.cancelled)
+                                            observed = joined_wave(trials)
                                         elif mode == "owned-prefill-decode":
                                             observed = self._run_prefill_decode(trials)
                                         elif mode == "mini-cuda-lanes":
                                             observed = projected_wave(trials)
                                         else:
-                                            observed = _serial(trials, self.cancelled, "reference")
+                                            observed = serial(trials, "reference")
                                     observer.stage_completed(STAGES[1])
                                     contract = self._contract(ops, trials)
                                     mismatch = expected is not None and expected != contract
@@ -539,20 +607,35 @@ class BestWorkWaveExecutor:
                     except NeuralStateResourcePause as error:
                         # A refused optional prefix calibration never starts
                         # or retries a live forward; keep the other receipts.
-                        if mode not in ("serial-prefix-data", "owned-prefill-decode", "mini-cuda-lanes"): raise
-                        if mode == "mini-cuda-lanes" and getattr(error, "retirement_owner", None) is not None: raise
+                        basic_trial = basic is not None and mode == "joined"
+                        ultra_trial = ultra and mode == "joined"
+                        if not (basic_trial or ultra_trial) and mode not in ("serial-prefix-data", "owned-prefill-decode", "mini-cuda-lanes"): raise
+                        if basic_trial or ultra_trial:
+                            from .measured_cooperative_search import candidate_capacity_denied
+                            if _wave_retirement_pending(error) or not candidate_capacity_denied(error): raise
+                        if _wave_retirement_pending(error): raise
                         unchanged()
                         measure_complete = False
                         receipt = None
+                        if basic_trial: rejected_basic = True
+                        if ultra_trial: rejected_ultra = True
                     except (ValueError, RuntimeError, OSError) as error:
-                        if (mode != "mini-cuda-lanes" or isinstance(error, InterruptedError)
-                                or getattr(error, "retirement_owner", None) is not None
-                                or getattr(error, "cleanup_error", None) is not None):
+                        basic_unavailable = (basic is not None and mode == "joined"
+                            and type(error) is BasicJoinedReadUnavailable)
+                        ultra_unavailable = False
+                        if ultra and mode == "joined":
+                            from .ultra_device_activity import UltraCohortUnavailable
+
+                            ultra_unavailable = type(error) is UltraCohortUnavailable
+                        if (not (basic_unavailable or ultra_unavailable) and mode != "mini-cuda-lanes" or isinstance(error, InterruptedError)
+                                or _wave_retirement_pending(error)):
                             raise
                         unchanged()
                         measure_complete = False
                         receipt = None
-                        rejected_cuda = True
+                        if basic_unavailable: rejected_basic = True
+                        elif ultra_unavailable: rejected_ultra = True
+                        else: rejected_cuda = True
                     if receipt is not None: receipts.append(receipt)
                     if complete_cost is not None and measure_complete:
                         complete_cost[mode].append(perf_counter_ns() - outside_started)
@@ -569,7 +652,7 @@ class BestWorkWaveExecutor:
                         # actual source/frontier/RNG may its original requests
                         # execute once on their serial reference path.
                         unchanged()
-                        observed = _serial(requests, self.cancelled, "concurrent-equality-rejected")
+                        observed = serial(requests, "concurrent-equality-rejected")
                         if (rng_state() != rng
                                 or digest([[ops._hash_tensor(request.window), ops._hash_tensor(request.cue)] for request in requests]) != input_state):
                             raise RuntimeError("serial reference changed actual input or process sampling RNG")
@@ -581,7 +664,7 @@ class BestWorkWaveExecutor:
             issued = {id(receipt): receipt for receipt in receipts}
             proposal = select_whole_path_candidate(receipts, identity=identity, current_candidate=candidates[0],
                 verify_receipt=lambda receipt: issued.get(id(receipt)) is receipt)
-            if gpu and proposal["proposedCandidate"] == candidates[1]:
+            if (gpu or basic is not None or ultra) and proposal["proposedCandidate"] == candidates[1]:
                 costs, control = complete_cost["joined"], complete_cost["serial"]
                 if len(costs) != 3 or len(control) != 3 or min(costs) <= 0 or max(costs) >= min(control):
                     proposal = select_whole_path_candidate((receipt for receipt in receipts if receipt["candidate"] == candidates[0]),
@@ -624,8 +707,7 @@ class BestWorkWaveExecutor:
             elif selected == "mini-cuda-lanes":
                 observed = projected_wave(requests)
             else:
-                observed = (execute_admitted_forward_wave(requests, policy=brain.resource_policy, cancelled=self.cancelled)
-                    if selected is True else _serial(requests, self.cancelled, "qualified-wave-not-faster"))
+                observed = (joined_wave(requests) if selected is True else serial(requests, "qualified-wave-not-faster"))
             if (self._contract(ops, requests) != expected or rng_state() != rng
                     or digest([[ops._hash_tensor(request.window), ops._hash_tensor(request.cue)] for request in requests]) != input_state):
                 raise RuntimeError("actual Best Work consumer diverged from its complete decoder wave proof")

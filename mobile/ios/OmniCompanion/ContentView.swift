@@ -417,17 +417,22 @@ private struct Composer: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if let review = model.resumeFileReview {
+            if let review = model.resumeStudioReview {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("This saved reply needs Studio to review \(review.fileCount) retained \(review.fileCount == 1 ? "file" : "files"). Asking won't start the reply.")
-                        .font(.footnote)
+                    if let count = review.fileCount {
+                        Text("This saved reply needs Studio to review \(count) retained \(count == 1 ? "file" : "files"). Asking won't start the reply.")
+                            .font(.footnote)
+                    } else {
+                        Text("This saved reply needs Studio to review an app reconnection. Asking won't restart the reply or replay prior work.")
+                            .font(.footnote)
+                    }
                     HStack {
-                        Button("Ask Studio to review") { model.requestResumeFileReview(review) }
+                        Button("Ask Studio to review") { model.requestResumeStudioReview(review) }
                             .disabled(model.isChatting || model.isLearning || model.isCheckingResume)
-                        Button("Not now", action: model.dismissResumeFileReview)
+                        Button("Not now", action: model.dismissResumeStudioReview)
                     }.buttonStyle(.bordered)
                 }.frame(maxWidth: .infinity, alignment: .leading)
-            } else if let notice = model.resumeFileReviewNotice {
+            } else if let notice = model.resumeReviewNotice {
                 Text(notice).font(.footnote).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -698,6 +703,8 @@ private struct SavedMapGraph: View {
     private var zoomLabel: String { "\(Int((viewport.zoom * 100).rounded()))%" }
     private var rowHeight: CGFloat { max(dynamicTypeSize.isAccessibilitySize ? 44 : 28, baseRowHeight * viewport.zoom) }
     private var selectedNode: MobileBrainMapPage.Graph.Node? { graph.nodes.first { $0.id == viewport.selectedID } }
+    private var canUse3D: Bool { graph.kind == nil || graph.kind == "combined" }
+    private var spatial: Bool { canUse3D && viewport.spatial }
 
     var body: some View {
         if expanded {
@@ -732,6 +739,24 @@ private struct SavedMapGraph: View {
                 HStack { viewportActions }.fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading) { viewportActions }
             }.buttonStyle(.bordered)
+            if canUse3D {
+                Picker("Graph dimensions", selection: $viewport.spatial) {
+                    Text("2D").tag(false)
+                    Text("3D").tag(true)
+                }.pickerStyle(.segmented)
+            }
+            if spatial {
+                HStack {
+                    rotateButton("left", "arrow.left", yaw: -0.25)
+                    rotateButton("right", "arrow.right", yaw: 0.25)
+                    rotateButton("up", "arrow.up", pitch: -0.25)
+                    rotateButton("down", "arrow.down", pitch: 0.25)
+                    Button { viewport.resetRotation() } label: { Image(systemName: "arrow.counterclockwise") }
+                        .accessibilityLabel("Reset rotation")
+                }.buttonStyle(.bordered)
+                Text("3D positions show layout, not anatomy or activity. Use 2D to browse a dense map as a list.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if graph.kind == "live-router" {
                 Text("Highlighted channels fired in the latest recorded frame. Transmission does not imply firing.")
                     .font(.caption).foregroundStyle(.secondary)
@@ -743,10 +768,16 @@ private struct SavedMapGraph: View {
 
     @ViewBuilder private var viewportActions: some View {
         Button("Reset view", systemImage: "arrow.counterclockwise") { viewport.reset() }
-            .accessibilityHint("Restores 100 percent zoom and returns to the start of the graph.")
+            .accessibilityHint(spatial ? "Restores 100 percent zoom, the pan origin, and the starting rotation."
+                : "Restores 100 percent zoom and returns to the start of the graph.")
         Button(expanded ? "Collapse graph" : "Expand graph",
             systemImage: expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
             action: toggleExpansion)
+    }
+
+    private func rotateButton(_ direction: String, _ symbol: String, yaw: Double = 0, pitch: Double = 0) -> some View {
+        Button { viewport.rotate(yaw: yaw, pitch: pitch) } label: { Image(systemName: symbol) }
+            .accessibilityLabel(Text("Rotate graph \(direction)"))
     }
 
     private func fittedVertically<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -783,6 +814,8 @@ private struct SavedMapGraph: View {
                     Text(graph.kind == "live-router" ? "No channels in the latest recorded frame." : "No nodes on this saved map page.")
                         .font(.caption).foregroundStyle(.secondary)
                         .frame(width: space.size.width, alignment: .leading)
+                } else if spatial {
+                    spatialDiagram(width: max(space.size.width, 360) * viewport.zoom, height: 320 * viewport.zoom)
                 } else {
                     HStack(spacing: 0) {
                         edgePaths(width: gutter)
@@ -805,9 +838,58 @@ private struct SavedMapGraph: View {
                 }
             }
             .clipped()
-            .id(viewport.originReset)
+            .id("\(viewport.originReset):\(spatial)")
+            .accessibilityLabel(spatial ? "3D graph viewport; display layout, not anatomy" : "Graph viewport")
             .accessibilityHint("Scroll horizontally or vertically to pan the graph.")
         }
+    }
+
+    private func spatialDiagram(width: CGFloat, height: CGFloat) -> some View {
+        let points = Dictionary(graph.nodes.map { node in
+            let point = viewport.spatialPoint(for: node.id)
+            return (node.id, (position: CGPoint(x: point.x * width, y: point.y * height), depth: point.depth))
+        }, uniquingKeysWith: { first, _ in first })
+        return ZStack(alignment: .topLeading) {
+            Canvas { context, _ in
+                for edge in graph.edges {
+                    guard let from = points[edge.source]?.position, let to = points[edge.target]?.position else { continue }
+                    let loop = edge.source == edge.target
+                    let middle = loop ? CGPoint(x: from.x, y: from.y - 26 * viewport.zoom)
+                        : CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2)
+                    let route = Path { path in
+                        path.move(to: from)
+                        if loop {
+                            path.addQuadCurve(to: middle, control: CGPoint(x: from.x - 24, y: middle.y))
+                            path.addQuadCurve(to: from, control: CGPoint(x: from.x + 24, y: middle.y))
+                        } else { path.addLine(to: to) }
+                    }
+                    context.stroke(route, with: .foreground, style: StrokeStyle(lineWidth: 1.25, dash: edge.kind == "bridge" ? [4, 3] : []))
+                    let dx = loop ? 1 : to.x - from.x, dy = loop ? 0 : to.y - from.y
+                    let magnitude = max(1, hypot(dx, dy)), ux = dx / magnitude, uy = dy / magnitude
+                    let tip = Path { path in
+                        path.move(to: CGPoint(x: middle.x - ux * 6 - uy * 3, y: middle.y - uy * 6 + ux * 3))
+                        path.addLine(to: middle)
+                        path.addLine(to: CGPoint(x: middle.x - ux * 6 + uy * 3, y: middle.y - uy * 6 - ux * 3))
+                    }
+                    context.stroke(tip, with: .foreground, lineWidth: 1.25)
+                }
+            }.accessibilityHidden(true)
+            ForEach(graph.nodes) { node in
+                if let point = points[node.id] {
+                    let selected = viewport.selectedID == node.id
+                    Button {
+                        if graph.kind == nil { open(node) } else { viewport.selectedID = node.id }
+                    } label: {
+                        Text(verbatim: graph.nodes.count > 24 && !selected ? "●" : node.label)
+                            .lineLimit(1).frame(minWidth: 28, maxWidth: 126, minHeight: 32)
+                            .font(.system(size: min(22, max(11, nodeFontSize * viewport.zoom))))
+                    }
+                    .buttonStyle(.borderedProminent).tint(selected ? .accentColor : .secondary)
+                    .accessibilityLabel(Text(verbatim: node.label)).accessibilityAddTraits(selected ? [.isSelected] : [])
+                    .position(point.position).zIndex(selected ? 2 : point.depth + 1)
+                }
+            }
+        }.frame(width: width, height: height)
     }
 
     private func edgePaths(width: CGFloat) -> some View {
@@ -1014,6 +1096,7 @@ private struct MobileBrainMapView: View {
                 let isControlRow = page.storedRowView == "controls"
                 if !page.available { Text(verbatim: page.reason) }
                 if isControlRow, let row = page.row { Text("Saved control row \(row)").font(.headline) }
+                if page.view == "rows" { Text("Saved module rows").font(.headline) }
                 if !isControlRow, let graph = page.graph, !graph.nodes.isEmpty {
                     Section(graph.title) {
                         savedGraphPane(graph, page: page, expanded: false)
@@ -1050,18 +1133,21 @@ private struct MobileBrainMapView: View {
                 if let row = page.row, let moduleID = page.moduleId {
                     let rowView = page.storedRowView
                     if page.available, let count = page.moduleRows, count > 0, (0..<count).contains(row) {
+                        Button("List saved rows") {
+                            model.readBrainMap(regionID: scope, view: "rows", moduleID: moduleID, subjectID: page.subjectId)
+                        }.disabled(model.isCheckingMap)
                         MobileStoredRowPicker(row: row, rowCount: count, isControlRow: isControlRow, busy: model.isCheckingMap) {
-                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: $0)
+                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: $0, subjectID: page.subjectId)
                         }.id("\(page.regionId):\(rowView):\(moduleID):\(row)")
                     }
                     if row > 0 {
                         Button(isControlRow ? "Previous control row" : "Previous stored row") {
-                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: row - 1)
+                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: row - 1, subjectID: page.subjectId)
                         }.disabled(model.isCheckingMap)
                     }
                     if row < (page.moduleRows ?? 0) - 1 {
                         Button(isControlRow ? "Next control row" : "Next stored row") {
-                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: row + 1)
+                            model.readBrainMap(regionID: scope, view: rowView, moduleID: moduleID, row: row + 1, subjectID: page.subjectId)
                         }.disabled(model.isCheckingMap)
                     }
                 }
@@ -1096,7 +1182,7 @@ private struct MobileBrainMapView: View {
             Button { model.readBrainMap(regionID: record.id, view: "owners") } label: {
                 Label(record.label, systemImage: "square.stack.3d.up")
             }.disabled(model.isCheckingMap)
-        } else if let action = savedMapRecordAction(record, pageView: page.view, scope: scope) {
+        } else if let action = savedMapRecordAction(record, page: page, scope: scope) {
             Button(action: action) { savedMapRecordLabel(record) }.disabled(model.isCheckingMap)
         } else {
             savedMapRecordLabel(record)
@@ -1110,7 +1196,15 @@ private struct MobileBrainMapView: View {
         }
     }
 
-    private func savedMapRecordAction(_ record: MobileBrainMapPage.Record, pageView: String?, scope: String?) -> (() -> Void)? {
+    private func savedMapRecordAction(_ record: MobileBrainMapPage.Record, page: MobileBrainMapPage, scope: String?) -> (() -> Void)? {
+        let pageView = page.view
+        if pageView == "rows", let moduleID = page.moduleId, let rowCount = page.moduleRows, rowCount > 0,
+           let row = Int(record.id), String(row) == record.id, (0..<rowCount).contains(row),
+           let fence = record.targetId, fence.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil,
+           record.kind == "control-row" || record.kind == "module-row" {
+            let view = record.kind == "control-row" ? "controls" : "connections"
+            return { model.readBrainMap(regionID: scope, view: view, moduleID: moduleID, row: row, subjectID: fence) }
+        }
         if record.kind == "owner", pageView == "owners" {
             return { model.readBrainMap(regionID: scope, view: "owner", ownerID: record.id) }
         }

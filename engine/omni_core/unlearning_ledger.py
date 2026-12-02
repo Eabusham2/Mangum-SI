@@ -26,6 +26,8 @@ def initialize_redactions(connection):
         CREATE TABLE IF NOT EXISTS unlearning_learning_exclusions(
           selection_sha256 TEXT PRIMARY KEY,entry_key TEXT NOT NULL,source_sha256 TEXT NOT NULL,
           source_text_sha256 TEXT,revision INTEGER NOT NULL,retained INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS unlearning_exclusion_text ON unlearning_learning_exclusions(source_text_sha256)
+          WHERE source_text_sha256 IS NOT NULL;
     """)
     if "retained" not in {row[1] for row in connection.execute("PRAGMA table_info(unlearning_learning_exclusions)")}:
         connection.execute("ALTER TABLE unlearning_learning_exclusions ADD COLUMN retained INTEGER NOT NULL DEFAULT 0")

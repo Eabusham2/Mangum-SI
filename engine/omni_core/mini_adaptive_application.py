@@ -310,7 +310,7 @@ def construct_mini_application(brain_id, storage_path, config):
     return _construct_mini_application(brain_id, storage_path, config, core_path=None)
 
 
-def _validate_mini_application_config(brain_id, config, *, restoring=False, _primary_kv=False):
+def _validate_mini_application_config(brain_id, config, *, restoring=False, _primary_kv=False, _model_spill=False):
     from .config import OmniConfig
     from .mini_native_architecture import require_mini_working_memory_selection
 
@@ -319,9 +319,11 @@ def _validate_mini_application_config(brain_id, config, *, restoring=False, _pri
     descriptor = validate_mini_native_architecture(config.native_architecture)
     if config.device.lower() not in {"auto", "cpu", "cpu:0"}:
         raise ValueError("Mini needs its CPU resource policy and fixed learned working memory")
+    from .mini_build_training_spill_authority import mini_build_training_spill_config_allowed
+    _model_spill = _model_spill or mini_build_training_spill_config_allowed(config)
     require_mini_working_memory_selection(config.working_memory_mode, config.extended_working_memory,
         memory_offload_bytes=config.memory_offload_bytes, context_offload_bytes=config.working_attention_scratch_budget_bytes,
-        device_resources=config.device_resource_settings, allow_primary_kv=_primary_kv)
+        device_resources=config.device_resource_settings, allow_primary_kv=_primary_kv, allow_model_spill=_model_spill)
     if not restoring and config.max_seq_len != descriptor["shape"]["maxSequenceLength"]:
         raise ValueError("Fresh Mini must use the selected born context geometry")
     return descriptor
@@ -353,13 +355,17 @@ def _construct_mini_application(brain_id, storage_path, config, *, core_path, at
     from .brain import AdaptiveBrain
 
     path = Path(storage_path).resolve()
+    from .mini_build_training_spill_authority import mini_build_training_spill_config_allowed, bind_mini_build_training_spill
+    build_spill = mini_build_training_spill_config_allowed(config)
     primary_kv = None
-    if core_path is not None and (getattr(config, "working_attention_scratch_budget_bytes", None) not in (None, 0)
-            or getattr(config, "memory_offload_bytes", None) not in (None, 0)):
+    if not build_spill and core_path is not None and (getattr(config, "working_attention_scratch_budget_bytes", None) not in (None, 0)
+            or getattr(config, "memory_offload_bytes", None) not in (None, 0)
+            or (config.device_resource_settings or {}).get("allowStorageSpill") is True):
         from .mini_primary_kv_load_authority import primary_kv_constructor_owner
 
         primary_kv = primary_kv_constructor_owner(brain_id, path, config)
-    _validate_mini_application_config(brain_id, config, restoring=core_path is not None, _primary_kv=primary_kv is not None)
+    _validate_mini_application_config(brain_id, config, restoring=core_path is not None,
+        _primary_kv=primary_kv is not None, _model_spill=primary_kv is not None or build_spill)
     if config.extended_working_memory and config.working_attention_scratch_budget_bytes is None:
         config = replace(config, working_attention_scratch_budget_bytes=0)
     if _BIRTH.get() is not None:
@@ -376,6 +382,8 @@ def _construct_mini_application(brain_id, storage_path, config, *, core_path, at
         if engine_path.exists() or engine_path.is_symlink() or path.exists():
             raise FileExistsError("Mini fresh construction cannot replace existing engine state")
     brain = AdaptiveBrain.__new__(AdaptiveBrain)
+    if build_spill:
+        bind_mini_build_training_spill(brain_id, path, config, brain, attempt, core_path=core_path)
     if primary_kv is not None:
         from .mini_primary_kv_load_authority import bind_primary_kv_constructor
 

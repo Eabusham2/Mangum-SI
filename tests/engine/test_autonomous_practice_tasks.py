@@ -558,10 +558,42 @@ class PracticeTaskTests(unittest.TestCase):
             "instruction": "Reformat the log.", "inputs": {}, "expectedOutputs": {name: '{"event":"allowed"}'},
             "outputComparisons": {name: "jsonl-record-multiset"}})
         with self.attempt(contract, source_guard=guard) as attempt:
-            with self.assertRaisesRegex(RuntimeError, "excluded JSONL source"):
-                attempt.execute({"action": "write", "path": name, "content": '{"event":"\\u0064eleted log value"}\n'})
+            for prefix in ("", "broken record\n"):
+                with self.subTest(prefix=prefix), self.assertRaisesRegex(RuntimeError, "excluded JSONL source"):
+                    attempt.execute({"action": "write", "path": name,
+                        "content": prefix + '{"event":"\\u0064eleted log value"}\n'})
             self.assertEqual(attempt.turn_count, 0)
             self.assertFalse((attempt.workspace / name).exists())
+
+    def test_malformed_json_does_not_hide_decoded_values_from_the_source_guard(self):
+        name = "results.data"
+        allowed = '{"note":"approved"}'
+        malformed = (
+            r'{"note":"\u0066orgotten-marker",',
+            r'{"note":"safe","note":"\u0066orgotten-marker"}',
+            r'{"bad":"\q","note":"\u0066orgotten-marker"}',
+        )
+
+        def guard(values):
+            if b"forgotten-marker" in set(values):
+                raise RuntimeError("excluded practice source")
+
+        for mode in ("json-value", "jsonl-record-multiset"):
+            with self.subTest(mode=mode):
+                contract = M.create_owner_practice_contract(155, "owner-forgetting", {
+                    "instruction": "Write the approved review.", "inputs": {}, "expectedOutputs": {name: allowed},
+                    "outputComparisons": {name: mode}})
+                with self.attempt(contract, source_guard=guard) as attempt:
+                    for content in malformed:
+                        with self.subTest(content=content), self.assertRaisesRegex(RuntimeError, "excluded practice source"):
+                            attempt.execute({"action": "write", "path": name, "content": content})
+                    self.assertFalse((attempt.workspace / name).exists())
+                    self.assertEqual(list((attempt.directory / "events").iterdir()), [])
+                    # A benign mistake can still be repaired and independently verified.
+                    for content in ('{"note":"draft",', allowed):
+                        self.assertTrue(attempt.execute({"action": "write", "path": name, "content": content})["ok"])
+                    self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+                    self.assertTrue(M.verify_saved_attempt(attempt.directory, contract, attempt.receipt(), self.policy)["strictSuccess"])
 
     def test_owner_text_checks_grade_saved_artifacts_without_a_fixed_template(self):
         checks = [{"op": "contains", "text": "# Brief\n"}, {"op": "contains-input", "source": "id.txt"},
@@ -635,6 +667,24 @@ class PracticeTaskTests(unittest.TestCase):
             self.assertTrue(attempt.execute({"action": "append", "path": name, "content": first})["ok"])
             with self.assertRaisesRegex(ValueError, "source fenced"):
                 attempt.execute({"action": "append", "path": name, "content": 'ten-marker"}'})
+            self.assertEqual((attempt.workspace / name).read_text(), first)
+            self.assertEqual(attempt.turn_count, 1)
+
+    def test_append_checks_decoded_values_before_a_json_output_is_complete(self):
+        name = "summary.json"
+        contract = M.create_owner_practice_contract(80, "owner-summary", {
+            "instruction": "Write a permitted summary.", "inputs": {}, "expectedOutputs": {name: "{}"},
+            "chunkedOutputs": [name]})
+
+        def guard(values):
+            if b"forgotten-marker" in set(values):
+                raise RuntimeError("excluded practice source")
+
+        with self.attempt(contract, source_guard=guard) as attempt:
+            first = r'{"note":"\u0066or'
+            self.assertTrue(attempt.execute({"action": "append", "path": name, "content": first})["ok"])
+            with self.assertRaisesRegex(RuntimeError, "excluded practice source"):
+                attempt.execute({"action": "append", "path": name, "content": 'gotten-marker",'})
             self.assertEqual((attempt.workspace / name).read_text(), first)
             self.assertEqual(attempt.turn_count, 1)
 

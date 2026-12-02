@@ -237,6 +237,8 @@ def ingest_stock_media(worker, brain, mount, hosts, path, *, kind, window, conte
                        name_sha, check, stopped, learn_window, assembly_id, response, _batch_publish=None, parser_alias=None):
     """Stream once; only the closed decoder and original Root commit can produce completion."""
     from .brain import _iso_now
+    from .mini_connected_file_lifecycle import RECORD_IMPORTANCE, record_lifecycle_admission, settle_file_media_lifecycle
+    from .unlearning_fence import reject_source
 
     with _verified_stock_source(brain, path, kind, content, check, parser_alias=parser_alias) as source:
         previous = _prior_receipt(brain, kind, source.size, window, hosts, content, name_sha, transaction, trace_id, assembly_id, parser_alias)
@@ -294,26 +296,32 @@ def ingest_stock_media(worker, brain, mount, hosts, path, *, kind, window, conte
                 if not source.decoder_eof or not math.isfinite(loss_sum):
                     raise ValueError("Connected Mini stock media decoder did not close after complete coverage")
                 geometry = _geometry(kind, source.size, window, processed, windows)
-                records = []
+                records, admitted = [], []
                 for region, host, total, local in zip(regions, hosts, sums, children, strict=True):
                     source.boundary()
                     row = host.memory.learn_vector(total / windows, fingerprint=f"{content}:record", kind=kind,
-                        source="media", source_label=label, child_ids=local, importance=.82)
+                        source="media", source_label=label, child_ids=local, importance=RECORD_IMPORTANCE)
                     ident = region.identity.region_id
+                    effect = record_lifecycle_admission(region, row)
+                    admitted.append(effect)
                     records.append({"regionId": ident, "windowAssemblyIds": [ident + "/" + item for item in local],
-                                    "wholeRecordAssemblyId": ident + "/" + str(row["assembly_id"])})
-                receipt = {"transactionKey": transaction, "contentSha256": content, "sourceNameSha256": name_sha,
-                           "loss": loss_sum / windows, "regions": records, **geometry}
-                if parser_alias is not None:
-                    receipt["parserAlias"] = parser_alias
-                brain.conversation.append("trace", [{"id": trace_id, "kind": f"connected-mini-file-{kind}-ingestion",
-                    "created_at": _iso_now(), "attention_epoch": brain._attention_epoch(), kind + "Ingestion": receipt}])
+                                    "wholeRecordAssemblyId": effect["assembly_id"]})
 
                 def checkpoint_cancelled():
                     if stopped():
                         return True
                     source.require()
+                    reject_source(brain, hashes=(content,), logical_ids=("trace:" + trace_id,))
                     return False
+
+                loss = loss_sum / windows
+                settle_file_media_lifecycle(brain, tuple(admitted), loss, kind=kind, cancelled=checkpoint_cancelled)
+                receipt = {"transactionKey": transaction, "contentSha256": content, "sourceNameSha256": name_sha,
+                           "loss": loss, "regions": records, **geometry}
+                if parser_alias is not None:
+                    receipt["parserAlias"] = parser_alias
+                brain.conversation.append("trace", [{"id": trace_id, "kind": f"connected-mini-file-{kind}-ingestion",
+                    "created_at": _iso_now(), "attention_epoch": brain._attention_epoch(), kind + "Ingestion": receipt}])
 
                 source.boundary()
                 (_batch_publish or mount.commit_checkpoint)(worker, brain, trace_id, cancelled=checkpoint_cancelled)

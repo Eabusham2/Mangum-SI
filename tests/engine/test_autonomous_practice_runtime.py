@@ -252,6 +252,29 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "excluded"):
             N._tokens(self.brain, "active = true # a comment with a " + secret + " embedded in it")
 
+    def test_practice_checks_excluded_text_next_to_unpaired_json_surrogates(self):
+        from tests.engine.test_autonomous_practice_tasks import Policy
+        tasks = importlib.import_module(PACKAGE + ".autonomous_practice_tasks")
+        secret = "clé privée"
+        digest = hashlib.sha256(secret.encode("utf-8")).hexdigest()
+        self.fence.require_brain_source_fence = lambda _brain: {"revision": 4, "selectionSha256": "d" * 64,
+            "selected": [{"spans": [{"start": 3, "end": 3 + len(secret), "textSha256": digest}]}]}
+        contract = tasks.create_owner_practice_contract(17, "owner-safe-result", {
+            "instruction": "Submit the approved result.", "inputs": {}, "expectedAnswer": "{}",
+            "answerComparison": "json-value"})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.brain.resource_policy = Policy(root)
+            with tasks.PracticeAttempt(root / "attempt", contract, self.brain.resource_policy,
+                    source_guard=lambda values: N._fence_bytes(self.brain, values)) as attempt:
+                with self.assertRaisesRegex(RuntimeError, "excluded"):
+                    attempt.execute({"action": "submit", "content":
+                        r'{"note":"before\ud800 prefix cl\u00e9 priv\u00e9e suffix \udfffafter"}'})
+                self.assertEqual(list(attempt.workspace.iterdir()), [])
+                self.assertEqual(list((attempt.directory / "events").iterdir()), [])
+                self.assertTrue(attempt.execute({"action": "submit", "content": "{}"})["ok"])
+                self.assertTrue(attempt.execute({"action": "finish"})["strictSuccess"])
+
     def test_practice_refuses_to_record_text_after_a_source_policy_change(self):
         before = {"revision": 3, "selectionSha256": "a" * 64, "selected": []}
         after = {"revision": 4, "selectionSha256": "b" * 64, "selected": []}
@@ -337,6 +360,7 @@ class RuntimeTests(unittest.TestCase):
     def _policy(self, events, change):
         module = types.ModuleType(PACKAGE + ".autonomous_practice_policy")
         module.select_practice_targets = lambda _: (("decoder.tool_route_head.internal_query", object()),)
+        module.practice_policy_source_identity = lambda _: "c" * 64
         def learn(rows, **kwargs):
             events.append(("learn", tuple(row[2] for row in rows), self.brain.revision, kwargs["gamma_turn"]))
             if change: self.brain.revision += 1
@@ -379,13 +403,12 @@ class RuntimeTests(unittest.TestCase):
 
     def test_holdout_uses_all_frozen_tasks_and_never_trains(self):
         events = []
-        sampling = types.ModuleType(PACKAGE + ".nap_sampling")
-        sampling.policy_source_identity = lambda _: "c" * 64
-        with patch.dict(sys.modules, {sampling.__name__: sampling}), patch.object(N, "_episode", self._episode(True, events)):
+        with self._policy(events, False), patch.object(N, "_episode", self._episode(True, events)):
             result = N.evaluate_practice(self.brain, "/unused", self.prepared)
         self.assertEqual([row[1] for row in events], [row["seed"] for row in self.prepared["holdoutTasks"]])
         self.assertTrue(all(row[0] == "holdout" for row in events))
         self.assertEqual(result["strictSuccesses"], len(self.prepared["holdoutTasks"]))
+        self.assertEqual(result["policySha256"], "c" * 64)
         self.assertTrue(result["parametersUnchanged"])
 
     def test_same_brain_reviewer_requires_exact_accept_and_host_leak_screen(self):

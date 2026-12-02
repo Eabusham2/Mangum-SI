@@ -19,10 +19,12 @@ def joined_forward_tasks(tasks, *, cancelled):
                                width=len(tasks), cancelled=cancelled)
 
 
-def _join_forward_lanes(tasks, *, width, cancelled, stable_threads=False):
+def _join_forward_lanes(tasks, *, width, cancelled, stable_threads=False, owner_reads=None, native_cohort=None):
     """Refill only retired slots and return results in original owner order."""
     if type(width) is not int or not 2 <= width <= len(tasks):
         raise ValueError("a joined decoder wave needs at least two admitted lanes")
+    if native_cohort is not None and (len(tasks) != width or owner_reads is not None):
+        raise ValueError("native mode cohorts need fixed lanes without a host operand mailbox")
     stopped, lock = Event(), Lock()
     active = peak = 0
     failure = None
@@ -43,6 +45,10 @@ def _join_forward_lanes(tasks, *, width, cancelled, stable_threads=False):
     next_index = 0
     results, pending = [None] * len(tasks), {}
     with ExitStack() as workers:
+        if native_cohort is not None:
+            # Registered before pools: the assertion runs only after their
+            # exits have joined every lane and its thread-affine cleanup.
+            workers.callback(native_cohort.require_retired)
         if stable_threads:
             # Refill the same host thread as well as the same device stream:
             # the existing ROCm contract prices one workspace pair per lane.
@@ -53,6 +59,8 @@ def _join_forward_lanes(tasks, *, width, cancelled, stable_threads=False):
             pools = (shared,) * width
         def check():
             if cancelled(): raise InterruptedError("private decoder wave stopped")
+            if native_cohort is not None and native_cohort.failure is not None:
+                raise native_cohort.failure
             if failure is not None: raise failure
         def submit(lane):
             nonlocal next_index
@@ -60,11 +68,22 @@ def _join_forward_lanes(tasks, *, width, cancelled, stable_threads=False):
             index = next_index
             next_index += 1
             context = copy_context()
-            pending[pools[lane].submit(context.run, run, tasks[index], lane)] = (index, lane)
+            future = pools[lane].submit(context.run, run, tasks[index], lane)
+            pending[future] = (index, lane)
+            if owner_reads is not None:
+                future.add_done_callback(lambda _completed: owner_reads.wake.set())
         try:
             for lane in range(width): submit(lane)
             while pending:
-                done, _ = wait(tuple(pending), timeout=.032, return_when=FIRST_COMPLETED)
+                if owner_reads is None:
+                    done, _ = wait(tuple(pending), timeout=.032, return_when=FIRST_COMPLETED)
+                else:
+                    owner_reads.wake.clear()
+                    check()
+                    serviced = owner_reads.service_one()
+                    done, _ = wait(tuple(pending), timeout=0, return_when=FIRST_COMPLETED)
+                    if not done and not serviced:
+                        owner_reads.wake.wait(.032)
                 check()
                 retired = []
                 for future in sorted(done, key=lambda item: pending[item][0]):
@@ -73,8 +92,14 @@ def _join_forward_lanes(tasks, *, width, cancelled, stable_threads=False):
                     retired.append(lane)
                 for lane in retired:
                     if next_index < len(tasks): submit(lane)
-        except BaseException:
+        except BaseException as error:
             stopped.set()
+            if native_cohort is not None:
+                native_cohort.abort(error)
+            if owner_reads is not None:
+                # A lane may be waiting for a host operand, not in Future
+                # cancellation. Retire the mailbox before the pool joins.
+                owner_reads.abort()
             for future in pending: future.cancel()
             raise
         # Executor exit joins every admitted thread before any caller can
@@ -213,7 +238,7 @@ def joined_forward_width(count, *, device, cpu_slots, private_cuda=False):
     return min(count, max(1, cpu_slots))
 
 
-def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_projection=None):
+def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_projection=None, basic_owner=None, ultra_owner=None):
     """Consume exactly these ready private forwards, in bounded joined waves.
 
     The caller must provide flags-only cancellation and must not invoke this
@@ -228,6 +253,25 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
     requests = tuple(requests)
     if not requests: return {"concurrency": "no-ready-forwards", "peakConcurrentTasks": 0, "waves": 0}
     decoder, device = requests[0].decoder, requests[0].window.device.type
+    ultra_brain = None
+    if ultra_owner is not None:
+        from .best_work_controls import BestWorkControlFlags
+        ultra_brain, ultra_flags = ultra_owner
+        if (basic_owner is not None or branch_projection is not None or device != "mps"
+                or type(ultra_flags) is not BestWorkControlFlags or not ultra_flags.current()
+                or ultra_flags.brain is not ultra_brain or ultra_brain.decoder is not decoder
+                or ultra_brain.resource_policy is not policy):
+            raise ValueError("Ultra mode cohorts require their actual admitted MPS owner")
+    if basic_owner is not None:
+        from .basic_best_work_reads import basic_read_cleanup_pending, prepare_basic_best_work_reads, run_basic_serial
+        brain, domain, flags = basic_owner
+        if device != "cpu" or branch_projection is not None or brain.decoder is not decoder or domain.policy is not policy:
+            raise ValueError("Basic host reads require their actual CPU wave")
+        def serial(request):
+            run_basic_serial(request, cancelled, brain, domain, flags)
+    else:
+        def serial(request):
+            request.run(cancelled)
     if branch_projection is not None and (device != "cpu" or type(branch_projection.width) is not int
             or not 2 <= branch_projection.width <= 8 or not callable(branch_projection.run)):
         raise ValueError("borrowed branch projection needs bounded distinct lanes for CPU-owned forwards")
@@ -269,6 +313,15 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
     purpose = f"joined Best Work {backend} decoder wave"
     regions = sum(isinstance(module, NativeRegion) for module in decoder.modules())
     metadata_bytes = 65536 + regions * 16384 + len(requests) * 2048
+    if basic_owner is not None:
+        from .model import OmniDecoder
+        from .connected_regions import ConnectedOmniDecoder
+        metadata_bytes += 32768 + sum(1 for _ in decoder.modules()) * 1024
+        # Nested signatures repeat only owner/control METADATA, not learned
+        # bytes. Price every actual decoder subtree before constructing those
+        # private read frontiers, including deeply retained parent forests.
+        metadata_bytes += sum(32768 + sum(1 for _ in node.modules()) * 2048
+            for node in decoder.modules() if type(node) in (OmniDecoder, ConnectedOmniDecoder))
     # Each forward already chooses bounded kernel tiles. Reserve their full
     # possible simultaneous envelopes, not a guessed cheap prefix sample.
     forward_bytes = max(1, int(pager.device_tile_budget_bytes))
@@ -295,12 +348,18 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
                             break  # No matching current allocator headroom for this bid.
                     held = policy.reserve_ram(metadata_bytes + forward_bytes * count, purpose, _optional_coalesced=True)
                     break
-                except NeuralStateResourcePause:
+                except NeuralStateResourcePause as error:
                     # Only size bids may be retried. No forward has started.
+                    # A prior owner that failed retirement is not a smaller
+                    # capacity bid: it must settle before another can enter.
+                    if basic_owner is not None and basic_read_cleanup_pending(error): raise
+                    if any(getattr(error, field, None) is not None for field in
+                            ("retirement_owner", "device_reservation_retirement_owner", "cleanup_error")):
+                        raise
                     count -= 1
             if held is None:
                 request = requests[offset]
-                request.run(cancelled)
+                serial(request)
                 if request.error is not None: raise request.error
                 waves += 1
                 offset += 1
@@ -310,12 +369,28 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
             # work before returning. Refill a freed slot under this same
             # reservation instead of waiting for the slowest peer. Shared
             # device streams still drain the complete fixed group together.
-            rolling = device == "cpu" or private_cuda
+            rolling = ultra_brain is None and (device == "cpu" or private_cuda)
             batch = requests[offset:] if rolling else requests[offset:offset + count]
+            owner_reads = (None if basic_owner is None else
+                prepare_basic_best_work_reads(brain, domain, flags, batch))
+            if basic_owner is not None and owner_reads is None:
+                lifetime.close()
+                request = requests[offset]
+                serial(request)
+                if request.error is not None: raise request.error
+                waves += 1
+                offset += 1
+                continue
+            if owner_reads is not None:
+                lifetime.callback(owner_reads.abort)
             try:
-                recall = PreparedConnectedRecallWave(decoder, policy, cancelled=cancelled)
+                # A Basic loan executes its actual recall/condition Source
+                # on the original host. Do not create legacy paged views or
+                # copy callbacks into workers; the broker proves that graph.
+                recall = None if owner_reads is not None else PreparedConnectedRecallWave(decoder, policy, cancelled=cancelled)
             except (ValueError, NeuralStateResourcePause) as error:
-                if vars(decoder).get("mini_memory") is None or getattr(error, "retirement_owner", None) is not None:
+                if vars(decoder).get("mini_memory") is None or any(getattr(error, field, None) is not None for field in
+                        ("retirement_owner", "device_reservation_retirement_owner", "cleanup_error")):
                     raise
                 # The optional Mini source capture refused before any worker
                 # ran. Return its envelope before the original owner forwards.
@@ -326,7 +401,7 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
                 waves += 1
                 offset += 1
                 continue
-            lifetime.callback(recall.close)
+            if recall is not None: lifetime.callback(recall.close)
             if cuda:
                 # RAM admission and the recall capture can outlive the device
                 # bid. Recheck the exact owner, epoch and stream before issuing
@@ -346,9 +421,12 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
             if private_cuda:
                 try: streams = _private_cuda_streams(torch, target, stream, count)
                 except InterruptedError: raise
-                except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
+                except (AttributeError, TypeError, ValueError, RuntimeError, OSError) as error:
                     # No branch forward has entered. Release this optional
                     # bid before using the original serial decoder once.
+                    if any(getattr(error, field, None) is not None for field in
+                            ("retirement_owner", "device_reservation_retirement_owner", "cleanup_error")):
+                        raise
                     lifetime.close()
                     request = requests[offset]
                     request.run(cancelled)
@@ -356,9 +434,14 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
                     waves += 1
                     offset += 1
                     continue
+            native_cohort = None
             def execute(request, stopped, lane):
                 projected = False
-                if cuda:
+                if native_cohort is not None:
+                    with native_cohort.worker(lane, stopped, torch.mps.synchronize):
+                        request.run(stopped, recall_wave=recall, drain_before_release=torch.mps.synchronize)
+                        if request.error is not None: raise request.error
+                elif cuda:
                     owner = streams[lane] if streams else stream
                     with torch.cuda.device(target), torch.cuda.stream(owner):
                         if streams: request.run(stopped, recall_wave=recall, drain_before_release=owner.synchronize)
@@ -376,18 +459,32 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
                     projected = used is True and entered
                     if not entered:
                         once()  # A device may decline before the original has entered.
+                elif owner_reads is not None:
+                    with owner_reads.worker(request, stopped):
+                        request.run(stopped, recall_wave=recall)
                 else:
                     request.run(stopped, recall_wave=recall)
                 if request.error is not None: raise request.error
                 return projected
             def join():
+                nonlocal native_cohort
                 tasks = tuple(lambda stopped, lane, request=request: execute(request, stopped, lane) for request in batch)
-                return _join_forward_lanes(tasks, width=count, cancelled=cancelled, stable_threads=pinned_rocm)
+                if ultra_brain is not None:
+                    from .ultra_best_work_cohort import OrderedUltraModeCohort
+                    from .ultra_device_activity import ultra_cohort_owner_scope
+
+                    with ultra_cohort_owner_scope(ultra_brain) as make_lane:
+                        native_cohort = OrderedUltraModeCohort(count, make_lane)
+                        return _join_forward_lanes(tasks, width=count, cancelled=cancelled, native_cohort=native_cohort)
+                return _join_forward_lanes(tasks, width=count, cancelled=cancelled, stable_threads=pinned_rocm,
+                    **({"owner_reads": owner_reads} if owner_reads is not None else {}))
             if gpu:
                 drain = torch.mps.synchronize if metal else (lambda: _drain_private_cuda_streams(torch, target, streams)) if streams else stream.synchronize
                 try:
                     _values, observed = join()
                 except BaseException as error:
+                    if native_cohort is not None and (native_cohort.cleanup_error is not None or native_cohort.scopes):
+                        raise  # The exact native drain/scope owner is retained; do not re-enter it.
                     try: drain()
                     except BaseException as completion_error:
                         if not callable(getattr(error, "add_note", None)): raise error from completion_error
@@ -402,7 +499,9 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
                         raise RuntimeError(f"Best Work {backend} owner/grant changed during its joined wave")
             else:
                 _values, observed = join()
-            recall.validate()
+            if owner_reads is not None:
+                owner_reads.validate()
+            if recall is not None: recall.validate()
             if branch_projection is not None:
                 submitted = sum(value is True for value in _values)
                 projected_branches += submitted
@@ -412,7 +511,8 @@ def execute_admitted_forward_wave(requests, *, policy, cancelled, branch_project
             parallel_waves += int(observed > 1)
             offset += len(batch)
     stream_kind = "-private-stream" if private_cuda else "-owner-stream" if cuda else ""
-    return {"concurrency": ("parallel-regional-cuda-projection-waves" if projected_waves else
+    return {"concurrency": ("parallel-cpu-basic-decoder-waves-host-reads" if basic_owner is not None and parallel_waves else
+            "parallel-regional-cuda-projection-waves" if projected_waves else
             f"parallel-{backend.lower()}{stream_kind}-decoder-waves" if parallel_waves else
             f"serial-resource-or-{backend.lower()}-fallback"),
         "peakConcurrentTasks": peak, "waves": waves, "parallelWaves": parallel_waves,

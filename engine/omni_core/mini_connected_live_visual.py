@@ -30,6 +30,8 @@ _AUDIO_MIMES = frozenset({"audio/webm", "audio/ogg", "audio/opus", "audio/mp4", 
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _FORMAT = "omni-mini-connected-live-visual"
 _KIND = "connected-mini-live-visual"
+_OBSERVATION_SOURCE = "live-observation"
+_OBSERVATION_IMPORTANCE = .62
 
 
 def mini_connected_visual_capabilities(brain):
@@ -243,7 +245,7 @@ def _observe_audio(brain, data, mime, settings, stopped, *, used_codec=None, max
 
 
 def _advance_episode(brain, hosts, embedding, episode, fingerprint, modality, check):
-    regions, routed, spikes, novelty, assemblies = [], [], [], [], []
+    admitted, routed, spikes, assemblies = [], [], [], []
     for index, (region, host, part) in enumerate(zip(brain.decoder.regions, hosts, embedding.split(brain.decoder.widths, -1), strict=True)):
         check()
         signal = region.memory_bridge.transpose_projection(part)[0]
@@ -256,7 +258,8 @@ def _advance_episode(brain, hosts, embedding, episode, fingerprint, modality, ch
                 if past not in host.memory.assembly_by_id:
                     raise ValueError("Connected Mini visual episode lost its original regional assembly")
         learned = host.memory.learn_vector(cue, fingerprint=fingerprint, kind=modality + "-perception",
-            source="live-observation", source_label="live microphone capture" if modality == "audio" else "live visual capture", importance=.62)
+            source=_OBSERVATION_SOURCE, source_label="live microphone capture" if modality == "audio" else "live visual capture",
+            importance=_OBSERVATION_IMPORTANCE)
         local = learned["assembly_id"]
         if (past is not None and past != local) or type(local) is not str or not re.fullmatch(r"[a-f0-9]{24}", local):
             raise ValueError("Connected Mini did not retain its exact regional sensory episode")
@@ -268,12 +271,12 @@ def _advance_episode(brain, hosts, embedding, episode, fingerprint, modality, ch
         if not bool(torch.isfinite(activity).all()) or not math.isfinite(metrics["spike_rate"]) or not math.isfinite(learned["novelty"]):
             raise ValueError("Connected Mini sensory episode returned nonfinite original activity")
         region_id = region.identity.region_id
-        regions.append({"regionId": region_id, "assemblyId": f"{region_id}/{local}"})
+        admitted.append({"regionId": region_id, "sourceParentId": region.identity.parent_id,
+            "assembly_id": f"{region_id}/{local}", "novelty": float(learned["novelty"])})
         assemblies.append(local)
         routed.append(activity)
-        spikes.append(float(metrics["spike_rate"]))
-        novelty.append(float(learned["novelty"]))
-    return regions, tuple(assemblies), torch.cat(routed, -1), sum(spikes) / len(spikes), sum(novelty) / len(novelty)
+        spikes.append({"regionId": region_id, "spike_rate": float(metrics["spike_rate"])})
+    return tuple(admitted), tuple(assemblies), torch.cat(routed, -1), tuple(spikes)
 
 
 def observe_mini_connected_visual(worker, brain, session, owner, params, decode, *, cancelled, active_scope=None,
@@ -372,7 +375,14 @@ def observe_mini_connected_visual(worker, brain, session, owner, params, decode,
             mount.require_checkpoint_authority(worker, brain, receipt_id)
         else:
             active_scope.require_root()
-        reject_source(brain, hashes=(content,), logical_ids=("trace:" + receipt_id,))
+        def publication_cancelled():
+            if stopped():
+                return True
+            reject_source(brain, hashes=(content,), logical_ids=("trace:" + receipt_id,))
+            return False
+
+        if publication_cancelled():
+            raise InterruptedError("Connected Mini packet stopped before admission")
         if not working_only and brain.conversation.entry_reference("trace", receipt_id) is not None:
             raise ValueError("Connected Mini live packet sequence was already selected")
         original_root = mount.root_sha256
@@ -455,13 +465,22 @@ def observe_mini_connected_visual(worker, brain, session, owner, params, decode,
                     # No old KV can survive the original regions' neural change.
                     _suspended_frame.retire_inference_cache()
                 started = True
-                regions, assemblies, routed, spike_rate, novelty = _advance_episode(brain, hosts, embedding,
+                admitted, assemblies, routed, spikes = _advance_episode(brain, hosts, embedding,
                     episode, fingerprint, modality, check)
+                regions = [{"regionId": row["regionId"], "assemblyId": row["assembly_id"]} for row in admitted]
+                spike_rate = sum(row["spike_rate"] for row in spikes) / len(spikes)
+                novelty = sum(row["novelty"] for row in admitted) / len(admitted)
                 brain.liquid_state.copy_(torch.cat([region.liquid_state for region in brain.decoder.regions], -1))
                 assembly = regions[0]["assemblyId"]
-                salience = min(1., max(0., .45 * novelty + .35 * .62 + .2 * spike_rate))
-                brain._append_replay(routed, importance=.62, replay_priority=salience, assembly_id=assembly)
+                salience = min(1., max(0., .45 * novelty + .35 * _OBSERVATION_IMPORTANCE + .2 * spike_rate))
+                brain._append_replay(routed, importance=_OBSERVATION_IMPORTANCE, replay_priority=salience, assembly_id=assembly)
                 brain._append_working_memory(routed, assembly_id=assembly, source="live-" + modality, salience=salience)
+                if getattr(brain, "_mini_connected_regional_lifecycles", None):
+                    from .mini_connected_lifecycle_runtime import settle_regional_admissions
+
+                    settle_regional_admissions(brain, admitted, {"idea": routed, "spiking": {"regions": spikes}},
+                        source=_OBSERVATION_SOURCE, importance=_OBSERVATION_IMPORTANCE, sensory=True,
+                        cancelled=publication_cancelled)
                 brain.current_context.update(sensorySlots=min(brain.config.working_memory_slots,
                     max(0, int(brain.current_context.get("sensorySlots", 0))) + 1), updatedAt=_iso_now())
                 observation = {"brainId": brain.brain_id, "sessionId": session.session_id, "sequence": sequence,
@@ -489,8 +508,10 @@ def observe_mini_connected_visual(worker, brain, session, owner, params, decode,
                     "modality": modality, "sequence": sequence, "packetSha256": content, "rawPacketStored": False})
                 check()
                 if _suspended_frame is None:
-                    mount.commit_checkpoint(worker, brain, receipt_id, cancelled=stopped)
+                    mount.commit_checkpoint(worker, brain, receipt_id, cancelled=publication_cancelled)
                 else:
+                    if publication_cancelled():
+                        raise InterruptedError("Connected Mini packet stopped before suspended Root selection")
                     _suspended_frame.select(trace)
                 selected = True
                 if (_suspended_frame is None and recorder_clip and witnessed_codec is not None

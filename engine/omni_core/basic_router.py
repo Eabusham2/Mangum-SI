@@ -449,3 +449,6 @@ def retire_basic_router_namespace(namespace):
 
 __all__=["BasicRouterBirthSource","prepare_basic_router_birth","require_basic_router_birth",
     "BasicAssociativeSpikingRouter","BasicSparseSynapses","create_basic_router_view","require_basic_router_view","router_views"]
+
+from .exact_prefix_reuse import register_native_pure_module as _register_pure_module
+_register_pure_module(globals())

@@ -11,6 +11,7 @@ import threading
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 
+from omni_core.acceleration import acceleration_enabled, acceleration_scope
 from omni_core.mcp_sampling import (NativeSamplingCancelled, parse_approved_sampling, sample_native_mcp)
 from codec_gateway import CodecRuntimeCancelled
 
@@ -33,6 +34,9 @@ class SamplingRecord:
     result: dict | None = None
     error: dict | None = None
     result_lease: object = None
+    # Installation execution policy, not approved input or learned brain state.
+    # The issuing enqueue owns this choice even if the request waits for chat.
+    acceleration: bool = field(default_factory=acceleration_enabled)
 
     def release_input(self):
         self.request = None
@@ -61,7 +65,11 @@ class WorkerMcpSampling:
             "state": record.state, **({"result": record.result} if record.result is not None else {}),
             **({"error": record.error} if record.error is not None else {})}
 
-    def _sampling_owned_record(self, params):
+    def _sampling_owned_record(self, params, *, backend_request=False):
+        if backend_request and isinstance(params, dict):
+            # The serial dispatcher authenticates this host-only envelope
+            # before invoking mcp_sample. It is not reviewed sampling input.
+            params = {key: value for key, value in params.items() if key != "trustedBackendExtensions"}
         if (not isinstance(params, dict) or set(params) != {"brainId", "requestId", "inputSha256"}
                 or any(not isinstance(params[name], str) for name in params)):
             raise ValueError("native sampling control ownership is invalid")
@@ -92,6 +100,10 @@ class WorkerMcpSampling:
         if method == "mcp_sampling_enqueue":
             if not isinstance(params, dict) or not isinstance(params.get("brainId"), str) or not isinstance(params.get("approvedInputJson"), str):
                 raise ValueError("native sampling transport ownership is invalid")
+            acceleration = (admitted_request.get("accelerationEnabled", acceleration_enabled())
+                            if admitted_request is not None else acceleration_enabled())
+            if type(acceleration) is not bool:
+                raise ValueError("native sampling acceleration policy must be a boolean")
             # Merely checking residency is not authority to construct/load a
             # brain. The renderer/server can never call this protocol directly.
             brain = self.brains.get(params["brainId"])
@@ -125,7 +137,7 @@ class WorkerMcpSampling:
                                 "boundary": "turn" if prior.turn_id else "serial"}
                     allocation = retain_request_allocation(admitted_request) if admitted_request is not None else None
                     record = SamplingRecord(approved.brain_id, approved.request_id, approved.input_sha256,
-                                            approved.turn_id, approved, allocation, input_lease)
+                                            approved.turn_id, approved, allocation, input_lease, acceleration=acceleration)
                     input_lease = None
                     self._mcp_sampling_records[(approved.brain_id, approved.request_id)] = record
                     return {**self._sampling_status(record), "accepted": True, "boundary": "turn" if record.turn_id else "serial"}
@@ -164,7 +176,9 @@ class WorkerMcpSampling:
             # exact private request's cancellation flags. A codec challenge
             # must never borrow the main turn's control-tick cancellation.
             scope = gateway.scope(owner, lambda: self._sampling_interrupted(record)) if owner is not None else nullcontext()
-            with scope:
+            # This may run under an existing chat's Off scope. The nested
+            # record can narrow that choice, never turn the outer policy On.
+            with acceleration_scope(record.acceleration), scope:
                 result = sample_native_mcp(brain, record.request, cancelled=lambda: self._sampling_interrupted(record))
             # The result survives after the private token/cache lease closes,
             # until main has received it and explicitly consumes the receipt.
@@ -201,7 +215,7 @@ class WorkerMcpSampling:
 
     def mcp_sample(self, params, _request_id=None):
         with self._mcp_sampling_lock:
-            record = self._sampling_owned_record(params)
+            record = self._sampling_owned_record(params, backend_request=True)
             if record.turn_id:
                 raise ValueError("live turn sampling cannot re-enter the normal neural writer")
         brain = self.brains.get(record.brain_id)

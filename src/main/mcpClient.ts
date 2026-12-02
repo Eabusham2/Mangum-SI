@@ -19,7 +19,7 @@ import type {
 import type { BrainService, ExternalToolSchema } from "./brainService";
 import type { SecureSecretStore } from "./secureSecretStore";
 import {
-  McpRegistryStore, attachMcpInstance, attachMcpFork, mcpForkLineage, mcpServerVisible, mcpAccess, updateMcpAccess,
+  McpRegistryStore, attachMcpInstance, attachMcpFork, isCompanionMcpLabel, mcpForkLineage, mcpServerVisible, mcpAccess, updateMcpAccess,
   type McpRegistryDocument, type McpRegistryServer
 } from "./mcpRegistry";
 import { readMcpRpcResponse, parseMcpRpcMessages, McpResumableStreamError, type McpRpcMessage } from "./mcpStream";
@@ -84,6 +84,9 @@ export interface McpSettingsSnapshot {
 export interface McpSettingsExpected {
   brainId: string; settingsSha256: string; assertCurrent?(): Promise<void>;
 }
+
+interface CompanionSavedMcpReview { revision: string; label: string; endpoint: string; }
+interface CompanionSavedMcpGuard { signal: AbortSignal; assertCurrent(): Promise<void>; }
 
 interface JsonRpcResponse {
   jsonrpc?: string;
@@ -1140,6 +1143,35 @@ export class McpClientService {
     return this.serialize(async () => this.settingsProjection(brainId));
   }
 
+  /** Metadata only: never attach a brain, discover a tool, or reveal connection settings. */
+  inspectCompanionConnectionNames(brainId: string) {
+    safeId(brainId, "brain id");
+    return { revision: this.document.settingsRevision ?? 0,
+      servers: this.document.servers.filter(server =>
+        (!server.onlyBrainId || server.onlyBrainId === brainId) && isCompanionMcpLabel(server.label))
+        .map(server => {
+          const runtime = this.runtimes.get(runtimeKey(brainId, server.id));
+          const source = this.companionMcpReconnectionSource(brainId, server, runtime);
+          return { id: server.id, label: server.label, scope: server.onlyBrainId ? "instance" as const : "all" as const,
+            connected: runtime?.initialized === true && !runtime.controller.signal.aborted,
+            canRequestReconnect: !!source && this.disconnectedCompanionRuntime(source.runtime) };
+        })
+        .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id)) };
+  }
+
+  async renameCompanionConnection(brainId: string, serverId: string, label: string, revision: number,
+    assertCurrent: () => void): Promise<void> {
+    const guard = async () => {
+      assertCurrent();
+      if ((this.document.settingsRevision ?? 0) !== revision) throw new Error("The reviewed MCP connection settings changed.");
+    };
+    await guard();
+    const target = this.inspectCompanionConnectionNames(brainId).servers.find(server => server.id === serverId);
+    if (!target || !isCompanionMcpLabel(label) || label === target.label) throw new Error("The reviewed MCP display name is unavailable.");
+    await this.rename(brainId, serverId, label, { brainId,
+      settingsSha256: this.settingsProjection(brainId).expectedSettingsSha256, assertCurrent: guard });
+  }
+
   private async requireExpectedSettings(expected?: McpSettingsExpected): Promise<void> {
     if (!expected) return;
     safeId(expected.brainId, "brain id");
@@ -1478,6 +1510,78 @@ export class McpClientService {
     ])) };
   }
 
+  private companionMcpReconnectionSource(brainId: string, server: McpRegistryServer,
+    runtime = this.runtimes.get(runtimeKey(brainId, server.id))) {
+    if (!runtime || server.googleWorkspace || runtime.config.transport !== "http" ||
+        !runtime.config.url || runtime.config.url.length > 512 || !mcpAccess(this.document, brainId, server).effectiveEnabled ||
+        runtime.credentialsUpdating || runtime.controller.signal.aborted) return;
+    const endpoint = new URL(runtime.config.url);
+    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) return;
+    return { runtime, server, endpoint: runtime.config.url, controller: runtime.controller };
+  }
+
+  private savedMcpConnectionSource(brainId: string, serverId: string) {
+    safeId(brainId, "brain id"); safeId(serverId, "server id");
+    const server = this.document.servers.find(item => item.id === serverId);
+    const source = server && this.companionMcpReconnectionSource(brainId, server);
+    if (source) return { ...source, settings: this.settingsProjection(brainId).expectedSettingsSha256 };
+  }
+
+  private disconnectedCompanionRuntime(runtime: McpRuntime): boolean {
+    return !runtime.initialized && !runtime.initialization && !runtime.refresh && !runtime.sessionId && !runtime.legacySse;
+  }
+
+  private async savedMcpConnectionAuthority(brainId: string, serverId: string) {
+    const before = this.savedMcpConnectionSource(brainId, serverId);
+    if (!before) return;
+    const [credential, oauth] = await Promise.all([
+      this.secrets.revision(before.server.credentialId), this.oauth.authorizationIdentity(serverId)
+    ]);
+    const after = this.savedMcpConnectionSource(brainId, serverId);
+    if (oauth !== undefined || !after || after.runtime !== before.runtime || after.controller !== before.controller ||
+        after.settings !== before.settings) return;
+    return { ...after, scope: sha256(JSON.stringify(["omni-companion-mcp-reconnect-v1", brainId, serverId, after.settings, credential ?? null])) };
+  }
+
+  /** Local-only disclosure; no registration, credential refresh, or network call. */
+  async inspectCompanionSavedConnection(brainId: string, serverId: string): Promise<CompanionSavedMcpReview | undefined> {
+    const source = await this.savedMcpConnectionAuthority(brainId, serverId);
+    if (!source || !this.disconnectedCompanionRuntime(source.runtime)) return;
+    const connection = this.hostConnection(brainId, serverId);
+    return { revision: sha256(JSON.stringify([source.scope, connection.connectionId])), label: source.server.label, endpoint: source.endpoint };
+  }
+
+  /** Reuses Studio's standard handshake, never the tool refresh/replay path. */
+  async reconnectCompanionSavedConnection(brainId: string, serverId: string, revision: string, guard: CompanionSavedMcpGuard): Promise<boolean> {
+    guard.signal.throwIfAborted();
+    await guard.assertCurrent();
+    const source = await this.savedMcpConnectionAuthority(brainId, serverId);
+    const current = source && this.hostConnection(brainId, serverId);
+    if (!source || !current || sha256(JSON.stringify([source.scope, current.connectionId])) !== revision ||
+        !this.disconnectedCompanionRuntime(source.runtime)) {
+      throw new Error("The reviewed Studio connection changed or is no longer eligible.");
+    }
+    const assertCurrent = async () => {
+      guard.signal.throwIfAborted();
+      const candidate = await this.savedMcpConnectionAuthority(brainId, serverId);
+      if (!candidate || candidate.runtime !== source.runtime || candidate.controller !== source.controller || candidate.scope !== source.scope)
+        throw new Error("The reviewed Studio connection changed.");
+      await guard.assertCurrent();
+      guard.signal.throwIfAborted();
+      const resident = this.savedMcpConnectionSource(brainId, serverId);
+      if (resident?.runtime !== source.runtime || resident.controller !== source.controller || resident.settings !== source.settings)
+        throw new Error("The reviewed Studio connection changed.");
+    };
+    try {
+      await this.initializeRuntime(source.runtime, guard.signal, assertCurrent);
+      return this.hostConnection(brainId, serverId).ready;
+    } catch (error) {
+      // Retire a partial local handshake without retrying or dispatching another request.
+      if (source.runtime.controller === source.controller && !source.runtime.initialized && source.runtime.sessionId) this.expireHttpSession(source.runtime);
+      throw error;
+    }
+  }
+
   /** No registry attachment, credential read or network request to present availability. */
   inspectCompanionGoogleWorkspace(brainId: string): { revision: string } | undefined {
     if (this.googleWorkspaceLogin) return;
@@ -1679,11 +1783,13 @@ export class McpClientService {
     params: Record<string, unknown>,
     notification = false,
     signal?: AbortSignal,
-    context?: McpRpcContext
+    context?: McpRpcContext,
+    checkStudioReconnect?: () => Promise<void>
   ): Promise<JsonRpcResponse | undefined> {
     const id = notification ? undefined : randomUUID();
     this.requireEnabled(runtime);
-    const token = await this.tokenFor(runtime);
+    if (checkStudioReconnect) { signal?.throwIfAborted(); await checkStudioReconnect(); signal?.throwIfAborted(); }
+    const token = checkStudioReconnect ? await this.secrets.get(this.definition(runtime.config.id).credentialId) : await this.tokenFor(runtime);
     this.requireEnabled(runtime);
     const body = encodeRpcMessage({ jsonrpc: "2.0", ...(id ? { id } : {}), method, params });
     const sessionId = runtime.sessionId;
@@ -1723,6 +1829,7 @@ export class McpClientService {
     requestSignal.addEventListener("abort", cancel, { once: true });
     try {
       requestSignal.throwIfAborted();
+      await checkStudioReconnect?.();
       await context?.beforeSend?.(); requestSignal.throwIfAborted(); this.requireEnabled(runtime);
       dispatched = true;
       const response = await this.fetcher(endpoint, {
@@ -1730,7 +1837,7 @@ export class McpClientService {
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        if (method === "initialize" && !sessionId && [400, 404, 405].includes(response.status) &&
+        if (!checkStudioReconnect && method === "initialize" && !sessionId && [400, 404, 405].includes(response.status) &&
           this.authKey(runtime.config.id) !== GOOGLE_WORKSPACE_ACCOUNT) {
           const legacy: McpLegacySseSession = new McpLegacySseSession({ endpoint, fetcher: this.fetcher,
             maximumBytes: MAX_MCP_MESSAGE_BYTES, signal: runtime.controller.signal,
@@ -1759,6 +1866,10 @@ export class McpClientService {
         throw new Error(`MCP server returned HTTP ${response.status}.`);
       }
       if (method === "initialize") {
+        if (checkStudioReconnect && requestSignal.aborted) {
+          await response.body?.cancel().catch(() => undefined);
+          requestSignal.throwIfAborted();
+        }
         const initializedSessionId = response.headers.get("mcp-session-id");
         if (initializedSessionId && !/^[\x21-\x7e]+$/.test(initializedSessionId)) {
           await response.body?.cancel().catch(() => undefined);
@@ -1777,7 +1888,7 @@ export class McpClientService {
       for (;;) {
         try {
           return await readMcpRpcResponse(streamed, id!, MAX_MCP_MESSAGE_BYTES,
-            (message) => (runtime.sessionEpoch ?? 0) === sessionEpoch ? this.serverMessage(runtime, message, call) : undefined, requestSignal,
+            (message) => !checkStudioReconnect && (runtime.sessionEpoch ?? 0) === sessionEpoch ? this.serverMessage(runtime, message, call) : undefined, requestSignal,
             { resumable: method !== "initialize", ...(resume ? { lastEventId: resume.lastEventId, retryMilliseconds: resume.retryMilliseconds } : {}),
               acceptEvent: event => this.acceptSseEvent(runtime, event), delivered: event => this.deliveredSseEvent(runtime, event) });
         } catch (error) {
@@ -1969,14 +2080,15 @@ export class McpClientService {
     method: string,
     params: Record<string, unknown>,
     signal?: AbortSignal,
-    context?: McpRpcContext
+    context?: McpRpcContext,
+    checkStudioReconnect?: () => Promise<void>
   ): Promise<unknown> {
     this.requireEnabled(runtime);
     const combinedSignal = AbortSignal.any([runtime.controller.signal, signal ?? new AbortController().signal]);
     combinedSignal.throwIfAborted();
     let response: JsonRpcResponse | undefined;
     if (runtime.config.transport === "http") {
-      response = await this.httpRpc(runtime, method, params, false, combinedSignal, context);
+      response = await this.httpRpc(runtime, method, params, false, combinedSignal, context, checkStudioReconnect);
     } else {
       if (!runtime.stdio) {
         const session: StdioRpcSession = new StdioRpcSession(runtime.config.command!, runtime.config.args ?? [],
@@ -2031,12 +2143,12 @@ export class McpClientService {
     return response.result;
   }
 
-  private initializeRuntime(runtime: McpRuntime, signal?: AbortSignal): Promise<void> {
+  private initializeRuntime(runtime: McpRuntime, signal?: AbortSignal, checkStudioReconnect?: () => Promise<void>): Promise<void> {
     this.requireEnabled(runtime);
     if (runtime.initialized) return Promise.resolve();
     if (runtime.initialization) return runtime.initialization;
     const operation = this.handshakeRuntime(runtime, AbortSignal.any([runtime.controller.signal,
-      signal ?? new AbortController().signal]));
+      signal ?? new AbortController().signal]), checkStudioReconnect);
     runtime.initialization = operation;
     void operation.finally(() => {
       if (runtime.initialization === operation) runtime.initialization = undefined;
@@ -2044,7 +2156,7 @@ export class McpClientService {
     return operation;
   }
 
-  private async handshakeRuntime(runtime: McpRuntime, signal: AbortSignal): Promise<void> {
+  private async handshakeRuntime(runtime: McpRuntime, signal: AbortSignal, checkStudioReconnect?: () => Promise<void>): Promise<void> {
     const result = record(await this.rpc(runtime, "initialize", {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: { ...(this.hostInteractions.elicit ? { elicitation: { form: {}, url: {} } } : {}),
@@ -2053,7 +2165,7 @@ export class McpClientService {
         ...(this.standardHost.roots ? { roots: { listChanged: true } } : {}),
         ...(this.appHost ? { extensions: { [MCP_APP_EXTENSION]: { mimeTypes: [MCP_APP_MIME] } } } : {}) },
       clientInfo: { name: "Omni AGI Studio", version: "2.0.0" }
-    }, signal));
+    }, signal, undefined, checkStudioReconnect));
     if (typeof result.protocolVersion !== "string" || !SUPPORTED_MCP_PROTOCOL_VERSIONS.has(result.protocolVersion)) {
       throw new Error("MCP server selected an unsupported protocol version.");
     }
@@ -2064,10 +2176,11 @@ export class McpClientService {
     runtime.pagination?.clear(); this.loseSubscriptions(runtime, "session-initialized");
     if (runtime.legacySse) runtime.transportObservation = { ...runtime.transportObservation, eventStream: "listening", httpMode: "legacy-sse" };
     if (runtime.config.transport === "http") {
-      await this.httpRpc(runtime, "notifications/initialized", {}, true, signal);
+      await this.httpRpc(runtime, "notifications/initialized", {}, true, signal, undefined, checkStudioReconnect);
     } else {
       runtime.stdio!.notify("notifications/initialized");
     }
+    await checkStudioReconnect?.();
     signal.throwIfAborted();
     this.requireEnabled(runtime);
     runtime.initialized = true;

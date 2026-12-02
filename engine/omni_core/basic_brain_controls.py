@@ -15,6 +15,7 @@ import weakref
 import torch
 from torch.utils._python_dispatch import _get_current_dispatch_mode
 
+from .basic_best_work_reads import host_read
 from .basic_packed_owner import (_BasicOutputStorage, _Fence, _tensor_binding, _safe_bytes,
     BasicOwnerCleanupPending, BasicSourceIntegrityError)
 from . import basic_tables as T
@@ -483,6 +484,8 @@ def basic_rotary_configure(module, max_seq_len):
 
 
 def basic_rotary_ensure(module, sequence, device):
+    borrowed = host_read("rotary", module, sequence, device)
+    if borrowed is not NotImplemented: return borrowed
     binding = _binding(module)
     if binding is None: return False
     if torch.device(device).type != "cpu": raise RuntimeError("Basic derived RoPE activity is CPU-only")

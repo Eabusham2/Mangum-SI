@@ -8,10 +8,10 @@ from omni_core.registered_geometry_holdouts import load_registered_geometry_hold
 from tests.engine import test_nap_development as fixtures
 
 
-def _prepared(training_input):
+def _prepared(training_input, *, filename="config.json"):
     def row(seed, config):
         family = "owner-config-checklist"
-        case = {"instruction": "Write a checklist of required settings.", "inputs": {"config.json": config},
+        case = {"instruction": "Write a checklist of required settings.", "inputs": {filename: config},
                 "expectedOutputs": {"checklist.md": "- [ ] Keep the settings for case " + str(seed)}}
         contract = create_owner_practice_contract(seed, family, case)
         return {"family": family, "seed": seed, "ownerCase": case, "contractSha256": contract.digest}
@@ -36,6 +36,9 @@ def test_registered_holdout_cannot_be_reused_as_a_practice_json_value(registered
         reused = _prepared('{"label":"' + registered_text + '"}')
         with pytest.raises(ValueError, match="overlaps registered"):
             practice.require_practice_geometry_independence(reused, geometry, case.policy)
+        log = _prepared('{"label":"first log record"}\n{"label":"' + registered_text + '"}\n', filename="events.ndjson")
+        with pytest.raises(ValueError, match="overlaps registered"):
+            practice.require_practice_geometry_independence(log, geometry, case.policy)
         altered = deepcopy(ordinary)
         altered["trainingTasks"][0]["seed"] += 1
         with pytest.raises(ValueError):

@@ -148,8 +148,9 @@ def _require_neutral_working(db, source_id, extent, payer, cancelled):
 
 
 def _role(image, role, owner, payer, cancelled):
+    from .mini_connected_lifecycle_store import DDL as _LIFECYCLE_DDL, TABLE as _LIFECYCLE_TABLE
     from .mini_connected_merge_afterimages import _DDL as _AFTERIMAGE_DDL, _TABLE as _AFTERIMAGE_TABLE
-    from .mini_connected_resident_working import _DDL as _RESIDENT_DDL, _TABLE as _RESIDENT_TABLE
+    from .mini_connected_resident_working import _ARCHIVE_DDL, _ARCHIVE_TABLE, _DDL as _RESIDENT_DDL, _TABLE as _RESIDENT_TABLE
 
     _no_sidecars(image.path)
     with payer.reserve_ram(2 * 1024 * 1024, "Connected Mini application rebind SQLite role verification"), \
@@ -160,7 +161,9 @@ def _role(image, role, owner, payer, cancelled):
             raise ValueError("Connected Mini application rebind SQLite integrity differs")
         if role != "conversation":
             # Read bounded object declarations before allowing opaque byte copies.
-            records = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema LIMIT 11").fetchall()
+            # Fetch one object beyond the largest known working-role schema
+            # so an extra table cannot hide behind the bounded census.
+            records = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema LIMIT 13").fetchall()
             actual = _schema(*records)
             expected = _REPLAY if role == "replay" else {**_WORKING,
                 **(_CLOCK if "working_activity_clock" in actual else {}),
@@ -168,7 +171,9 @@ def _role(image, role, owner, payer, cancelled):
                 **(_schema(("table", _AFTERIMAGE_TABLE, _AFTERIMAGE_TABLE, _AFTERIMAGE_DDL),
                     ("index", f"sqlite_autoindex_{_AFTERIMAGE_TABLE}_1", _AFTERIMAGE_TABLE, None))
                     if _AFTERIMAGE_TABLE in actual else {}),
-                **(_schema(("table", _RESIDENT_TABLE, _RESIDENT_TABLE, _RESIDENT_DDL)) if _RESIDENT_TABLE in actual else {})}
+                **(_schema(("table", _RESIDENT_TABLE, _RESIDENT_TABLE, _RESIDENT_DDL)) if _RESIDENT_TABLE in actual else {}),
+                **(_schema(("table", _ARCHIVE_TABLE, _ARCHIVE_TABLE, _ARCHIVE_DDL)) if _ARCHIVE_TABLE in actual else {}),
+                **(_schema(("table", _LIFECYCLE_TABLE, _LIFECYCLE_TABLE, _LIFECYCLE_DDL)) if _LIFECYCLE_TABLE in actual else {})}
             if (len(records) != len(expected) or actual != expected or db.execute("PRAGMA user_version").fetchone() != (0,)
                     or db.execute("PRAGMA application_id").fetchone() != (0,) or db.execute(
                     "SELECT 1 FROM sqlite_sequence WHERE name IS NOT ? LIMIT 1", ("replay" if role == "replay" else "working_pages",)).fetchone()):
@@ -178,6 +183,12 @@ def _role(image, role, owner, payer, cancelled):
                 if _AFTERIMAGE_TABLE in actual and db.execute(
                         f"SELECT 1 FROM {_AFTERIMAGE_TABLE} WHERE source_brain_id=? LIMIT 1", (owner,)).fetchone():
                     raise ValueError("Connected Mini saved afterimage receipt cannot belong to the joint working owner")
+                if _ARCHIVE_TABLE in actual and db.execute(
+                        f"SELECT 1 FROM {_ARCHIVE_TABLE} WHERE source_graph_id=? LIMIT 1", (owner,)).fetchone():
+                    raise ValueError("Connected Mini dormant resident payload cannot belong to the joint working owner")
+                if _LIFECYCLE_TABLE in actual and db.execute(
+                        f"SELECT 1 FROM {_LIFECYCLE_TABLE} WHERE source_id=? LIMIT 1", (owner,)).fetchone():
+                    raise ValueError("Connected Mini regional lifecycle cannot belong to the joint working owner")
     _no_sidecars(image.path)
 
 

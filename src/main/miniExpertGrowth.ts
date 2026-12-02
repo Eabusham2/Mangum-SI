@@ -13,6 +13,7 @@ const exact = (value: bigint): number => {
 interface MiniExpertOwnerExtent {
   readonly tensorPrefix: string;
   readonly streams: Readonly<Record<string, number>>;
+  readonly operator: { readonly rows: number; readonly columns: number; readonly ranks: readonly number[]; readonly kind: "linear" | "gain" };
 }
 
 export interface MiniExpertInventory {
@@ -67,7 +68,9 @@ export function checkedMiniExpertInventory(descriptor: MiniNativeArchitectureDes
   for (let index = 0; index < expertCount; index++) {
     cohortNames(index).forEach((name, role) => {
       if (!members.delete(name)) throw new Error("Mini host expert cohort has a gap or foreign owner.");
-      owners.set(name, { tensorPrefix: `forest.${name}${role ? ".owner" : ""}`, streams: streams[role]! });
+      const source = cohort.owners[role]!, layout = layouts.get(names[role]!);
+      owners.set(name, { tensorPrefix: `forest.${name}${role ? ".owner" : ""}`, streams: streams[role]!,
+        operator: { rows: source.rows, columns: source.columns, ranks: layout ? Array(layout.parts).fill(layout.rank) : [], kind: role === 0 ? "gain" : "linear" } });
     });
   }
   const count = BigInt(expertCount);

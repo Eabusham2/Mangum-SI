@@ -51,7 +51,6 @@ class _GainView(nn.Module):
         master, reservations = binding
         if master.shape != (self.owner.length,):
             raise RuntimeError("Mini gain lost its exact FP32 master geometry")
-        reservations.enter_context(self._pager.shared_resource_policy.reserve_ram(size, "Mini gain QAT graph admission"))
         return mini_qat_vector(master).to(dtype=torch.float64)
 
     @staticmethod
@@ -89,7 +88,9 @@ class MiniNativeRMSNorm(_GainView):
                             else activity_geometry(inputs, self.dimensions, allow_grad=True))
         scratch = 4096 + 56 * inputs.numel() + 32 * (samples + self.dimensions)
         if binding is not None:
-            return self._compute(inputs, self._admit_training(binding, 2 * scratch))
+            from .mini_training_spill import mini_qat_operation
+            with mini_qat_operation(self._pager, binding[1], 2 * scratch, "Mini gain QAT graph admission"):
+                return self._compute(inputs, self._admit_training(binding, 2 * scratch))
         with self._pager.shared_resource_policy.reserve_ram(scratch, "Mini RMS activity and output") as lease:
             with self.owner.inference(pager=self._pager) as source:
                 delta = torch.tensor(source.values, dtype=torch.float64, device="cpu")
@@ -123,7 +124,9 @@ class MiniNativeScalar(_GainView):
         binding = self._training_binding()
         scratch = 4096 + 32 * self.digits
         if binding is not None:
-            return self._compute(self._admit_training(binding, 2 * scratch))
+            from .mini_training_spill import mini_qat_operation
+            with mini_qat_operation(self._pager, binding[1], 2 * scratch, "Mini gain QAT graph admission"):
+                return self._compute(self._admit_training(binding, 2 * scratch))
         with self._pager.shared_resource_policy.reserve_ram(scratch, "Mini residual scalar output") as lease:
             with self.owner.inference(pager=self._pager) as source:
                 corrections = torch.tensor(source.values, dtype=torch.float64, device="cpu")

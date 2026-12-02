@@ -393,7 +393,7 @@ class MiniConnectedCheckpoint:
 
 @contextmanager
 def open_mini_connected_checkpoint(storage, weights, working, scratch_directory, *, cancelled=None, _resume_checkpoint=None,
-                                   _region_scratch_bytes=()):
+                                   _region_scratch_bytes=(), _region_cpu_hot_bytes=(), _region_resident_bytes=()):
     """Open only the retained sources and bank selected by this actual Root."""
     if (type(weights) is not NativeCorePager or type(working) is not WorkingAttentionPager
             or type(weights.shared_resource_policy) is not ResourcePolicy
@@ -436,7 +436,8 @@ def open_mini_connected_checkpoint(storage, weights, working, scratch_directory,
                 expected_sha256=receipt["sha256"], cancelled=cancelled)
             decoder = load_mini_connected_decoder(stage, descriptor, links, working, scratch_directory,
                 cancelled=cancelled, _overlays=overlays, _expert_growth=root.get("expertGrowth"), _depth_growth=root.get(_DEPTH),
-                _router_growth=root.get(_ROUTER), _region_scratch_bytes=_region_scratch_bytes)
+                _router_growth=root.get(_ROUTER), _region_scratch_bytes=_region_scratch_bytes,
+                _region_cpu_hot_bytes=_region_cpu_hot_bytes, _region_resident_bytes=_region_resident_bytes)
             lifetime.callback(decoder.close)
             if _current(engine, payer)[1] != root_sha:
                 raise ValueError("Connected Mini Root changed while opening its native generation")

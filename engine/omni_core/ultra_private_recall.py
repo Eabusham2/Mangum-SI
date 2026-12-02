@@ -137,3 +137,7 @@ class UltraPrivateRecallOwner:
         except BaseException as error:
             _RETAINED.add(self)
             raise UltraPrivateRecallCleanupError(self, error) from error
+
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_wave_recall_helpers
+_register_wave_recall_helpers(globals())

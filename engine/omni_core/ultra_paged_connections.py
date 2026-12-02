@@ -347,6 +347,7 @@ class _Transaction:
             batch = _Batch(store, {}, estimate, metadata)
             self.batches.append(batch)
             store.save({"pages": dict(self.pending)}, 0)
+            self.pool._execution_io["coreWriteBytes"] += sum(len(value) for value in self.pending.values())
             blobs = store.load(lazy=True)["pages"]
             if set(blobs) != set(self.pending): raise UltraConnectionError("packed page batch closure changed")
             batch.disk_bytes = self.pool._batch_disk_bytes(store)
@@ -442,6 +443,10 @@ class UltraPagePool:
         if reserve_spill is not None and not callable(reserve_spill): raise TypeError("disk reservation hook must be callable")
         self._pages, self._batches, self._cache = {}, [], OrderedDict()
         self._packed_read_prices = []
+        # Actual logical packed-file I/O, never physical-disk throughput or
+        # a fabricated legacy16 owner/accelerator counter. All writes and
+        # borrows already hold this pool's lock.
+        self._execution_io = {"coreReadBytes": 0, "coreWriteBytes": 0}
         self._retired_pins, self._retired_cache, self._retired_batches, self._retired_clients = deque(), deque(), deque(), deque()
         self._pin_count, self._cache_used, self._closed, self._busy = 0, 0, False, False
         self._lock = threading.RLock()
@@ -506,6 +511,11 @@ class UltraPagePool:
         return sum(batch.disk_bytes for batch in batches.values() if not batch.removed)
     @property
     def cached_bytes(self): return self._cache_used
+
+    def execution_io_counters(self):
+        with self._lock:
+            if self._closed: raise RuntimeError("Ultra packed I/O counters outlived their real pool")
+            return dict(self._execution_io)
 
     def trim_cache(self, target_bytes, *, cancelled=None):
         """Reclaim actual decoded cache only, never canonical packed pages.
@@ -643,6 +653,7 @@ class UltraPagePool:
                 reserve = lambda _size, _purpose: _NoopContext()
                 data = (page.blob.materialize(reserve=reserve) if _held_pages is None
                         else page.blob.materialize(reserve=reserve, _held_pages=_held_pages))
+                self._execution_io["coreReadBytes"] += len(data)
                 if len(data) != page.size or hashlib.sha256(data).hexdigest() != page.digest:
                     raise UltraConnectionError("packed page content digest changed")
                 if self._cache_used + page.size <= self.cache_bytes:

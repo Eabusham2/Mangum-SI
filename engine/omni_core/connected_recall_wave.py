@@ -59,10 +59,18 @@ class PreparedConnectedRecallWave:
         self.rows, self.policy, self.cancelled, self.closed = [], policy, cancelled, False
         self.decoder = decoder
         self._mini = None
+        self._ultra = None
         if vars(decoder).get("mini_memory") is not None:
             from .mini_connected_recall_wave import PreparedMiniRecallWave
 
             self._mini = PreparedMiniRecallWave(decoder, policy, cancelled=cancelled)
+            return
+        from .connected_regions import ConnectedOmniDecoder
+        from .ultra_native_cortical_runtime import has_cortical_runtime
+        if type(decoder) is ConnectedOmniDecoder and has_cortical_runtime(decoder):
+            from .ultra_best_work_recall import PreparedUltraRecallWave
+
+            self._ultra = PreparedUltraRecallWave(decoder, policy, cancelled=cancelled)
             return
         self.regions = tuple(region for region in decoder.modules() if isinstance(region, NativeRegion))
         for region in self.regions:
@@ -92,6 +100,8 @@ class PreparedConnectedRecallWave:
         self.check()
         if self._mini is not None:
             return self._mini.validate()
+        if self._ultra is not None:
+            return self._ultra.validate()
         if tuple(region for region in self.decoder.modules() if isinstance(region, NativeRegion)) != self.regions:
             raise RuntimeError("connected recall topology changed before delivery")
         for region, binding, graph, snapshot in self.rows:
@@ -118,6 +128,11 @@ class PreparedConnectedRecallWave:
             if self._mini is not None:
                 with self._mini.worker(stopped) as mini_bindings:
                     token = _BINDINGS.set(mini_bindings)
+                    yield
+                return
+            if self._ultra is not None:
+                with self._ultra.worker(stopped) as ultra_bindings:
+                    token = _BINDINGS.set(ultra_bindings)
                     yield
                 return
             for region, binding, graph, _snapshot in self.rows:
@@ -153,6 +168,9 @@ class PreparedConnectedRecallWave:
         if self._mini is not None:
             self._mini.close()
             self._mini = None
+        if self._ultra is not None:
+            self._ultra.close()
+            self._ultra = None
         self.closed = True
         self.rows.clear()
         self.regions = ()

@@ -7,6 +7,7 @@ from .mini_connected_sensory_windows import mini_sensory_window_binding
 
 AUDIO_KIND = "audio-conversation"
 AUDIO_SOURCE = "conversation-audio"
+AUDIO_IMPORTANCE = .7
 
 
 def audio_fingerprint(input_sha256):
@@ -43,12 +44,19 @@ def admit_mini_connected_audio_input(brain, turn_id, identity, cue, decoded, pri
     mount = brain._mini_connected_mount
     worker = mount.request.worker
     digest = identity["inputSha256"]
+    source_hashes = (digest, identity["attachment"]["contentSha256"])
     operation = sha256((brain.brain_id + "\0" + turn_id + "\0accepted-input-v1").encode()).hexdigest()
     mount.require_checkpoint_authority(worker, brain, operation)
-    reject_source(brain, hashes=(digest, identity["attachment"]["contentSha256"]), turn_ids=(turn_id,))
+    reject_source(brain, hashes=source_hashes, turn_ids=(turn_id,))
 
     def stopped():
         return worker._cooperative_cancel.is_set() or (cancel_check is not None and cancel_check())
+
+    def publication_cancelled():
+        if stopped():
+            return True
+        reject_source(brain, hashes=source_hashes, turn_ids=(turn_id,))
+        return False
 
     def preview(accepted, vector, *, previous):
         hits = ()
@@ -73,7 +81,8 @@ def admit_mini_connected_audio_input(brain, turn_id, identity, cue, decoded, pri
             or audio_receipt["decodedWindows"] != (audio_receipt["modelSamples"] + window - 1) // window):
         raise ValueError("Connected Mini audio did not account for each exact native sample window")
     try:
-        regions = brain.memory._learn_admitted_chat_audio(cue, digest, cancelled=stopped)
+        learned = brain.memory._learn_admitted_chat_audio(cue, digest, cancelled=stopped)
+        regions = [{"regionId": row["regionId"], "assemblyId": row["assembly_id"]} for row in learned]
         now, epoch = _iso_now(), brain._attention_epoch()
         human = {"id": uuid4().hex, "role": "human", "content": "", "created_at": now,
             "attention_epoch": epoch, "turn_id": turn_id, "input_accepted_before_reply": True,
@@ -86,10 +95,16 @@ def admit_mini_connected_audio_input(brain, turn_id, identity, cue, decoded, pri
         retained = retained_mini_chat_audio(brain, accepted, audio_receipt)
         experience = preview(accepted, retained, previous=False)
         experience.update(assemblies_created=len(regions), preview=False)
+        if getattr(brain, "_mini_connected_regional_lifecycles", None):
+            from .mini_connected_lifecycle_runtime import settle_regional_admissions
+
+            settled = settle_regional_admissions(brain, learned, experience, source=AUDIO_SOURCE,
+                importance=AUDIO_IMPORTANCE, sensory=True, cancelled=publication_cancelled)
+            experience["memory_settling"]["regionalLifecyclesAdvanced"] = len(settled)
         brain.messages.append(human)
         brain.traces.append({"id": operation, "created_at": now, "attention_epoch": epoch,
             "kind": "chat-input-accepted", "inputAccepted": accepted})
-        mount.commit_checkpoint(worker, brain, operation, cancelled=stopped)
+        mount.commit_checkpoint(worker, brain, operation, cancelled=publication_cancelled)
         brain.accepted_chat_inputs = [accepted]
     except BaseException:
         mount.retiring = True  # Only the last exact selected Root may recover.

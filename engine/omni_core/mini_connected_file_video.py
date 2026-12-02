@@ -10,6 +10,7 @@ import struct
 import torch
 from torch.nn import functional as F
 
+from .mini_connected_file_lifecycle import RECORD_IMPORTANCE, record_lifecycle_admission, settle_file_media_lifecycle
 from .mini_connected_file_media import _codec_digests, _file_media_saved_activations, _file_media_trial
 from .mini_connected_layout import is_mini_connected_digest
 from .mini_connected_learning import _mounted_graph
@@ -187,15 +188,17 @@ def _record_windows(brain, mount, hosts, file, canvas, geometry, content, label,
     if processed != geometry["processedFrames"] or windows != geometry["windows"] or not math.isfinite(loss_sum):
         raise ValueError("Connected Mini GIF did not cover its exact real frame count")
 
-    result = []
+    result, admitted = [], []
     for region, host, total, local in zip(regions, hosts, sums, children, strict=True):
         boundary()
         row = host.memory.learn_vector(total / windows, fingerprint=f"{content}:record", kind="video",
-            source="media", source_label=label, child_ids=local, importance=.82)
+            source="media", source_label=label, child_ids=local, importance=RECORD_IMPORTANCE)
         identity = region.identity.region_id
+        effect = record_lifecycle_admission(region, row)
+        admitted.append(effect)
         result.append({"regionId": identity, "windowAssemblyIds": [identity + "/" + child for child in local],
-                       "wholeRecordAssemblyId": identity + "/" + str(row["assembly_id"])})
-    return loss_sum / windows, result
+                       "wholeRecordAssemblyId": effect["assembly_id"]})
+    return loss_sum / windows, result, tuple(admitted)
 
 
 def _completed_video(brain, trace_id, content, name_sha, transaction, geometry, budget, parser_alias=None):
@@ -273,7 +276,7 @@ def ingest_mini_connected_video(worker, brain, path, *, source_name, content_sha
     profile = mini_connected_video_profile(path, source_name, parser_alias=parser_alias)
     trace_id = sha256((brain.brain_id + "\0" + transaction_key + "\0" + profile).encode()).hexdigest()
     mount.require_checkpoint_authority(worker, brain, trace_id)
-    reject_source(brain, hashes=(content_sha256,))
+    reject_source(brain, hashes=(content_sha256,), logical_ids=("trace:" + trace_id,))
     name_sha = sha256(source_name.encode()).hexdigest()
     working, side, window = brain.working_attention_pager, brain.config.image_size, brain.config.video_frames
     if type(side) is not int or side < 4 or side % 4 or type(window) is not int or window < 2:
@@ -305,6 +308,7 @@ def ingest_mini_connected_video(worker, brain, path, *, source_name, content_sha
             if stopped():
                 return True
             require_source()
+            reject_source(brain, hashes=(content_sha256,), logical_ids=("trace:" + trace_id,))
             return False
 
         windows = (frames + window - 1) // window
@@ -327,8 +331,9 @@ def ingest_mini_connected_video(worker, brain, path, *, source_name, content_sha
             with brain.resource_policy.reserve_ram(codec_budget, "Connected Mini exact GIF canvas and frame window"):
                 boundary()
                 try:
-                    loss, regions = _record_windows(brain, mount, hosts, file, (width, height), geometry,
-                                                   content_sha256, source_name, trace_id, boundary)
+                    loss, regions, admitted = _record_windows(brain, mount, hosts, file, (width, height), geometry,
+                                                            content_sha256, source_name, trace_id, boundary)
+                    settle_file_media_lifecycle(brain, admitted, loss, kind="video", cancelled=checkpoint_cancelled)
                     receipt = {"transactionKey": transaction_key, "contentSha256": content_sha256, "sourceNameSha256": name_sha,
                                "loss": loss, "regions": regions, **geometry}
                     if parser_alias is not None:

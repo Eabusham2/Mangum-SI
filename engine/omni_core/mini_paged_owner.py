@@ -226,7 +226,13 @@ class _MiniUpdate:
             raise RuntimeError("Mini projection revision exhausted")
         self._staging = True
         try:
-            self._candidate = freeze_mini_training_state(self._owner.layout, self._training_state)
+            spill = getattr(self, "_spill", None)
+            if spill is None:
+                self._candidate = freeze_mini_training_state(self._owner.layout, self._training_state)
+            else:
+                with spill.owner_working():
+                    self._candidate = spill.stage_candidate(self._owner,
+                        freeze_mini_training_state(self._owner.layout, self._training_state))
         finally:
             self._staging = False
 
@@ -592,6 +598,13 @@ def mini_group_update(
         if owner in seen:
             raise ValueError("Mini group cannot repeat a duplicate owner")
         seen.add(owner)
+
+    from .mini_training_spill import mini_training_spill_if_needed
+    spill = mini_training_spill_if_needed(pager, expected_revisions)
+    if spill is not None:
+        with spill.activate() as updates:
+            yield updates
+        return
 
     with ExitStack() as operations, ExitStack() as pins:
         for owner, _ in expected_revisions:

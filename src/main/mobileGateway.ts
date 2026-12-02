@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
@@ -175,17 +175,25 @@ interface MobileInheritedFilesHost extends Pick<InheritedTaskFiles, "prepare" | 
   consent(review: InheritedTaskFileReview, labels: { brainName: string; deviceName: string }, signal: AbortSignal): Promise<(() => void) | undefined>;
 }
 
+interface MobileSavedConnectionReview { revision: string; label: string; endpoint: string; }
+interface MobileSavedConnectionHost {
+  inspect(brainId: string, serverId: string): Promise<MobileSavedConnectionReview | undefined>;
+  consent(review: MobileSavedConnectionReview, labels: { brainName: string; deviceName: string }, signal: AbortSignal): Promise<(() => void) | undefined>;
+  reconnect(brainId: string, serverId: string, revision: string, guard: { signal: AbortSignal; assertCurrent(): Promise<void> }): Promise<boolean>;
+}
+type MobileSavedConnectionTarget = { serverId: string; local: MobileSavedConnectionReview };
+
 interface MobileResumeInspection {
   attachment: InstanceResumeAttachment;
   fileReview?: InheritedTaskFileReview;
+  reconnectReview?: MobileSavedConnectionTarget;
 }
 
-function sameMobileResume(expected: InstanceResumeAttachment, current: InstanceResumeAttachment | undefined): boolean {
-  return current !== undefined && current.brainId === expected.brainId && current.inheritedExecutionId === expected.inheritedExecutionId &&
-    current.frontier.turnId === expected.frontier.turnId && current.frontier.checkpointId === expected.frontier.checkpointId &&
-    current.companionResuspensionSha256 === expected.companionResuspensionSha256 &&
-    current.frontier.inputSha256 === expected.frontier.inputSha256 && current.input === expected.input &&
-    current.frontier.lastStreamSequence === expected.frontier.lastStreamSequence && current.publishedText === expected.publishedText;
+function mobileResumeRevision(attachment: InstanceResumeAttachment): string {
+  const { brainId, inheritedExecutionId, frontier, companionResuspensionSha256, publishedText, input } = attachment;
+  return createHash("sha256").update(JSON.stringify([brainId, inheritedExecutionId, companionResuspensionSha256,
+    frontier.turnId, frontier.checkpointId, frontier.inputSha256, frontier.lastStreamSequence,
+    frontier.sampledTokens, frontier.publishedTokens, frontier.phase, publishedText, input])).digest("hex");
 }
 
 interface StoredMobileDevice extends MobileGatewayDevice {
@@ -420,7 +428,9 @@ export class MobileGateway {
   private companionRouterActivity?: CompanionRouterActivity;
   private readonly pendingAccessRequests = new Map<AbortController, string>();
   private readonly inheritedFileReviews = new Map<string, { token: string; brainId: string; reviewId: string; reviewSha256: string; expiresAt: number }>();
-  private inheritedFileDialogOpen = false;
+  private readonly inheritedConnectionReviews = new Map<string, { token: string; brainId: string; target: MobileSavedConnectionTarget; resumeRevision: string; expiresAt: number }>();
+  private inheritedResumeDialogOpen = false;
+  private savedConnectionHost?: MobileSavedConnectionHost;
   private spillDrivePicker?: (review: { brainId: string; brainName: string; deviceName: string },
     guard: ResourceConfigurationGuard) => Promise<readonly string[] | null>;
   private spillDriveReview?: AbortController;
@@ -434,6 +444,11 @@ export class MobileGateway {
   attachCompanionSpillPicker(picker: NonNullable<MobileGateway["spillDrivePicker"]>): void {
     if (this.spillDrivePicker) throw new Error("The companion spill drive picker is already attached.");
     this.spillDrivePicker = picker;
+  }
+
+  attachCompanionSavedConnectionReview(host: MobileSavedConnectionHost): void {
+    if (this.savedConnectionHost) throw new Error("The companion saved connection host is already attached.");
+    this.savedConnectionHost = host;
   }
 
   attachRouterActivity(host: CompanionRouterActivityHost): void {
@@ -561,6 +576,7 @@ export class MobileGateway {
     this.forkReviews.delete(deviceId);
     this.nativeMergeReviews.delete(deviceId);
     this.inheritedFileReviews.delete(deviceId);
+    this.inheritedConnectionReviews.delete(deviceId);
     this.agentPairings.get(deviceId)?.abort(new Error("The companion pairing is no longer valid."));
     this.agentPairings.delete(deviceId);
   }
@@ -1124,7 +1140,7 @@ export class MobileGateway {
     }
   }
 
-  private async inspectMobileResume(brainId: string): Promise<MobileResumeInspection | undefined> {
+  private async inspectMobileResume(brainId: string, reviewedConnection?: MobileSavedConnectionTarget): Promise<MobileResumeInspection | undefined> {
     const state = await this.service.instanceStatus?.(brainId);
     const queue = state?.inheritedExecutions;
     if (state && state.brainId !== brainId) throw new HttpError(409, "The saved reply changed. Review it in Studio.");
@@ -1151,9 +1167,22 @@ export class MobileGateway {
         if (attached.brainId !== brainId || attached.inheritedExecutionId !== entry.id || attached.hostAttached ||
             frontier.turnId !== entry.turnId || frontier.phase !== "native-text-token-boundary" || frontier.exactSupportedResume !== true ||
             !/^[a-f0-9]{32}$/.test(frontier.checkpointId) || attached.publishedText !== entry.publishedText ||
-            (entry.status === "suspended" && (!/^[a-f0-9]{64}$/.test(attached.companionResuspensionSha256 ?? "") || state.reconnect.length > 0)) ||
+            (entry.status === "suspended" && !/^[a-f0-9]{64}$/.test(attached.companionResuspensionSha256 ?? "")) ||
             attached.nativeAudioInput || attached.priorActions.length !== 0) {
           throw new HttpError(409, "Review this inherited reply and any retained files in Studio before continuing.");
+        }
+        if (entry.status === "suspended" && state.reconnect.length) {
+          // Only one Main-recorded connection may be requested. Resource subscriptions,
+          // providers needing sign-in, captures and mixed dependencies are Studio-only.
+          const candidate = state.reconnect[0]!;
+          const serverId = state.reconnect.length === 1 && candidate.kind === "remote-session" && candidate.permissionRequired &&
+            /^mcp:connection:([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/.exec(candidate.id)?.[1];
+          if (serverId && this.savedConnectionHost) {
+            const local = reviewedConnection?.serverId === serverId ? reviewedConnection.local
+              : await this.savedConnectionHost.inspect(brainId, serverId).catch(() => undefined);
+            if (local) return { attachment: attached, reconnectReview: { serverId, local } };
+          }
+          throw new HttpError(409, "Review the saved reply's connections in Studio before continuing.");
         }
         const review = await this.inheritedResumeFiles.prepare({ brainId, executionId: entry.id }).catch(() => {
           throw new HttpError(409, "Review the current inherited reply and retained files in Studio.");
@@ -1187,11 +1216,19 @@ export class MobileGateway {
         (typeof value.executionId !== "string" || !/^[a-f0-9]{64}$/.test(value.executionId)))) {
       throw new HttpError(400, "Review the exact saved turn before resuming.");
     }
-    if (!value) this.inheritedFileReviews.delete(deviceId);
+    if (!value) { this.inheritedFileReviews.delete(deviceId); this.inheritedConnectionReviews.delete(deviceId); }
     const inspected = await this.inspectMobileResume(brainId);
-    const attachment = inspected?.fileReview ? undefined : inspected?.attachment;
+    const attachment = inspected?.fileReview || inspected?.reconnectReview ? undefined : inspected?.attachment;
     if (!this.devices.some(device => device.id === deviceId)) throw new HttpError(409, "The pairing was revoked.");
     if (request.method === "GET") {
+      if (inspected?.reconnectReview) {
+        const token = randomUUID();
+        this.agentPairing(deviceId);
+        this.inheritedConnectionReviews.set(deviceId, { token, brainId, target: inspected.reconnectReview,
+          resumeRevision: mobileResumeRevision(inspected.attachment), expiresAt: Date.now() + INHERITED_FILE_REVIEW_LIFETIME_MS });
+        jsonResponse(response, 200, { schemaVersion: 1, resume: null, reconnectReview: { id: token } });
+        return;
+      }
       if (inspected?.fileReview) {
         const { reviewId, reviewSha256, files } = inspected.fileReview;
         const token = randomUUID();
@@ -1207,6 +1244,7 @@ export class MobileGateway {
           ...(attachment.inheritedExecutionId ? { executionId: attachment.inheritedExecutionId } : {}) } : null });
       return;
     }
+    if (inspected?.reconnectReview) throw new HttpError(409, "Studio must reconnect this saved reply's app before it can continue.");
     if (inspected?.fileReview) throw new HttpError(409, "Studio must approve this saved reply's retained files before it can continue.");
     if (!attachment || attachment.frontier.checkpointId !== value?.checkpointId || attachment.frontier.turnId !== value.turnId ||
         attachment.inheritedExecutionId !== value.executionId) {
@@ -1219,7 +1257,7 @@ export class MobileGateway {
           // resume it while the learning association was opening. Never use a
           // newly observed cursor on behalf of this previously reviewed input.
           const current = await this.inspectMobileResume(brainId);
-          if (current?.fileReview || !sameMobileResume(attachment, current?.attachment)) {
+          if (!current || current.fileReview || current.reconnectReview || mobileResumeRevision(current.attachment) !== mobileResumeRevision(attachment)) {
             throw new Error("The inherited reply changed before its host attachment. Review it again in Studio.");
           }
         }
@@ -1239,7 +1277,7 @@ export class MobileGateway {
     const preview = this.inheritedFileReviews.get(device.id);
     if (!preview || preview.token !== reviewId || preview.brainId !== brainId || preview.expiresAt <= Date.now())
       throw new HttpError(409, "This saved-file review is no longer current. Check Resume again.");
-    if (this.inheritedFileDialogOpen) throw new HttpError(409, "Another inherited file review is already open in Studio.");
+    if (this.inheritedResumeDialogOpen) throw new HttpError(409, "Another saved-reply review is already open in Studio.");
     this.inheritedFileReviews.delete(device.id);
     const disconnected = new AbortController(), abort = () => disconnected.abort();
     const signal = AbortSignal.any([disconnected.signal, this.agentPairing(device.id).signal, AbortSignal.timeout(INHERITED_FILE_REVIEW_LIFETIME_MS)]);
@@ -1255,7 +1293,7 @@ export class MobileGateway {
         throw new HttpError(409, "The exact saved-file review changed. Check Resume again.");
       return { attachment: current.attachment, review: current.fileReview };
     };
-    this.inheritedFileDialogOpen = true;
+    this.inheritedResumeDialogOpen = true;
     response.once("close", abort);
     try {
       assertCurrent();
@@ -1268,7 +1306,7 @@ export class MobileGateway {
         jsonResponse(response, 200, { schemaVersion: 1, status: "declined" });
         return;
       }
-      if (!sameMobileResume(attachment, (await inspect()).attachment)) throw new HttpError(409, "The saved reply changed. Check Resume again.");
+      if (mobileResumeRevision(attachment) !== mobileResumeRevision((await inspect()).attachment)) throw new HttpError(409, "The saved reply changed. Check Resume again.");
       const exactAuthority = () => { assertCurrent(); assertStudioConsent(); };
       exactAuthority();
       const receipt = await host.approve({ brainId, reviewId: review.reviewId, reviewSha256: review.reviewSha256 }, exactAuthority);
@@ -1280,7 +1318,60 @@ export class MobileGateway {
       if (error instanceof HttpError) throw error;
       throw new HttpError(409, "Studio could not confirm the exact saved-file decision. Check its status before retrying.");
     } finally {
-      this.inheritedFileDialogOpen = false;
+      this.inheritedResumeDialogOpen = false;
+      response.off("close", abort);
+    }
+  }
+
+  private async requestInheritedConnectionReview(request: IncomingMessage, response: ServerResponse, brainId: string,
+    device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
+    const host = this.savedConnectionHost;
+    if (!host || !this.resumeNative) throw new HttpError(404, "Companion connection review is unavailable.");
+    const { reviewId, ...other } = await readJson(request);
+    if (Object.keys(other).length || typeof reviewId !== "string" || !REVIEW_TOKEN.test(reviewId))
+      throw new HttpError(400, "Request the current Studio connection review.");
+    const preview = this.inheritedConnectionReviews.get(device.id);
+    if (!preview || reviewId !== preview.token || brainId !== preview.brainId || preview.expiresAt <= Date.now())
+      throw new HttpError(409, "This connection review is no longer current. Check Resume again.");
+    if (this.inheritedResumeDialogOpen) throw new HttpError(409, "Another saved-reply review is already open in Studio.");
+    this.inheritedConnectionReviews.delete(device.id);
+    const disconnected = new AbortController(), abort = () => disconnected.abort();
+    const signal = AbortSignal.any([disconnected.signal, this.agentPairing(device.id).signal, AbortSignal.timeout(INHERITED_FILE_REVIEW_LIFETIME_MS)]);
+    const assertPairing = () => {
+      const browser = this.browserSessions.get(device.id);
+      if (signal.aborted || !listener || listener !== this.server || response.destroyed || !this.devices.includes(device) ||
+          browser && browser.expiresAt <= Date.now()) throw new HttpError(409, "The requesting companion pairing or review ended.");
+    };
+    const requireHead = async (known?: MobileSavedConnectionTarget) => {
+      const current = await this.inspectMobileResume(brainId, known);
+      assertPairing();
+      if (!current?.reconnectReview || current.reconnectReview.serverId !== preview.target.serverId ||
+          current.reconnectReview.local.revision !== preview.target.local.revision || mobileResumeRevision(current.attachment) !== preview.resumeRevision)
+        throw new HttpError(409, "The exact connection or saved reply changed. Check Resume again.");
+      return current.reconnectReview;
+    };
+    this.inheritedResumeDialogOpen = true;
+    response.once("close", abort);
+    try {
+      assertPairing();
+      const brain = await this.requireReadyBrain(brainId);
+      const target = await requireHead();
+      if (brain.id !== brainId) throw new HttpError(409, "The selected brain changed.");
+      const assertConsent = await host.consent(target.local, { brainName: brain.name, deviceName: device.name }, signal);
+      assertPairing();
+      if (!assertConsent) { jsonResponse(response, 200, { schemaVersion: 1, status: "declined" }); return; }
+      await requireHead();
+      const assertCurrent = async () => { assertPairing(); assertConsent(); await requireHead(target); assertConsent(); };
+      await assertCurrent();
+      const reconnected = await host.reconnect(brainId, target.serverId, target.local.revision, { signal, assertCurrent });
+      assertPairing();
+      if (!reconnected) throw new HttpError(409, "Studio did not restore the connection. Check it on that host.");
+      jsonResponse(response, 200, { schemaVersion: 1, status: "reconnected" });
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      throw new HttpError(409, "Studio could not confirm the saved app connection. Check it on that host.");
+    } finally {
+      this.inheritedResumeDialogOpen = false;
       response.off("close", abort);
     }
   }
@@ -1426,7 +1517,9 @@ export class MobileGateway {
         learnedRuntimeResident: state.learnedRuntimeResident, minimumContextTokens: state.minimumContextTokens,
         canResume: Boolean(state.resume && state.resumeCompatibility?.compatible !== false),
         status: state.error?.message ?? state.waitingFor?.label ?? state.resumeCompatibility?.reason,
-        reconnect: state.reconnect.map(({ kind, label, reason }) => ({ kind, label, reason })) });
+        reconnect: state.reconnect.map(({ kind, label, reason }) => kind === "remote-session"
+          ? { kind, label: "External connection", reason: "Review the disconnected app or subscription in Studio." }
+          : { kind, label, reason }) });
     };
     if (request.method === "GET") { publish(await service.instanceStatus(brainId)); return; }
     const body = await readJson(request);
@@ -1736,21 +1829,23 @@ export class MobileGateway {
     const subjectId = params.get("subjectId");
     const row = rawRow === null ? 0 : Number(rawRow);
     const rowView = view === "connections" || view === "controls";
+    const rowCatalog = view === "rows";
     const ultraControls = brainArchitectureChoice(brain.config) === "ultra";
     const isCombinedPathway = view === "combined-pathway";
     const mapToken = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
     const keys = [...params.keys()];
     if (keys.some(key => !["regionId", "cursor", "view", "moduleId", "row", "ownerId", "subjectId"].includes(key)) || new Set(keys).size !== keys.length ||
-        !["topology", "combined", "combined-pathway", "modules", "connections", "controls", "owners", "owner"].includes(view) && !isCompanionSubstrateView(view) ||
+        !["topology", "combined", "combined-pathway", "modules", "rows", "connections", "controls", "owners", "owner"].includes(view) && !isCompanionSubstrateView(view) ||
         (view === "combined" || isCombinedPathway) && regionId !== null ||
         (view === "pathway" ? !companionPathwayPair(subjectId)
           : isCombinedPathway ? !subjectId || !mapToken.test(subjectId) || cursor !== null && !mapToken.test(cursor)
           : view === "activation-band" ? !companionActivationBand(subjectId)
           : view === "region-neurons" ? !companionRegionNeurons(subjectId)
+          : rowView || rowCatalog ? subjectId !== null && !/^[a-f0-9]{64}$/u.test(subjectId)
           : view === "assembly-members" || view === "synapses" ? !subjectId || subjectId.length > 512 || /[\0\r\n]/.test(subjectId) : subjectId !== null) ||
         (view === "owner" ? !ownerId || ownerId.length > 1024 || /[\0\r\n]/.test(ownerId) : ownerId !== null) ||
-        (rowView ? !moduleId || moduleId.length > 1024 || /[\0\r\n]/.test(moduleId)
-          || rawRow !== null && (!/^(0|[1-9][0-9]*)$/.test(rawRow) || !Number.isSafeInteger(row))
+        (rowView || rowCatalog ? !moduleId || moduleId.length > 1024 || /[\0\r\n]/.test(moduleId)
+          || rawRow !== null && (rowCatalog || !/^(0|[1-9][0-9]*)$/.test(rawRow) || !Number.isSafeInteger(row))
           : moduleId !== null || rawRow !== null) ||
         regionId !== null && (regionId.length === 0 || regionId.length > 1024 || /[\0\r\n]/.test(regionId)) ||
         cursor !== null && (cursor.length === 0 || cursor.length > 16384 || /[\0\r\n]/.test(cursor))) {
@@ -1789,11 +1884,51 @@ export class MobileGateway {
         : view === "owners" ? { entity: "catalog" as const, catalogFacet: regionId && regionId !== "root" ? "members" as const : "all" as const }
         : view === "owner" ? { entity: "catalog" as const, catalogFacet: "owner" as const, ownerId: ownerId! }
         : { entity: "cortex" as const, cortex: view === "modules" ? { entity: "modules" as const }
+          : rowCatalog ? { entity: "rows" as const, moduleId: moduleId! }
           : { entity: view === "controls" ? "elements" as const : "links" as const, moduleId: moduleId!, row } };
       const page = await this.service.queryWholeBrain(brainId, { ...facet, pageSize: 32,
         ...(regionId === null ? {} : { regionId }), ...(cursor === null ? {} : { cursor }) }, controller.signal);
       assertCurrent();
       if (page.brainId !== brainId) throw new Error("Brain Map returned another brain.");
+      if (rowCatalog || rowView && subjectId !== null) {
+        const cortex = page.cortex, selected = cortex?.selectedModule;
+        if (page.entity !== "cortex" || page.snapshot.brainId !== brainId || page.evidence.snapshotConsistent !== true ||
+            !cortex || cortex.brainId !== brainId || !selected || selected.id !== moduleId ||
+            cortex.entity !== (rowCatalog ? "rows" : view === "controls" ? "elements" : "links"))
+          throw new Error("Brain Map did not return the selected saved row source.");
+        // Expose no snapshot hash or native owner receipt. A row drill-down
+        // must be from the same committed scope, module and paired device.
+        const fence = createHmac("sha256", device.tokenSha256).update(JSON.stringify([
+          "companion-cortical-rows-v1", brainId, page.scope.id, selected.id, page.snapshot.metadataSha256, cortex.revision
+        ])).digest("hex");
+        if (subjectId !== null && subjectId !== fence)
+          throw new HttpError(409, "The saved module changed. Reopen its row list before selecting a row.");
+        if (rowCatalog) {
+          const control = selected.field === "control";
+          if (control && (!ultraControls || cortex.source !== "committed-ultra-store2-cortex" || selected.encoding !== "signed26-neuron-control"))
+            throw new HttpError(404, "This saved control module is unavailable on the companion.");
+          const validIndex = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+          if (!validIndex(selected.rows) || cortex.records.length > 32)
+            throw new Error("Brain Map returned an invalid stored row window.");
+          const seen = new Set<number>();
+          const records = cortex.records.map(entry => {
+            if (!("row" in entry) || !("columns" in entry) || !validIndex(entry.row) || entry.row >= selected.rows ||
+                seen.has(entry.row) || entry.activationObserved !== false || entry.activation !== null)
+              throw new Error("Brain Map returned an invalid stored row.");
+            seen.add(entry.row);
+            const detail = [validIndex(entry.columns) ? `${entry.columns} stored columns` : undefined,
+              validIndex(entry.logicalRow) ? `logical row ${entry.logicalRow}` : undefined,
+              validIndex(entry.physicalRow) ? `physical row ${entry.physicalRow}` : undefined].filter(Boolean).join(" · ");
+            return { id: String(entry.row), kind: control ? "control-row" : "module-row",
+              label: `${control ? "Control row" : "Stored row"} ${entry.row}`, detail: detail || "Committed row",
+              targetId: fence };
+          });
+          if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
+            ...(subjectId === null ? {} : { subjectId }), moduleId, moduleRows: selected.rows,
+            available: true, reason: "", records, nextCursor: page.nextCursor });
+          return;
+        }
+      }
       if (isCompanionSubstrateView(view)) {
         const { records, graph } = companionSubstratePage(page, view, subjectId);
         if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
@@ -1849,6 +1984,7 @@ export class MobileGateway {
               detail: `Code ${entry.code} · remainder ${entry.remainder} · ${entry.controlFamily} · ${entry.circuitRole}` };
           });
           if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
+            ...(subjectId === null ? {} : { subjectId }),
             moduleId, row, moduleRows: selected.rows, available: true, reason: "", records, nextCursor: page.nextCursor });
           return;
         }
@@ -1881,6 +2017,7 @@ export class MobileGateway {
             detail: detail || "Stored dependency" }];
         });
         if (!response.destroyed) jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? page.scope.id, view,
+          ...(subjectId === null ? {} : { subjectId }),
           ...(view === "connections" ? { moduleId, row, moduleRows: cortex?.selectedModule?.rows ?? 0 } : {}),
           available: cortex !== null, reason: cortex ? "" : "No readable stored connections are available for this scope.",
           records, graph: companionInspectionGraph("cortex", links), nextCursor: page.nextCursor });
@@ -2613,6 +2750,11 @@ export class MobileGateway {
     const fileReviewMatch = /^\/v1\/brains\/([^/]+)\/resume\/file-review$/u.exec(path);
     if (request.method === "POST" && fileReviewMatch) {
       await this.requestInheritedFileReview(request, response, requireId(fileReviewMatch[1], "brain id"), device, requestServer);
+      return;
+    }
+    const connectionReviewMatch = /^\/v1\/brains\/([^/]+)\/resume\/connection-review$/u.exec(path);
+    if (request.method === "POST" && connectionReviewMatch) {
+      await this.requestInheritedConnectionReview(request, response, requireId(connectionReviewMatch[1], "brain id"), device, requestServer);
       return;
     }
     const steerMatch = /^\/v1\/brains\/([^/]+)\/chat\/([^/]+)\/steer-best-work$/u.exec(path);

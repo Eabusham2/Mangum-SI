@@ -639,13 +639,17 @@ def maybe_basic_region_observe(region, neural, *, event_key, importance):
 
 
 def maybe_basic_region_condition(region, neural, *, recurrent_state=None, return_state=False):
+    from .basic_best_work_reads import host_read
+    borrowed = host_read("region-condition", region, neural, recurrent_state, return_state)
+    if borrowed is not NotImplemented: return borrowed
     if _binding(region) is None: return NotImplemented
     if (neural.ndim != 3 or neural.shape[-1] != region.config.d_model or min(neural.shape[:2]) < 1
             or type(return_state) is not bool or recurrent_state is not None and
             (type(recurrent_state) is not tuple or len(recurrent_state) != 3)):
         raise ValueError("Basic regional conditioning needs its actual positive causal CPU activity window")
     from .basic_router_runtime import _read_recurrent_activity
-    with _frame(region, neural, recurrent_state, "condition") as frame:
+    from .basic_connected_best_work import private_condition_activity
+    with _frame(region, neural, recurrent_state, "condition") as frame, private_condition_activity(region):
         results = []
         from .basic_preview import basic_preview_fresh_activity
         fresh = basic_preview_fresh_activity(frame.domain)

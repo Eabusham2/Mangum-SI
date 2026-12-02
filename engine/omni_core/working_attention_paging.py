@@ -2261,6 +2261,13 @@ class WorkingAttentionPager:
 
     @contextmanager
     def saved_activation_hooks(self) -> Iterator[None]:
+        if getattr(self.resource_policy, "_mini_training_spill_budget", None) is not None:
+            from .mini_training_spill import current_mini_training_spill
+            mini_spill = current_mini_training_spill(policy=self.resource_policy)
+            if mini_spill is not None:
+                with mini_spill.saved_hooks():
+                    yield
+                return
         resident = _ACTIVE_RESIDENT_SAVED_ACTIVATIONS.get()
         if resident is not None:
             with resident.hooks(self):

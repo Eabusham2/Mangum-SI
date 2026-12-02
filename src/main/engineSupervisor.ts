@@ -311,6 +311,8 @@ export interface EngineRequestContext {
   beforeMiniConnectedLoad?(wire: ConnectedMiniLoadWire): Promise<() => void>;
   /** Main-only publication for the one exact format-8 primary KV Load. */
   beforeMiniPrimaryKvLoad?(wire: ConnectedMiniLoadWire): Promise<() => void>;
+  /** Main-only one-shot model/training storage grant before a native Root exists. */
+  beforeMiniBuildTrainingSpill?(wire: ConnectedMiniLoadWire): Promise<() => void>;
   /** Main-only one-shot publication for a frozen Mini merge phase. */
   beforeMiniConnectedMerge?(wire: ConnectedMiniMergeWire): Promise<() => void>;
   /** Main-only one-shot publication for an unpublished fresh-ID staging operation. */
@@ -384,8 +386,18 @@ function positiveMiniDiskLoadConfig(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const config = value as Record<string, unknown>;
   const native = config.nativeArchitecture as Record<string, unknown> | undefined;
-  return native?.formatVersion === 8 && [config.contextOffloadBudgetBytes, config.memoryOffloadBytes]
-    .some(bytes => typeof bytes === "number" && bytes > 0);
+  const devices = config.deviceResources as Record<string, unknown> | undefined;
+  return native?.formatVersion === 8 && (devices?.allowStorageSpill === true || [config.contextOffloadBudgetBytes, config.memoryOffloadBytes]
+    .some(bytes => typeof bytes === "number" && bytes > 0));
+}
+
+function miniBuildTrainingSpillConfig(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const config = value as Record<string, unknown>;
+  const native = config.nativeArchitecture as Record<string, unknown> | undefined;
+  const devices = config.deviceResources as Record<string, unknown> | undefined;
+  return native?.formatVersion === 8 && devices?.allowStorageSpill === true &&
+    config.memoryOffloadBytes === 0 && config.contextOffloadBudgetBytes === 0;
 }
 
 export interface ConnectedMiniMergeWire extends ConnectedMiniLoadWire {
@@ -503,6 +515,7 @@ interface RequestReservation {
   readonly miniFactorColdBoundary?: true;
   readonly beforeMiniConnectedLoad?: EngineRequestContext["beforeMiniConnectedLoad"];
   readonly beforeMiniPrimaryKvLoad?: EngineRequestContext["beforeMiniPrimaryKvLoad"];
+  readonly beforeMiniBuildTrainingSpill?: EngineRequestContext["beforeMiniBuildTrainingSpill"];
   readonly beforeMiniConnectedMerge?: EngineRequestContext["beforeMiniConnectedMerge"];
   readonly beforeMiniConnectedRebind?: EngineRequestContext["beforeMiniConnectedRebind"];
   readonly beforeMiniMetalChat?: EngineRequestContext["beforeMiniMetalChat"];
@@ -953,6 +966,7 @@ export class EngineSupervisor extends EventEmitter {
       miniFactorColdBoundary: context?.miniFactorColdBoundary,
       beforeMiniConnectedLoad: context?.beforeMiniConnectedLoad,
       beforeMiniPrimaryKvLoad: context?.beforeMiniPrimaryKvLoad,
+      beforeMiniBuildTrainingSpill: context?.beforeMiniBuildTrainingSpill,
       beforeMiniConnectedMerge: context?.beforeMiniConnectedMerge,
       beforeMiniConnectedRebind: context?.beforeMiniConnectedRebind,
       beforeMiniMetalChat: context?.beforeMiniMetalChat,
@@ -1917,11 +1931,14 @@ export class EngineSupervisor extends EventEmitter {
     if (signal?.aborted) {
       return Promise.reject(new Error(`Worker request "${method}" was cancelled.`));
     }
-    // Keep controls independent of settings I/O: they must still Stop/Steer an
-    // active request. Each new operation snapshots installation policy only at
-    // dispatch. It is not an RPC argument a model or plugin can override.
+    // Keep flags-only controls independent of settings I/O: they must still
+    // Stop/Steer an active request. Sampling enqueue is different: it issues
+    // new native work, whose record retains this policy through a later chat
+    // boundary or mcp_sample dispatch. That continuation must not resnapshot.
+    // This is not an RPC argument a model or plugin can override.
     let acceleration = !this.miniConnectedRebindStage;
-    if (acceleration && !control && method !== "health" && method !== "shutdown" && this.options.readAccelerationEnabled) {
+    if (acceleration && (!control || method === "mcp_sampling_enqueue") && method !== "mcp_sample" &&
+        method !== "health" && method !== "shutdown" && this.options.readAccelerationEnabled) {
       try { acceleration = await this.options.readAccelerationEnabled() === true; }
       catch (error) {
         // Unreadable settings cannot turn an explicit Off into On, or make
@@ -1980,6 +1997,7 @@ export class EngineSupervisor extends EventEmitter {
       const workerPid = child.pid;
       const rebind = method === MINI_CONNECTED_REBIND_METHOD;
       const primaryKv = miniConnectedWork.beforeMiniPrimaryKvLoad;
+      const buildSpill = miniConnectedWork.beforeMiniBuildTrainingSpill;
       const operation = method === "full_merge_assemble" ? "assemble" : method === "full_merge_verify" ? "verify" : undefined;
       const config = params.config;
       const assemblyDeclarations = operation === "assemble" && !!config && typeof config === "object" && !Array.isArray(config) &&
@@ -1991,7 +2009,9 @@ export class EngineSupervisor extends EventEmitter {
           typeof storagePath !== "string" || !isAbsolute(storagePath) || Object.hasOwn(params, "storage_path") ||
           typeof workerPid !== "number" || !Number.isSafeInteger(workerPid) || workerPid < 1 ||
           !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id) ||
-          (primaryKv ? method !== "load" || !positiveMiniDiskLoadConfig(params.config) || Reflect.ownKeys(params).length !== 3
+          (buildSpill ? method !== "create" || !miniBuildTrainingSpillConfig(params.config) ||
+              Object.keys(params).some(key => !["brainId", "storagePath", "config", "nativeArchitecture", "hardwareTier", "modalities", "origin", "streamId"].includes(key))
+            : primaryKv ? method !== "load" || !positiveMiniDiskLoadConfig(params.config) || Reflect.ownKeys(params).length !== 3
             : rebind ? !miniConnectedWork.beforeMiniConnectedRebind || Reflect.ownKeys(params).length !== 2
             : operation ? !miniConnectedWork.beforeMiniConnectedMerge || (operation === "assemble" ? !assemblyDeclarations : !noAssemblyDeclarations)
             : method !== "load" || !miniConnectedWork.beforeMiniConnectedLoad || !noAssemblyDeclarations)) {
@@ -2008,7 +2028,8 @@ export class EngineSupervisor extends EventEmitter {
       requireCurrentBoundWire(workerPid, request);
       try {
         const wire = { supervisor: this, workerPid, request, requireCurrentBoundWire };
-        retireMiniWork = primaryKv ? await primaryKv(Object.freeze(wire))
+        retireMiniWork = buildSpill ? await buildSpill(Object.freeze(wire))
+          : primaryKv ? await primaryKv(Object.freeze(wire))
           : rebind ? await miniConnectedWork.beforeMiniConnectedRebind!(Object.freeze(wire))
           : operation ? await miniConnectedWork.beforeMiniConnectedMerge!(Object.freeze({ ...wire, operation }))
           : await miniConnectedWork.beforeMiniConnectedLoad!(Object.freeze(wire));
@@ -2529,6 +2550,13 @@ export class EngineSupervisor extends EventEmitter {
     }
     if (context?.beforeMiniConnectedLoad !== undefined && (method !== "load" || typeof context.beforeMiniConnectedLoad !== "function"))
       throw new Error("Private Connected Mini transport is only available for its Load request.");
+    const buildSpill = context?.beforeMiniBuildTrainingSpill;
+    if (buildSpill !== undefined && (method !== "create" || typeof buildSpill !== "function" || context?.owner !== "system" ||
+        priority !== "foreground" || !miniBuildTrainingSpillConfig(params.config) || context.beforeMiniConnectedLoad !== undefined ||
+        context.beforeMiniPrimaryKvLoad !== undefined || context.beforeMiniConnectedMerge !== undefined || context.beforeMiniConnectedRebind !== undefined))
+      throw new Error("Private Mini model/training storage requires its exact Main-owned Create request.");
+    if (method === "create" && miniBuildTrainingSpillConfig(params.config) && buildSpill === undefined)
+      throw new Error("Mini model/training storage cannot be issued by serialized Create configuration.");
     const primaryKv = context?.beforeMiniPrimaryKvLoad, positiveMiniLoad = method === "load" && positiveMiniDiskLoadConfig(params.config);
     if (primaryKv !== undefined ? !positiveMiniLoad || typeof primaryKv !== "function" || context?.owner !== "system" ||
         priority !== "foreground" || context.beforeMiniConnectedLoad !== undefined ||
@@ -2680,7 +2708,7 @@ export class EngineSupervisor extends EventEmitter {
               reservation.chatOutputReceive,
               undefined,
               reservation.beforeMiniConnectedLoad || reservation.beforeMiniConnectedMerge || reservation.beforeMiniConnectedRebind ||
-                reservation.beforeMiniPrimaryKvLoad ? reservation : undefined,
+                reservation.beforeMiniPrimaryKvLoad || reservation.beforeMiniBuildTrainingSpill ? reservation : undefined,
               undefined,
               reservation.beforeMiniMetalChat || reservation.beforeMiniCudaChat ? reservation : undefined
             )) as T;

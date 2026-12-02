@@ -28,6 +28,8 @@ Use **Resume saved reply** to continue an exact detached turn on the host withou
 
 If the next eligible inherited text reply is waiting to use up to four retained files, **Resume saved reply** offers to ask Studio for review. Only Studio displays the exact file identities and can approve their use by that reply. Approval does not start the reply, restore parent permissions, or grant access to original paths. After Studio approves, choose **Resume saved reply** again. Declining leaves the reply paused.
 
+If a paused-again inherited text reply has exactly one eligible previously disconnected HTTPS MCP app, the same control can ask Studio to review the reconnection. Studio shows the exact configured app and address. Approval restores only that app's connection; it does not sign in, run a tool, replay a subscription, or resume the reply. Choose **Resume saved reply** again to check the checkpoint. Other reconnects, including OAuth sign-in and resource subscriptions, still need Studio.
+
 During a reply you started or resumed on this device, expand **Best Work** to see branch drafts. Select one branch or **All branches**, type a direction in the message field, and choose **Steer with draft**. **Queue** still sends a follow-up only after the current turn ends.
 
 Outside Best Work, use **Steer reply with draft** to redirect an open reply you started on this device. If that reply has already finished or Studio cannot hand it off, the draft is not sent as a new turn.
@@ -57,6 +59,8 @@ In **Brain Map**, use the **Saved region graph** to see the current page's regio
 
 Open a saved connection module and use **Go to row** to jump to a stored row. In **Saved connection graph**, select a column or row to see the contacts that touch it. The companion shows the stored scale, effective contribution, and physical contact coordinates when the module publishes them. These are paged, read-only views, separate from live activity.
 
+Choose **List saved rows** in a saved connection or neuron control module to browse its committed row inventory. Where recorded, the list shows the row’s logical and physical addresses separately. Selecting a row opens its contacts or neuron controls from the same saved snapshot. If the module changed, reopen its row list. This does not load the brain or show firing.
+
 Ultra brains also list saved neuron control modules. Open one to read its exact stored code and remainder by row and column. These values are not synapses or live firing measurements.
 
 On compatible saves, **Inspect saved neurons** opens the synapses attached to a selected neuron. **Inspect saved assemblies** opens each assembly's stored members, including child assemblies, with **More** for additional pages. Select an endpoint in **Saved synapse graph** or a member in **Saved assembly graph** to inspect its contacts or open its own saved page. A synapse shows its saved sign and any strength or resistance fields that the architecture stores. Mini publishes owner and factor data instead of these sparse views.
@@ -69,6 +73,8 @@ The **Live router graph** highlights channels that fired in the latest recorded 
 
 Use **Graph zoom** to scale the current saved or live graph from 40% to 800%. Expand the graph for more room, scroll to pan, or reset it to its starting position and 100% zoom. These controls do not change the saved page, the selected channel, or the live capture.
 
+The **Saved region graph** and **Combined saved Brain Map** open in **2D**. Choose **3D** and use the rotate arrows to look around the same saved graph. **Reset rotation** returns to the starting angle. The positions are layout only, not anatomy or activity. On a dense map, switch to **2D** for the full list of labeled nodes. You can still select and inspect the same records in either view.
+
 **Read combined Brain Map** shows saved layers from one consistent snapshot. Use **Next map page** to advance layers with more results; layers already at their last page stay visible. If Studio saves a new snapshot, reopen the combined map. Select an item to see its details. The live router graph stays separate.
 
 To inspect a directed pathway from the combined map, select one of its regions and choose **Open pathway** in the graph details, or select the pathway in the record list. Use **Next map page** or **More** for the rest of its saved contacts. These pages stay on the snapshot you opened; if Studio saves a new version or the map expires, reopen the combined map before trying again.
@@ -80,6 +86,8 @@ On compatible routers, turn on **Observe contact transmissions** before starting
 Open **Brain settings** under **Brain controls** (then **More** on Android), or in the browser companion, to review Active mode, Best Work, the extra Best Work candidate count, and Auto-load. Chat learning stays enabled for saved brains. Confirm one change at a time; if Studio settings changed since your review, refresh before trying again. Changing Auto-load saves the preference without loading a brain now.
 
 Open **Plugins and tool permissions** to review the selected brain's grants and installed plugins. You can request a tool permission, installed plugin version, or plugin access change. Studio shows the exact change on its own screen and does not apply it until approved there.
+
+Use **Edit Studio appearance and workspace** in the same panel to change the Studio installation’s color mode, palette, visual style, workspace layout, in-app notifications, or composer button during replies. The companion interface, saved profiles and plugin theme selection are unchanged. **Edit ordinary question timeout** requests a separate change for the selected brain. It can affect eligible pending questions, but cannot answer an explicit confirmation or change a tool approval.
 
 For a main brain, the same panel shows its saved **Agent family** settings.
 You can turn agent forking on or off, set the simultaneous fork limit, or
@@ -96,6 +104,10 @@ Under **Model provider keys**, you can save, replace, or request removal of a ke
 Under **Model connections**, paired clients can request app-wide changes to Assistant and Reviewer models, including local server and CLI presets, model IDs, and output limits. Save a new provider or custom HTTPS endpoint disabled first, then request a separate enable change. Set private server addresses, executable paths, sign-in, and local RAM reservations in Studio. These details are not sent to a companion. Studio reviews each save; context sharing and brain permissions stay unchanged, and saving neither runs a CLI nor calls a provider.
 
 If an enabled Google Workspace service is already installed for the selected brain, **Request Google Workspace sign-in in Studio** asks Studio to open the shared account sign-in. After approving on Studio, finish sign-in in Studio’s browser. The companion never receives the sign-in link, credentials, or authorization code. Signing in can replace the shared account for Gmail, Drive, Docs, Sheets, Slides and Calendar; it does not enable a service or grant a tool permission. Ending that companion pairing cancels an unfinished sign-in.
+
+Under **MCP connection names**, choose a configured connection and enter a new plain-text display name. Studio shows the current name, new name, and whether the label applies to this brain or to the whole installation. Approving a rename does not reconnect, change credentials, or grant access. Connection addresses and executable paths stay in Studio. If the MCP settings changed while you were editing, refresh before requesting the rename again.
+
+An eligible disconnected HTTPS MCP app can also offer **Reconnect in Studio**. Studio shows the exact configured endpoint and reconnects that existing app for this brain after approval. It does not discover or run tools, replay subscriptions, or sign you in. Connections requiring OAuth or a local executable still use Studio’s connection controls.
 
 Open **Generated media** in the same menu on a phone to browse saved images, audio, and videos for the selected brain. Choose a file explicitly to verify and download it, then open it in a supported viewer or save a copy. Refresh the list if the file's playback access expires. Use Studio for files over 1 GiB.
 
@@ -197,7 +209,7 @@ For skills with supporting references or scripts, upload the complete ZIP or `.s
 Use the desktop workspace to:
 
 - Handle sensitive approvals or confirmations that are not available on the phone.
-- Resume inherited work that needs prior tool or live-media review, reconnection, or a file review with more than four retained files. Advanced device, connection, and permission settings are also available in Studio.
+- Resume inherited work that needs prior tool or live-media review, an unsupported reconnection, or a file review with more than four retained files. Advanced device, connection, and permission settings are also available in Studio.
 - Use Studio's additional Brain Map inspection controls.
 
 The companion shows status when work needs attention in Studio.

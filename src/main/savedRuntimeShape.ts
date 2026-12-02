@@ -9,10 +9,11 @@ import { validateNativeArchitectureDescriptor } from "./nativeCoreInventory";
 import { validateStandardNativeArchitectureDescriptor } from "./standardNativeArchitecture";
 import { canonicalBasicData, validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
 import { validateBasicConnectedArchitectureDescriptor } from "./basicConnectedArchitecture";
-import { validateMiniNativeArchitectureDescriptor, type MiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
+import { validateMiniNativeArchitectureDescriptor, miniFactorLayout, miniFactorLayouts, type MiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
 import { checkedMiniExpertInventory, isMiniExpertHostTensor } from "./miniExpertGrowth";
 import { canonicalNativeJsonMember, omitNativeJsonObjectMember, rewriteNativeJsonValues } from "./nativeJsonValues";
 import { admitWholeBrainCatalogMemory, readWholeBrainCatalogMetadata, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
+import { miniPagingCensus, miniOwnerOperatorKind, type MiniPagingCensus, type MiniPagingOwnerCensus } from "./miniTrainingSpillPlan";
 
 type Row = Record<string, unknown>;
 const row = (value: unknown): Row => {
@@ -43,6 +44,7 @@ interface MiniHostBytes {
   readonly hostNonweightPayloadBytes: number;
   readonly expertCount: number;
   readonly expertLogicalWeights: number;
+  readonly pagingCensus: MiniPagingCensus;
 }
 
 /** Main-selected file evidence, not a worker restore/sizing authorization. The
@@ -118,6 +120,16 @@ function miniHostBytes(rawHeader: Buffer, payload: number, tensorCount: number,
   if (topology.dtype !== "U8" || !Array.isArray(topology.shape) || topology.shape.length !== 1 || !count(topology.shape[0], 1))
     throw new Error("Selected Mini host is missing its associative topology bytes.");
   let packedLearnedStateBytes = 0, trainingMasterBytes = 0, hostNonweightPayloadBytes = 0;
+  const pagingOwners = new Map<string, { streamBytes: number[]; masterBytes: number; operator?: MiniPagingOwnerCensus["operator"] }>();
+  const layouts = miniFactorLayouts(descriptor.constructorPlan, descriptor.runtimeProfile);
+  const operators = new Map<string, MiniPagingOwnerCensus["operator"]>();
+  for (const role of descriptor.constructorPlan.owners) {
+    const layout = layouts.get(role.qualifiedName), base = `forest.${role.qualifiedName}`;
+    const operator = { rows: role.rows, columns: role.columns, ranks: layout ? Array(layout.parts).fill(layout.rank) : [], kind: miniOwnerOperatorKind(descriptor, role.qualifiedName) };
+    operators.set(base, operator); operators.set(base + ".owner", operator);
+    operators.set(base.replace(/\.bias_values\.owner$/, ".bias_owner"), operator);
+  }
+  for (const expert of growth.owners.values()) operators.set(expert.tensorPrefix, expert.operator);
   const extents: Array<{ start: number; end: number }> = [];
   for (const [name, value] of Object.entries(header)) {
     if (name === "__metadata__") continue;
@@ -138,8 +150,20 @@ function miniHostBytes(rawHeader: Buffer, payload: number, tensorCount: number,
     }
     extents.push({ start, end });
     if (!factor) hostNonweightPayloadBytes += bytes;
-    else if (factor[1] === "fp32_masters") trainingMasterBytes += bytes;
-    else packedLearnedStateBytes += bytes;
+    else {
+      const ownerName = name.slice(0, name.lastIndexOf("._mini_"));
+      const owner = pagingOwners.get(ownerName) ?? { streamBytes: [], masterBytes: 0, operator: operators.get(ownerName) };
+      if (!owner.operator) {
+        const memory = /^memory\.(vectors|edges)\.(?:0|[1-9][0-9]*)$/.exec(ownerName);
+        const router = /^forest\.router(?:\.growth\.(?:0|[1-9][0-9]*))?\.synapses\.blocks\.r[0-9]+_c[0-9]+(?:\.owner)?$/.test(ownerName);
+        const rows = memory ? 1 : router ? 64 : 0, columns = memory ? memory[1] === "vectors" ? descriptor.shape.vsaDimensions : 128 : router ? 64 : 0;
+        if (rows) { const layout = miniFactorLayout(rows, columns); owner.operator = { rows, columns, ranks: Array(layout.parts).fill(layout.rank), kind: "linear" }; }
+      }
+      owner.streamBytes.push(bytes);
+      if (factor[1] === "fp32_masters") { trainingMasterBytes += bytes; owner.masterBytes = bytes; }
+      else packedLearnedStateBytes += bytes;
+      pagingOwners.set(ownerName, owner);
+    }
   }
   if (growthExtents.size) throw new Error("Selected Mini host omits an expert stream.");
   extents.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -151,7 +175,7 @@ function miniHostBytes(rawHeader: Buffer, payload: number, tensorCount: number,
   if (end !== payload || packedLearnedStateBytes < descriptor.sizing.artifactPayloadBytes || trainingMasterBytes < descriptor.sizing.trainingMasterBytes)
     throw new Error("Selected Mini host does not account for its born packed factors and FP32 masters.");
   return { packedLearnedStateBytes, trainingMasterBytes, hostNonweightPayloadBytes,
-    expertCount, expertLogicalWeights: growth.logicalWeights };
+    expertCount, expertLogicalWeights: growth.logicalWeights, pagingCensus: miniPagingCensus([...pagingOwners.values()]) };
 }
 
 async function verifyMiniRole(path: string, before: BigIntStats, bytes: number, digest: string, options: WholeBrainCatalogReadOptions,

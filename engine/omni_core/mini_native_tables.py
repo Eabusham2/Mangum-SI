@@ -186,14 +186,12 @@ class _MiniTable(torch.nn.Module):
     @contextmanager
     def _qat_read(self, binding, work, purpose):
         state, reservations = binding
-        reserve = self._reserve(self._qat_budget(work), purpose)
         if torch.is_grad_enabled():
-            # Autograd retains factor temporaries until the learning scope
-            # finishes. No-grad calls release their transient scratch now.
-            reservations.enter_context(reserve)
-            yield state, None
+            from .mini_training_spill import mini_qat_operation
+            with mini_qat_operation(self._pager, reservations, self._qat_budget(work), purpose):
+                yield state, None
         else:
-            with reserve as lease:
+            with self._reserve(self._qat_budget(work), purpose) as lease:
                 yield state, lease
 
     def _gather(self, ids, *, embedding, padding=None):

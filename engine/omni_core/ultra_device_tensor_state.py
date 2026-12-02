@@ -585,6 +585,7 @@ class UltraDeviceReadWorkspace:
                 def read_direct(_device):
                     self.out_cpu[:byte_count].copy_(source[offset:offset + byte_count], non_blocking=False)
                 self._window.execute(read_direct)
+                self.allocator.record_transfer(byte_count, kind="activation")
                 self._check(value, binding)
                 yield self.out_cpu[:byte_count].numpy().tobytes()
                 continue
@@ -606,6 +607,7 @@ class UltraDeviceReadWorkspace:
                 self.library.ultra_owned_tensor_bytes(self.out_gpu, source, self.offset_gpu, threads=count)
                 self.out_cpu[:count].copy_(self.out_gpu[:count])
             self._window.execute(read)
+            self.allocator.record_transfer(count * 9, kind="activation")
             # The first literal dispatch still owns lazy pipeline creation and
             # its errors. Only a completed original gather permits bypassing it.
             if self.library is _DIRECT_GATHER_LIBRARY and _DIRECT_GATHER_LIBRARY is not None:

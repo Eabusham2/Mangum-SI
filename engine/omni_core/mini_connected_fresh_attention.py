@@ -54,6 +54,8 @@ def start_mini_connected_fresh_attention(worker, brain, operation_id, expected_r
     from .brain import FRESH_ATTENTION_FORMAT, FRESH_ATTENTION_VERSION, _iso_now
     from .mini_connected_layout import is_mini_connected_digest
     from .mini_connected_merge_afterimages import retire_mini_connected_saved_afterimages
+    from .mini_connected_merge_resident import retire_mini_connected_resident_archive
+    from .mini_connected_lifecycle_runtime import retire_regional_lifecycles
 
     mount = brain._mini_connected_mount
     selected = mount.checkpoint.selected_root
@@ -115,7 +117,10 @@ def start_mini_connected_fresh_attention(worker, brain, operation_id, expected_r
         brain.memory._joint_recall_audit = {}
         lifecycle = brain.memory_lifecycle.clear_attention()
         inherited = retire_mini_connected_saved_afterimages(brain.paged_working_memory)
-        cleared.update(lifecycleScratch=lifecycle["afterimageItems"] + inherited, activeFocus=lifecycle["activeFocus"])
+        regional, regional_focus = retire_regional_lifecycles(brain, mount.application_stores, cancelled=cancelled)
+        cleared.update(lifecycleScratch=lifecycle["afterimageItems"] + inherited + regional,
+            activeFocus=lifecycle["activeFocus"] + regional_focus)
+        cleared["residentWorkingMemory"] += retire_mini_connected_resident_archive(brain.paged_working_memory)
         if brain.paged_working_memory.clear() != paged or brain.paged_working_memory.count():
             raise RuntimeError("Connected Mini Fresh Attention did not clear the actual temporary working pages")
         brain.working_memory, brain.workspace_items, brain.novelty_streak = [], [], 0
@@ -137,6 +142,8 @@ def start_mini_connected_fresh_attention(worker, brain, operation_id, expected_r
         mount.commit_fresh_attention(worker, brain, boundary, cancelled=cancelled, _source_cleanup=_source_cleanup)
         if mount.checkpoint.selected_root.get(_ATTENTION) != boundary:
             raise MiniConnectedPublicationUncertain("Connected Mini Fresh Attention could not confirm the exact committed boundary")
+        if hasattr(brain, "_mini_connected_working_origin_ids"):
+            del brain._mini_connected_working_origin_ids
         _fsync_directory(brain.engine_path)
     except BaseException:
         # The old selected Root remains authoritative on precommit failure.

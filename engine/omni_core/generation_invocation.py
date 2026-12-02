@@ -225,8 +225,8 @@ class GenerationInvocation:
         standard_field = "standard_best_pick_binding"
         connected_field = "connected_standard_best_pick_binding"
         ultra_field = "ultra_best_pick_branch_id"
-        if (any(name in vars(self) for name in (standard_field, connected_field, ultra_field, "ultra_working_source"))
-                or vars(original).get("ultra_working_source") is not None):
+        if any(name in vars(self) for name in (standard_field, connected_field, ultra_field,
+                "ultra_working_source", "ultra_working_wave_source")):
             raise ValueError("Best Work timing fork cannot replace or borrow a separate working-source owner")
         original_state, cloned_state = original.state_for(decoder), self.state_for(decoder)
         standard, connected, branch = (vars(original).get(name) for name in (standard_field, connected_field, ultra_field))
@@ -277,6 +277,11 @@ class GenerationInvocation:
                     raise ValueError("Best Work timing fork has another Ultra invocation's activity")
         for name, value in ((standard_field, standard), (connected_field, connected), (ultra_field, branch)):
             if value is not None: setattr(self, name, value)
+        if any(vars(original).get(name) is not None for name in ("ultra_working_source", "ultra_working_wave_source")):
+            if not hasattr(decoder, "_ultra_native_cortical_registry"):
+                raise ValueError("only actual Ultra activity may inherit an issued working-source reader")
+            from .ultra_best_work_source import inherit_working_wave_source
+            inherit_working_wave_source(self, original, decoder)
 
     def metadata_view(self):
         """Proof-only owned containers; activity stays original and read-only."""
@@ -284,7 +289,19 @@ class GenerationInvocation:
 
     def close_ultra_activity(self):
         """Explicit activity lifetime only; ordinary metadata/schema unchanged."""
-        close_generation_snapshot(self.metadata)
+        try:
+            close_generation_snapshot(self.metadata)
+            capsule = vars(self).get("ultra_working_wave_source")
+            if capsule is not None:
+                from .ultra_best_work_source import UltraWorkingWaveSource
+                if type(capsule) is not UltraWorkingWaveSource:
+                    raise ValueError("Ultra frame has an unissued working-source retirement")
+                capsule.close()
+                del self.ultra_working_wave_source
+        except BaseException as error:
+            if vars(self).get("ultra_working_wave_source") is not None:
+                error.ultra_frame_retirement_owner = self
+            raise
 
     def __del__(self):
         try: self.close_ultra_activity()

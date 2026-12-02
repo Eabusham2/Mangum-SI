@@ -8138,6 +8138,10 @@ function DeviceRuntimeWorkspace({
             onTopology={brain.config.nativeArchitecture?.formatVersion === 9 ? topology => setMiniSettingsTopology({ brainId: brain.id, topology }) : undefined}
             onChange={(settings) => {
               if (ramReviewActive) return;
+              if (brain.config.nativeArchitecture?.formatVersion === 8 && effectiveDeviceResources?.allowStorageSpill && !settings.allowStorageSpill) {
+                settings = { ...settings, storageDirectories: [], autoIncreaseStorage: false,
+                  allocations: settings.allocations.filter(row => !row.deviceId.startsWith("storage:")) };
+              }
               const regional = brain.config.nativeArchitecture?.formatVersion === 9 ? settings.regionalExecution : undefined;
               setDeviceResources(regional ? { ...settings, regionalExecution: { ...regional,
                 routes: regional.routes.filter(route => settings.allocations.some(row => row.enabled && row.deviceId === route.deviceId)) } } : settings);
@@ -8145,6 +8149,8 @@ function DeviceRuntimeWorkspace({
               const ram = settings.allocations.find((entry) => entry.deviceId === "ram:system");
               if (ram) { setSystemRamMode(ram.mode); setSystemRamSharePercent(ram.percent); }
             }} />
+          {brain.config.nativeArchitecture?.formatVersion === 8 && (brain.config.contextOffloadBudgetBytes ?? 0) > 0 ?
+            <p className="device-allocation-note">To stop using spill drives, finish any retained turn, unload Mini, and turn off storage-backed overflow. Saving removes the folder selection, not the files. The context must fit in RAM.</p> : null}
           </details>
           {window.omni?.decoderExecution || window.omni?.cachedDecoderExecution || window.omni?.nativeOperationAuto || window.omni?.regionalExecution ||
             brain.config.nativeArchitecture?.formatVersion === 9 ? <details className="brain-settings-disclosure">

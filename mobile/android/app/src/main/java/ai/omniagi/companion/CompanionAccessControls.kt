@@ -24,6 +24,9 @@ private fun accessTitle(value: String) = value.replaceFirstChar { it.uppercaseCh
 private val exactHash = Regex("^[a-f0-9]{64}$")
 private val pluginID = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 private val toolID = Regex("^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
+private val mcpServerID = Regex("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+private val invalidMcpLabel = Regex("""[/\\\p{C}\p{Zl}\p{Zp}]""")
+private fun validMcpLabel(value: String) = value.length in 1..120 && value == value.trim() && !invalidMcpLabel.containsMatchIn(value)
 
 internal data class MobileAccessTool(val toolId: String, val label: String, val level: String) {
     companion object {
@@ -50,7 +53,8 @@ internal data class MobilePluginRow(val pluginId: String, val label: String, val
 internal data class MobileAccessSnapshot(val policyRevision: Long, val permissions: List<MobileAccessTool>, val plugins: List<MobilePluginRow>,
     val pluginDraftTemplate: String?, val modelCredentials: List<MobileModelCredential>, val modelConnections: MobileModelConnections? = null,
     val acceleration: MobileCompanionAcceleration? = null, val agentFamily: MobileAgentFamilyPolicy? = null,
-    val googleWorkspaceSignInRevision: String? = null) {
+    val googleWorkspaceSignInRevision: String? = null, val mcpConnectionNames: MobileMcpConnectionNames? = null,
+    val studioInterface: MobileStudioInterfacePreferences? = null, val questionTimeout: MobileQuestionTimeoutPreferences? = null) {
     fun googleWorkspaceSignInRequest(): JSONObject? = googleWorkspaceSignInRevision?.takeIf(exactHash::matches)?.let {
         JSONObject().put("kind", "google-workspace-sign-in").put("revision", it).put("confirmed", true)
     }
@@ -64,8 +68,62 @@ internal data class MobileAccessSnapshot(val policyRevision: Long, val permissio
                 value.optJSONObject("modelConnections")?.let(MobileModelConnections::parse),
                 value.optJSONObject("acceleration")?.let { MobileCompanionAcceleration(it.accessRevision("revision"), it.accessFlag("enabled")) },
                 if (value.has("agentFamily")) MobileAgentFamilyPolicy.parse(value.getJSONObject("agentFamily")) else null,
-                (value.optJSONObject("googleWorkspaceSignIn")?.opt("revision") as? String)?.takeIf(exactHash::matches))
+                (value.optJSONObject("googleWorkspaceSignIn")?.opt("revision") as? String)?.takeIf(exactHash::matches),
+                if (value.has("mcpConnectionNames")) MobileMcpConnectionNames.parse(value.getJSONObject("mcpConnectionNames")) else null,
+                if (value.has("studioInterface")) MobileStudioInterfacePreferences.parse(value.getJSONObject("studioInterface")) else null,
+                if (value.has("questionTimeout")) MobileQuestionTimeoutPreferences.parse(value.getJSONObject("questionTimeout")) else null)
         }
+    }
+}
+
+internal data class MobileMcpConnectionNames(val revision: Long, val servers: List<Connection>) {
+    data class Connection(val id: String, val label: String, val scope: String, val connected: Boolean?, val canRequestReconnect: Boolean) {
+        val scopeLabel: String get() = if (scope == "all") "All brains on this Studio installation" else "This brain"
+    }
+
+    companion object {
+        fun parse(value: JSONObject): MobileMcpConnectionNames {
+            val servers = value.rows("servers") { row ->
+                Connection(row.getString("id"), row.getString("label"), row.getString("scope"),
+                    row.takeIf { it.has("connected") }?.accessFlag("connected"),
+                    row.takeIf { it.has("canRequestReconnect") }?.accessFlag("canRequestReconnect") == true).also {
+                    require(mcpServerID.matches(it.id) && validMcpLabel(it.label) && it.scope in listOf("all", "instance"))
+                }
+            }
+            require(servers.map { it.id }.toSet().size == servers.size)
+            return MobileMcpConnectionNames(value.accessRevision("revision", allowZero = true), servers)
+        }
+    }
+}
+
+internal data class MobileStudioInterfacePreferences(val revision: Long, val mode: String, val palette: String, val layout: String,
+    val arrangement: String, val notificationsEnabled: Boolean, val busyComposerAction: String) {
+    fun request() = JSONObject().put("kind", "studio-interface").put("revision", revision).put("mode", mode)
+        .put("palette", palette).put("layout", layout).put("arrangement", arrangement)
+        .put("notificationsEnabled", notificationsEnabled).put("busyComposerAction", busyComposerAction)
+
+    companion object {
+        val modes = listOf("system", "light", "dark")
+        val palettes = listOf("violet", "graphite", "spectrum", "aqua")
+        val layouts = listOf("standard", "classic", "expressive", "glass")
+        val arrangements = listOf("split", "focus", "stacked", "mixed")
+        val composerActions = listOf("steer", "queue")
+        fun parse(row: JSONObject): MobileStudioInterfacePreferences =
+            MobileStudioInterfacePreferences(row.accessRevision("revision"), row.getString("mode"), row.getString("palette"),
+                row.getString("layout"), row.getString("arrangement"), row.accessFlag("notificationsEnabled"), row.getString("busyComposerAction")).also {
+                require(it.mode in modes && it.palette in palettes && it.layout in layouts &&
+                    it.arrangement in arrangements && it.busyComposerAction in composerActions)
+            }
+    }
+}
+
+internal data class MobileQuestionTimeoutPreferences(val revision: String, val timeoutEnabled: Boolean, val timeoutSeconds: Long) {
+    companion object {
+        fun validWait(seconds: Long) = seconds in 1L..8_640_000_000_000L
+        fun parse(row: JSONObject): MobileQuestionTimeoutPreferences =
+            MobileQuestionTimeoutPreferences(row.getString("revision"), row.accessFlag("timeoutEnabled"), row.accessRevision("timeoutSeconds")).also {
+                require(toolID.matches(it.revision) && validWait(it.timeoutSeconds))
+            }
     }
 }
 
@@ -183,9 +241,9 @@ internal data class MobilePluginAccess(val plugin: MobilePluginRow, val policyRe
 internal fun JSONObject.requireAccessOwner(brainId: String) {
     require(opt("schemaVersion") == 1 && opt("brainId") == brainId) { "Studio did not confirm the selected brain." }
 }
-private fun JSONObject.accessRevision(key: String): Long = (opt(key) as? Number)?.let { raw ->
+private fun JSONObject.accessRevision(key: String, allowZero: Boolean = false): Long = (opt(key) as? Number)?.let { raw ->
     val value = raw.toLong()
-    value.takeIf { it in 1..9_007_199_254_740_991L && raw.toDouble() == it.toDouble() }
+    value.takeIf { it in (if (allowZero) 0L else 1L)..9_007_199_254_740_991L && raw.toDouble() == it.toDouble() }
 } ?: throw IllegalArgumentException("Studio returned an invalid access revision.")
 private fun JSONObject.accessFlag(key: String): Boolean = opt(key) as? Boolean
     ?: throw IllegalArgumentException("Studio returned an invalid access selection.")
@@ -228,6 +286,9 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                 listOfNotNull(saved.pluginDraftTemplate?.let { "Draft a plugin" }) +
                 (if (saved.modelCredentials.isEmpty()) emptyList() else listOf("Model provider keys")) +
                 listOfNotNull(saved.modelConnections?.takeIf { it.channels.isNotEmpty() }?.let { "Model connections" },
+                    saved.mcpConnectionNames?.takeIf { it.servers.isNotEmpty() }?.let { "MCP connection names" },
+                    saved.studioInterface?.let { "Edit Studio appearance and workspace" },
+                    saved.questionTimeout?.let { "Edit ordinary question timeout" },
                     googleWorkspaceOption, accelerationOption, agentFamilyOption)
             choose("Plugins and tool permissions", options) { index ->
                 if (index == 0) {
@@ -248,6 +309,15 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                         .put("enabled", !acceleration.enabled)) { load() }
                 } else if (options[index] == agentFamilyOption) {
                     saved.agentFamily?.let(::showAgentFamily)
+                } else if (options[index] == "Edit Studio appearance and workspace") {
+                    saved.studioInterface?.let(::editStudioInterface)
+                } else if (options[index] == "Edit ordinary question timeout") {
+                    saved.questionTimeout?.let(::editQuestionTimeout)
+                } else if (options[index] == "MCP connection names") {
+                    val settings = saved.mcpConnectionNames ?: return@choose
+                    choose("MCP connection names", settings.servers.map { "${it.label} · ${it.scopeLabel}" }) {
+                        editMcpName(settings, settings.servers[it])
+                    }
                 } else if (options[index] == "Model connections") {
                     val settings = saved.modelConnections ?: return@choose
                     choose("Model connections", settings.channels.map { accessTitle(it.id) + " · " + it.label }) {
@@ -268,6 +338,100 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                     }
                 }
             }
+        }
+
+        private fun editStudioInterface(settings: MobileStudioInterfacePreferences) {
+            if (!current() || !writable()) return
+            val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+            form.addView(TextView(activity).apply { text = "Applies to Studio, not this companion. The selected plugin theme is unchanged." })
+            fun field(title: String, values: List<String>, selected: String): () -> String {
+                form.addView(TextView(activity).apply { text = title })
+                val choices = Spinner(activity).apply {
+                    contentDescription = title
+                    adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, values.map(::accessTitle))
+                        .apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+                    setSelection(values.indexOf(selected))
+                }
+                form.addView(choices)
+                return { values.getOrNull(choices.selectedItemPosition) ?: selected }
+            }
+            val mode = field("Color mode", MobileStudioInterfacePreferences.modes, settings.mode)
+            val palette = field("Palette", MobileStudioInterfacePreferences.palettes, settings.palette)
+            val layout = field("Visual style", MobileStudioInterfacePreferences.layouts, settings.layout)
+            val arrangement = field("Workspace layout", MobileStudioInterfacePreferences.arrangements, settings.arrangement)
+            val notifications = CheckBox(activity).apply { text = "In-app notifications"; isChecked = settings.notificationsEnabled }
+            form.addView(notifications)
+            val composer = field("Composer button during replies", MobileStudioInterfacePreferences.composerActions, settings.busyComposerAction)
+            val editor = dialog("Studio appearance and workspace").setView(ScrollView(activity).apply { addView(form) })
+                .setNegativeButton("Cancel", null).setPositiveButton("Request save in Studio", null).show()
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
+                val draft = settings.copy(mode = mode(), palette = palette(), layout = layout(),
+                    arrangement = arrangement(), notificationsEnabled = notifications.isChecked, busyComposerAction = composer())
+                if (draft == settings) { status("Change a Studio preference before requesting a save."); return@setOnClickListener }
+                editor.dismiss()
+                request(draft.request()) { load() }
+            }
+            present(editor)
+        }
+
+        private fun editQuestionTimeout(settings: MobileQuestionTimeoutPreferences) {
+            if (!current() || !writable()) return
+            val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+            form.addView(TextView(activity).apply {
+                text = "Eligible pending questions may use this policy. Explicit confirmations still require a response in Studio."
+            })
+            val enabled = CheckBox(activity).apply { text = "Use ordinary question timeouts"; isChecked = settings.timeoutEnabled }
+            val seconds = EditText(activity).apply {
+                hint = "Wait in seconds"; contentDescription = hint; inputType = InputType.TYPE_CLASS_NUMBER
+                setSingleLine(true); setText(settings.timeoutSeconds.toString())
+            }
+            form.addView(enabled); form.addView(seconds)
+            val editor = dialog("Ordinary question timeout").setView(form).setNegativeButton("Cancel", null)
+                .setPositiveButton("Request save in Studio", null).show()
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
+                val duration = seconds.text.toString().toLongOrNull()
+                if (duration == null || !MobileQuestionTimeoutPreferences.validWait(duration)) {
+                    seconds.error = "Enter a supported positive number of seconds."; return@setOnClickListener
+                }
+                if (duration == settings.timeoutSeconds && enabled.isChecked == settings.timeoutEnabled) {
+                    status("Change the timeout preference before requesting a save."); return@setOnClickListener
+                }
+                editor.dismiss()
+                request(JSONObject().put("kind", "question-timeout").put("revision", settings.revision)
+                    .put("timeoutEnabled", enabled.isChecked).put("timeoutSeconds", duration)) { load() }
+            }
+            present(editor)
+        }
+
+        private fun editMcpName(settings: MobileMcpConnectionNames, row: MobileMcpConnectionNames.Connection) {
+            if (!current() || !writable()) return
+            val name = EditText(activity).apply {
+                hint = "New display name"; contentDescription = hint
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                setSingleLine(true); filters = arrayOf(android.text.InputFilter.LengthFilter(120)); setText(row.label)
+            }
+            val connection = row.connected?.let { if (it) "\nConnected for this brain." else "\nNo live connection for this brain." } ?: ""
+            val builder = dialog("MCP connection").setView(name)
+                .setMessage("${row.scopeLabel} · ${row.id}$connection\n\nStudio reviews the old and new names. Use plain text without paths, URLs, or credentials.")
+            if (row.canRequestReconnect) builder.setNeutralButton("Reconnect in Studio") { _, _ ->
+                request(JSONObject().put("kind", "mcp-connection-reconnect").put("serverId", row.id)
+                    .put("revision", settings.revision)) { load() }
+            }
+            val editor = builder
+                .setNegativeButton("Cancel", null).setPositiveButton("Request rename in Studio", null).show()
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
+                val label = name.text.toString().trim()
+                if (!validMcpLabel(label) || label == row.label) {
+                    name.error = "Enter a different plain-text display name."; return@setOnClickListener
+                }
+                editor.dismiss()
+                request(JSONObject().put("kind", "mcp-connection-rename").put("serverId", row.id)
+                    .put("revision", settings.revision).put("label", label)) { load() }
+            }
+            present(editor)
         }
 
         private fun requestGoogleWorkspaceSignIn(saved: MobileAccessSnapshot) {

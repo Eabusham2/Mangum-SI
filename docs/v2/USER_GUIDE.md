@@ -328,12 +328,13 @@ and its original content checks; it does not replace previous learning receipts.
 ### Autonomous practice
 
 A loaded Basic, Standard, Ultra, or eligible Mini brain can choose
-whole-task practice during its existing autonomous activity. It works on private file/data jobs, checks the actual finished files,
+whole-task practice during its existing autonomous activity. It works on private file/data jobs, checks the actual deliverables,
 rewrites successful attempts into reusable plans, and tests those plans again
-in a fresh workspace. This needs no new button, manual grading, or task setup.
+ in a fresh workspace. This needs no new button, manual grading, or task setup.
 The default tasks cover JSON ledger processing, CSV repair, and writing a
 Markdown handover from actual status files. A launch owner can also supply
-independent tasks for private text files. The verifier checks finished files;
+independent tasks using private text files. The verifier checks finished files
+and submitted answers;
 it never runs code produced by the brain.
 
 To use your own tasks, keep a private JSON pack outside the brain directory
@@ -345,8 +346,14 @@ uses `{"format":"omni-owner-practice-pack","version":1,"families":[...]}`.
 Each family has an `id` beginning with `owner-`, one `training` case, and
 two distinct `holdouts`. Each case contains a public `instruction`,
 an `inputs` filename-to-text map, an `expectedOutputs` filename-to-text
-map, and optionally `initialOutputs` for files the task should fix. Files
-can also come from a version 2 pack: in those maps, replace any text value
+map, and optionally `initialOutputs` for files the task should fix. If the
+task should return an answer instead of a file, provide `expectedAnswer`
+and omit `expectedOutputs`. Use `answerComparison` to apply the same known
+comparison modes as file outputs; the default checks exact UTF-8. A task can
+require both. The brain uses **Submit** for the answer and **Finish** when
+the task is done. Only the host sees the expected answer, and finishing
+without submitting a checked answer does not pass. Files
+can also come from a version 2 pack: in those maps or in `expectedAnswer`, replace a text value
 with `{"path":"fixtures/note.txt","bytes":123,"sha256":"<exact SHA-256>"}`.
 Paths are relative to the pack's folder, and files must be small UTF-8
 documents outside the brain's writable storage. Studio checks their bytes
@@ -368,6 +375,9 @@ its old location. To allow equivalent written results, add an
 
 - `json-value`: ignores JSON formatting and object key order. Array order,
   data types, and exact numeric values still matter.
+- `jsonl-record-multiset`: compares JSON Lines records in any order while
+  preserving duplicate counts, data types, and exact numeric values. Each
+  line must be valid JSON. Up to 512 records are allowed within the file limit.
 - `toml-value`: verifies a TOML configuration without running it. Table order,
   comments, and equivalent formatting can differ. Key names, array order,
   value types, and exact finite numbers must match.
@@ -403,6 +413,10 @@ its old location. To allow equivalent written results, add an
 
   For example, `{"checks":[{"path":["recordId"],"op":"equals-input","source":"notes.json","inputPath":["id"]}]}`
   requires the output's `recordId` to match the input's `id`.
+- `jsonl-checks`: applies the same private rules to a JSON Lines output.
+  `[]` means the whole ordered record list; `[0,"id"]` selects the first
+  record's `id`. Input references may also read declared `.jsonl` or `.ndjson`
+  files as record lists.
 
 Use small files. Paths may include up to two declared folders, such as
 `reports/final/summary.txt`. The runner creates only the folders named by the
@@ -653,9 +667,9 @@ active context.
 Architecture and resource allocation are separate choices:
 
 - **Mini** offers 0.10, 0.30 (default), and 0.55 BPW LittleBit presets for packed weights. BPW is not the size of the saved brain or the RAM needed to train or run it. Mini keeps its learned state on CPU and uses the primary storage pool. With Acceleration on, eligible chat work can use compatible Metal on macOS, NVIDIA CUDA on supported Windows and Linux devices (including RTX Spark on Windows ARM64), and compatible Vulkan GPUs on Windows and Linux. A compatible ROCm, XPU, NPU, TPU, or LPU runtime can also provide acceleration. Auto considers eligible devices within the existing allocations; you can also select an available device in those controls. Omni keeps CPU execution where a device is unavailable, changes the result, or is slower.
-  Supported Mini configurations can use selected spill drives for cold context pages without moving the saved brain or learning. When both primary and external drives are selected, retained pages prefer external space so checkpoints have room on the primary drive. When a merged Mini uses selected spill drives, each region's new attention cache uses its own approved paging budget. A merged Mini card lists the verified presets of its retained regions, for example **Mini · 0.10 / 0.55 BPW**. These are the original presets, not a combined BPW or a measurement of the added bridge tensors.
+  With **Allow storage spill**, supported Mini configurations can use selected drives for cold learned data, private training state, and eligible context pages without moving the saved brain. RAM still holds the active calculation and controls. Training keeps its complete calculation; storage does not substitute a different learning method. When both primary and external drives are selected, retained pages prefer external space so checkpoints have room on the primary drive. When a merged Mini uses selected spill drives, each region's new attention cache uses its own approved paging budget. A merged Mini card lists the verified presets of its retained regions, for example **Mini · 0.10 / 0.55 BPW**. These are the original presets, not a combined BPW or a measurement of the added bridge tensors.
 
-  You can choose spill drives for a new Mini in the Merge dialog. Studio asks for a new selection; it doesn't inherit a parent's drive permissions. The merge itself still needs enough RAM and primary disk space. The selected drives are available for eligible cold context pages after loading the merged brain.
+  You can choose spill drives for a new Mini in the Merge dialog. Studio asks for a new selection; it doesn't inherit a parent's drive permissions. The merge itself still needs enough RAM and primary disk space. The selected drives become available under the merged brain's own model, training, and context allocations after loading it.
 
   On a merged Mini, **Advanced execution → Mini regional projections** lets you choose one detected compatible accelerator and then assign specific original regions to it. Selecting a device alone keeps every region on CPU until you assign it. You can also assign distinct regions to two or more enabled, dedicated NVIDIA GPUs. Apply the assignments before loading. With Acceleration on, available GPUs can qualify for ordinary text Chat even if another selected GPU is missing or busy. Regions assigned to unavailable devices stay on CPU; Studio doesn't move them to another GPU. Parallel Best Work needs at least two qualified lanes. Each admitted branch borrows a different GPU for its assigned regions; excess branches continue through the normal scheduler. Other regions, shared connections, and saved state stay on CPU. Best Work uses these GPUs only when the device programs are already warm and the complete results match and beat the available CPU paths.
 
@@ -798,11 +812,16 @@ text can retain its original replay scope and source attribution when verified.
 Merge does not rerun the app action or give the merged brain permission to use it.
 Eligible detached afterimages keep their original bytes, region, and clock
 through a mixed or nested merge. They are retained as saved state, not activated
-in the merged reply. Studio still refuses active sensory state or linked
-afterimages it cannot preserve.
-Reopening a Connected Mini can restore sensory vectors saved by the current
-checkpoint format. Older saves that recorded only a slot count cannot recover
-those vectors. **Fresh Attention** clears the selected resident vectors.
+in the merged reply. Linked afterimages can stay attached to their dialogue
+when Studio can verify the original regional lifecycle. Each region keeps its
+own clock. New text, reviewed App observations, supported media, and verified
+idle rehearsal advance only the regions that actually admitted the event.
+Verified resident working and sensory vectors can stay
+active after a merge when all rows fit. Their original region, order, and
+bytes are preserved, and reopening the merged brain uses their original
+region's weighting. A saved slot count without the vector bytes is not enough
+to merge. Studio also refuses linked afterimages it cannot verify.
+**Fresh Attention** clears the selected resident vectors and working pages.
 In the Mini merge review, turn on **Allow automatic RAM budget increases**
 to let Studio raise the working allowance when necessary. The saved starting
 percentage and retained geometry stay the same. Mini merge still needs enough

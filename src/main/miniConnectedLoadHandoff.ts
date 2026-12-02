@@ -19,6 +19,8 @@ import { connectedMiniRuntimeRamAdmission } from "./runtimeRamAdmission";
 import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { decodeMiniRegionalCudaProjectionCohort, decodeMiniRegionalProjection } from "./miniRegionalProjection";
 import { sqliteFilename } from "./sqliteFilename";
+import { miniTrainingSpillBudget, type MiniTrainingSpillBudget } from "./miniTrainingSpillPlan";
+import type { DeviceResourceSettings } from "../shared/deviceResources";
 
 const FORMAT = "omni-main-mini-connected-load-handoff";
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -64,11 +66,14 @@ export interface MiniConnectedLoadDescriptor extends MiniConnectedLoadRequest {
   readonly requiredStorageBytes: number;
   readonly ramPreference?: MiniConnectedRamPreference;
   readonly kvPlacement?: MiniConnectedKvPlacement;
+  readonly trainingSpill?: MiniTrainingSpillBudget;
+  readonly trainingStorage?: DeviceResourceSettings;
   readonly regionalProjection?: MiniRegionalProjection;
   /** Intent for a separate cohort-capable dispatcher, not a device grant. */
   readonly cudaProjectionCohort?: readonly MiniRegionalProjection[];
   readonly resume?: Readonly<{ checkpointId: string; manifestSha256: string }>;
-  readonly pager: Readonly<{ cpuHotBytes: number; residentBytes: number; tileBytes: number; pageTokens: number; scratchBytes: 0 }>;
+  readonly pager: Readonly<{ cpuHotBytes: number; residentBytes: number; tileBytes: number; pageTokens: number; scratchBytes: 0;
+    regionCpuHotBytes?: readonly number[]; regionResidentBytes?: readonly number[] }>;
 }
 
 export interface MiniConnectedLoadHandoff {
@@ -100,13 +105,20 @@ export function decodeMiniConnectedLoadDescriptor(value: unknown): MiniConnected
   const includesKv = value !== null && typeof value === "object" && Object.hasOwn(value, "kvPlacement");
   const includesProjection = value !== null && typeof value === "object" && Object.hasOwn(value, "regionalProjection");
   const includesCudaCohort = value !== null && typeof value === "object" && Object.hasOwn(value, "cudaProjectionCohort");
+  const includesTraining = value !== null && typeof value === "object" && Object.hasOwn(value, "trainingSpill");
+  const includesTrainingStorage = value !== null && typeof value === "object" && Object.hasOwn(value, "trainingStorage");
   const row = exact(value, ["format", "version", "operation", "executionDevice", "hardwareTier", "requestId", "brainId", "storageDirectory",
     "filesystemDeviceId", "architectureSha256", "selectedRootSha256", "mainPid", "mainSession", "ramEpoch", "ramBudgetBytes", "requiredRamBytes",
     "storagePoolBytes", "requiredStorageBytes", "pager", ...(includesResume ? ["resume"] : []),
     ...(includesRam ? ["ramPreference"] : []), ...(includesKv ? ["kvPlacement"] : []),
-    ...(includesProjection ? ["regionalProjection"] : []), ...(includesCudaCohort ? ["cudaProjectionCohort"] : [])], "Load descriptor");
+    ...(includesProjection ? ["regionalProjection"] : []), ...(includesCudaCohort ? ["cudaProjectionCohort"] : []),
+    ...(includesTraining ? ["trainingSpill"] : []), ...(includesTrainingStorage ? ["trainingStorage"] : [])], "Load descriptor");
   checkRequest(row);
-  const pager = exact(row.pager, ["cpuHotBytes", "residentBytes", "tileBytes", "pageTokens", "scratchBytes"], "Load pager data");
+  const includesRegionalHot = row.pager !== null && typeof row.pager === "object" && Object.hasOwn(row.pager, "regionCpuHotBytes");
+  const includesRegionalResident = row.pager !== null && typeof row.pager === "object" && Object.hasOwn(row.pager, "regionResidentBytes");
+  const pager = exact(row.pager, ["cpuHotBytes", "residentBytes", "tileBytes", "pageTokens", "scratchBytes",
+    ...(includesRegionalHot ? ["regionCpuHotBytes"] : []),
+    ...(includesRegionalResident ? ["regionResidentBytes"] : [])], "Load pager data");
   const resume = includesResume ? exact(row.resume, ["checkpointId", "manifestSha256"], "Load resume selector") : undefined;
   const ramPreference = includesRam ? exact(row.ramPreference, ["mode", "startPercent", "automaticIncrease"], "Load RAM preference") : undefined;
   if (ramPreference && (ramPreference.automaticIncrease !== true ||
@@ -126,6 +138,42 @@ export function decodeMiniConnectedLoadDescriptor(value: unknown): MiniConnected
     throw new Error("Connected Mini Load descriptor lacks exact bounded CPU and storage evidence.");
   }
   let kvPlacement: MiniConnectedKvPlacement | undefined;
+  let trainingSpill: MiniTrainingSpillBudget | undefined;
+  let trainingStorage: DeviceResourceSettings | undefined;
+  if (includesTraining) {
+    const budget = exact(row.trainingSpill, ["workingRamBytes", "privateStorageBytes", "activationStorageBytes", "allocationUnitBytes"], "training spill cap");
+    if (![budget.workingRamBytes, budget.privateStorageBytes, budget.activationStorageBytes, budget.allocationUnitBytes].every(count) ||
+        budget.allocationUnitBytes < 65536 || budget.allocationUnitBytes % 4096 ||
+        budget.privateStorageBytes % budget.allocationUnitBytes || budget.activationStorageBytes % budget.allocationUnitBytes ||
+        BigInt(budget.privateStorageBytes) + BigInt(budget.activationStorageBytes) >= BigInt(row.requiredStorageBytes) ||
+        budget.workingRamBytes > row.requiredRamBytes) throw new Error("Connected Mini training spill exceeds its reviewed working/storage envelope.");
+    trainingSpill = Object.freeze({ ...budget }) as unknown as MiniTrainingSpillBudget;
+  }
+  if (includesTrainingStorage) {
+    if (!trainingSpill) throw new Error("Connected Mini training storage needs its exact spill cap.");
+    trainingStorage = validateDeviceResourceSettings(row.trainingStorage);
+    if (trainingStorage.regionalExecution !== undefined || !trainingStorage.allowStorageSpill || !trainingStorage.storageDirectories.length ||
+        trainingStorage.storageDirectories.some(path => !isAbsolute(path)) ||
+        trainingStorage.allocations.some(allocation => !allocation.deviceId.startsWith("storage:")))
+      throw new Error("Connected Mini training storage cannot authorize another device domain.");
+    trainingStorage.allocations.forEach(Object.freeze);
+    Object.freeze(trainingStorage.allocations); Object.freeze(trainingStorage.storageDirectories);
+  }
+  if (includesRegionalHot) {
+    const hot = pager.regionCpuHotBytes;
+    if (!Array.isArray(hot) || hot.length < 2 || hot.length > 256 || !hot.every(count) ||
+        hot.reduce((sum: bigint, bytes: number) => sum + BigInt(bytes), 0n) > BigInt(pager.cpuHotBytes))
+      throw new Error("Connected Mini Load regional weights exceed the original CPU pager allowance.");
+  }
+  if (includesRegionalResident) {
+    const resident = pager.regionResidentBytes;
+    if (!Array.isArray(resident) || resident.length < 2 || resident.length > 256 || !resident.every(count) ||
+        resident.reduce((sum: bigint, bytes: number) => sum + BigInt(bytes), 0n) > BigInt(pager.residentBytes))
+      throw new Error("Connected Mini Load regional context exceeds the original resident pager allowance.");
+  }
+  if (Array.isArray(pager.regionCpuHotBytes) && Array.isArray(pager.regionResidentBytes) &&
+      pager.regionCpuHotBytes.length !== pager.regionResidentBytes.length)
+    throw new Error("Connected Mini weight and context allowances need the same ordered regions.");
   if (includesKv) {
     const kv = exact(row.kvPlacement, ["storageSettings", "regions"], "retained KV placement");
     const storage = validateDeviceResourceSettings(kv.storageSettings);
@@ -142,6 +190,9 @@ export function decodeMiniConnectedLoadDescriptor(value: unknown): MiniConnected
       total += BigInt(item.scratchBytes);
       return Object.freeze({ regionId: item.regionId, scratchBytes: item.scratchBytes });
     });
+    if ((Array.isArray(pager.regionResidentBytes) && pager.regionResidentBytes.length !== regions.length) ||
+        (Array.isArray(pager.regionCpuHotBytes) && pager.regionCpuHotBytes.length !== regions.length))
+      throw new Error("Connected Mini retained KV and resident context need the same ordered regions.");
     if (total === 0n || total >= BigInt(row.requiredStorageBytes))
       throw new Error("Connected Mini Load retained KV caps exceed their reviewed storage allocation.");
     storage.allocations.forEach(Object.freeze);
@@ -149,11 +200,17 @@ export function decodeMiniConnectedLoadDescriptor(value: unknown): MiniConnected
     Object.freeze(storage.storageDirectories);
     kvPlacement = Object.freeze({ storageSettings: Object.freeze(storage), regions: Object.freeze(regions) });
   }
+  if (trainingStorage && kvPlacement && JSON.stringify(trainingStorage) !== JSON.stringify(kvPlacement.storageSettings))
+    throw new Error("Connected Mini KV and training must use the same reviewed storage owner.");
   const regionalProjection = includesProjection ? decodeMiniRegionalProjection(row.regionalProjection, kvPlacement?.regions.length) : undefined;
   if (includesProjection && includesCudaCohort) throw new Error("Connected Mini cannot combine a single projection scope with a CUDA cohort.");
   const cudaProjectionCohort = includesCudaCohort ? decodeMiniRegionalCudaProjectionCohort(row.cudaProjectionCohort, kvPlacement?.regions.length) : undefined;
-  return Object.freeze({ ...row, pager: Object.freeze({ ...pager }), ...(resume ? { resume: Object.freeze({ ...resume }) } : {}),
+  const frozenPager = Object.freeze({ ...pager,
+    ...(Array.isArray(pager.regionCpuHotBytes) ? { regionCpuHotBytes: Object.freeze([...pager.regionCpuHotBytes]) } : {}),
+    ...(Array.isArray(pager.regionResidentBytes) ? { regionResidentBytes: Object.freeze([...pager.regionResidentBytes]) } : {}) });
+  return Object.freeze({ ...row, pager: frozenPager, ...(resume ? { resume: Object.freeze({ ...resume }) } : {}),
     ...(ramPreference ? { ramPreference: Object.freeze({ ...ramPreference }) } : {}), ...(kvPlacement ? { kvPlacement } : {}),
+    ...(trainingSpill ? { trainingSpill } : {}), ...(trainingStorage ? { trainingStorage: Object.freeze(trainingStorage) } : {}),
     ...(regionalProjection ? { regionalProjection } : {}), ...(cudaProjectionCohort ? { cudaProjectionCohort } : {}) }) as unknown as MiniConnectedLoadDescriptor;
 }
 
@@ -221,7 +278,9 @@ async function descriptorFor(repository: BrainRepository, registry: SharedResour
     throw new Error("Connected Mini Load must use the exact repository-managed storage owner selected by RCC.");
   }
   const disk = plan.rcc.diskSpace;
-  const cold = plan.kvPlacement?.regions.reduce((total, region) => total + region.scratchBytes, 0) ?? disk.maximumWorkingMemorySpillBytes;
+  const cold = plan.kvPlacement || plan.trainingSpill ? (plan.kvPlacement?.regions.reduce((total, region) => total + region.scratchBytes, 0) ?? 0) +
+    (plan.trainingSpill ? plan.trainingSpill.modelStorageBytes + plan.trainingSpill.privateStorageBytes + plan.trainingSpill.activationStorageBytes : 0)
+    : disk.maximumWorkingMemorySpillBytes;
   const requiredStorageBytes = disk.modelBytes + disk.checkpointBytes + cold + disk.futureGrowthBytes + disk.operationWriteBytes;
   if (!count(requiredStorageBytes)) throw new Error("Connected Mini Load storage demand exceeds exact byte arithmetic.");
   requireLedgerIdentity(registry, identity);
@@ -239,6 +298,8 @@ async function descriptorFor(repository: BrainRepository, registry: SharedResour
     mainPid: process.pid, mainSession: registry.inventorySession, ...grant, requiredRamBytes: plan.requiredCurrentRamBytes, requiredStorageBytes,
     ...(plan.ramPreference ? { ramPreference: plan.ramPreference } : {}),
     ...(plan.kvPlacement ? { kvPlacement: plan.kvPlacement } : {}),
+    ...(plan.trainingSpill ? { trainingSpill: miniTrainingSpillBudget(plan.trainingSpill) } : {}),
+    ...(plan.trainingStorage ? { trainingStorage: plan.trainingStorage } : {}),
     ...(plan.regionalProjection ? { regionalProjection: plan.regionalProjection } : {}),
     ...(plan.cudaProjectionCohort ? { cudaProjectionCohort: plan.cudaProjectionCohort } : {}),
     pager: { ...plan.pagerFloor, scratchBytes: 0 }, ...(plan.resume ? { resume: {

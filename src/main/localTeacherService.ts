@@ -215,17 +215,19 @@ export class LocalTeacherService {
           this.verifier.withVerifiedFile(localTeacherFileBinding(job.brainId, row.model), authority, async () => {
             let session: Awaited<ReturnType<typeof openLocalTeacherServer>> | undefined;
             try {
-              runSignal.throwIfAborted(); active.startedChild = true;
+              // Keep one policy for the owned generation session, including
+              // each console child launched for a lesson in this session.
+              runSignal.throwIfAborted();
+              const accelerated = await Promise.resolve().then(() => this.options.readAccelerationEnabled?.())
+                .then(enabled => enabled === true, () => false);
+              runSignal.throwIfAborted();
+              const grant = this.grants.get(this.key(job.brainId, job.teacherId));
+              const omitInternalTimings = accelerated && grant?.omitInternalTimings === true;
+              active.startedChild = true;
               if (row.selection.runner === "llama-server") {
-                // Snapshot once for the session. Host stream framing does not
-                // depend on which optional flags this exact child supports.
-                const acceleratedFraming = await Promise.resolve().then(() => this.options.readAccelerationEnabled?.())
-                  .then(enabled => enabled === true, () => false);
-                runSignal.throwIfAborted();
-                const grant = this.grants.get(this.key(job.brainId, job.teacherId));
                 session = await openLocalTeacherServer({ brainId: job.brainId, root: store.root, sessionId, executable: row.runtime.path, modelPath: row.model.path,
-                  generation: job.generation, acceleratedFraming, omitInternalTimings: acceleratedFraming && grant?.omitInternalTimings === true,
-                  disableCpuWaitPolling: !acceleratedFraming && grant?.canDisableCpuWaitPolling === true,
+                  generation: job.generation, acceleratedFraming: accelerated, omitInternalTimings,
+                  disableCpuWaitPolling: !accelerated && grant?.canDisableCpuWaitPolling === true,
                   signal: runSignal, requireCurrent: authority, verifyTcpOwner: verifyLocalTeacherTcpOwner,
                   reserveLogWrite: bytes => this.options.reserveWrite(store.root, bytes),
                   checkResources: async (pids, extra = 0) => { await this.resourceCheck(job.brainId, pids); if (extra) await this.options.checkMetadata(job.brainId, extra, pids); },
@@ -237,7 +239,7 @@ export class LocalTeacherService {
                 const attemptId = localTeacherAttemptId(job, index); store.updateItem(job.id, index, { state: "generating", attemptId, receipt: undefined, source: undefined });
                 this.emit(store.update(job.id, { activeIndex: index, phase: "generating-attributed-source" }));
                 const receipt = session ? await this.serverLesson(store.root, job, item, row, attemptId, session, runSignal)
-                  : await this.consoleLesson(store.root, job, item, row, attemptId, runSignal);
+                  : await this.consoleLesson(store.root, job, item, row, attemptId, runSignal, omitInternalTimings);
                 await writeTeacherReceipt(store.root, `local-teachers/attempts/${attemptId}/result.json`, receipt);
                 store.updateItem(job.id, index, { receipt });
                 if (receipt.state !== "complete") throw new Error(receipt.error ?? "Local teacher did not complete this source.");
@@ -308,10 +310,11 @@ export class LocalTeacherService {
       elapsedNanoseconds: result.elapsedNanoseconds, outputChannel: "structured-completion", transportDecorationsPreserved: false, hiddenSystemPrompt: false, foreignWeightsImported: false,
       ...(error ? { error } : {}) };
   }
-  private async consoleLesson(root: string, job: LocalTeacherJob, item: LocalTeacherItem, row: StoredLocalTeacherSelection, attemptId: string, signal: AbortSignal): Promise<LocalTeacherResultReceipt> {
+  private async consoleLesson(root: string, job: LocalTeacherJob, item: LocalTeacherItem, row: StoredLocalTeacherSelection,
+    attemptId: string, signal: AbortSignal, omitInternalTimings: boolean): Promise<LocalTeacherResultReceipt> {
     const directory = await localTeacherDirectory(root, `local-teachers/attempts/${attemptId}`), promptPath = join(directory, "prompt.txt"), file = await open(promptPath, "wx", 0o600);
     try { await writeTeacherText(file, item.prompt, false, signal); await file.sync(); } finally { await file.close(); }
-    const args = [...localTeacherBaseArguments(row.model.path, job.generation), "--no-conversation", "--no-display-prompt", "--simple-io", "--no-escape",
+    const args = [...localTeacherBaseArguments(row.model.path, job.generation, { omitInternalTimings }), "--no-conversation", "--no-display-prompt", "--simple-io", "--no-escape",
       "--file", promptPath, "--predict", String(job.generation.maxOutputTokens), "--temp", String(job.generation.temperature), "--seed", String(job.generation.seed), "--color", "off", "--verbosity", "0"];
     const child = await startLocalTeacherChild({ brainId: job.brainId, root, relativeDirectory: `local-teachers/attempts/${attemptId}/console`, executable: row.runtime.path, arguments: args,
       signal, maxLogBytes: job.generation.maxOutputBytes, timeoutMs: job.generation.timeoutMs, requireCurrent: () => this.requireGrant(row), checkResources: pids => this.resourceCheck(job.brainId, pids) });

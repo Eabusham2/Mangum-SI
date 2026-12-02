@@ -342,7 +342,7 @@ describe("native release Python compatibility", () => {
     expect(windowsRelease).toContain("matrix: ${{ fromJSON(needs.verify.outputs.windows_matrix) }}");
     expect(stableWindowsReleaseMode("push", "", "").windowsMatrix.include).toContainEqual({
       arch: "arm64", runner: "windows-11-arm", node_arch: "arm64",
-      python_arch: "x64", worker_arch: "x64", package_script: "package:win:arm64"
+      python_arch: "arm64", worker_arch: "arm64", package_script: "package:win:arm64"
     });
   });
 });

@@ -76,15 +76,16 @@ struct SavedTurnResume: Codable, Sendable {
     var executionId: String? = nil
 }
 
-struct SavedTurnFileReview: Equatable, Sendable {
+struct SavedTurnStudioReview: Equatable, Sendable {
     let id: String
-    let fileCount: Int
+    let fileCount: Int?
+    var isConnection: Bool { fileCount == nil }
 }
 
 enum SavedTurnInspection: Sendable {
     case none
     case ready(SavedTurnResume)
-    case fileReview(SavedTurnFileReview)
+    case studioReview(SavedTurnStudioReview)
 }
 
 struct BestWorkBranch: Equatable, Sendable, Identifiable {
@@ -649,11 +650,39 @@ struct MobileBrainMapViewport {
     static let zoomRange: ClosedRange<CGFloat> = 0.4...8
     var zoom: CGFloat = 1
     var selectedID: String?
+    var spatial = false
+    private(set) var yaw: Double = 0
+    private(set) var pitch: Double = 0
     private(set) var originReset: UInt = 0
+
+    mutating func rotate(yaw: Double = 0, pitch: Double = 0) {
+        self.yaw = (self.yaw + yaw).truncatingRemainder(dividingBy: 2 * .pi)
+        self.pitch = max(-.pi / 2, min(.pi / 2, self.pitch + pitch))
+    }
+
+    mutating func resetRotation() { yaw = 0; pitch = 0 }
 
     mutating func reset() {
         zoom = 1
+        resetRotation()
         originReset &+= 1
+    }
+
+    /// Matches Studio's layout projection. Do not interpret the resulting points as measurements.
+    func spatialPoint(for id: String) -> (x: Double, y: Double, depth: Double) {
+        func hash(_ seed: UInt32) -> Double {
+            var value = id.utf16.reduce(seed) { ($0 ^ UInt32($1)) &* 16_777_619 }
+            value = (value ^ (value >> 16)) &* 0x85ebca6b
+            value = (value ^ (value >> 13)) &* 0xc2b2ae35
+            return Double(value ^ (value >> 16)) / 4_294_967_296
+        }
+        let longitude = hash(2_166_136_261) * 2 * .pi, vertical = hash(2_246_822_519) * 2 - 1
+        let radius = 0.3 + hash(3_266_489_917) * 0.7, ring = sqrt(1 - vertical * vertical) * radius
+        let x = cos(longitude) * ring, y = vertical * radius, z = sin(longitude) * ring
+        let projectedX = x * cos(yaw) + z * sin(yaw), rotatedZ = -x * sin(yaw) + z * cos(yaw)
+        let projectedY = y * cos(pitch) - rotatedZ * sin(pitch), depth = y * sin(pitch) + rotatedZ * cos(pitch)
+        let scale = 1 / (1.8 - depth * 0.5)
+        return (0.5 + projectedX * 0.62 * scale, 0.5 + projectedY * (400.0 / 650) * scale, depth)
     }
 }
 
@@ -853,6 +882,9 @@ struct MobileAccessSnapshot: Decodable, Sendable {
     let acceleration: MobileCompanionAcceleration?
     let agentFamily: MobileAgentFamilyPolicy?
     let googleWorkspaceSignIn: MobileGoogleWorkspaceSignIn?
+    let mcpConnectionNames: MobileMcpConnectionNames?
+    let studioInterface: MobileStudioInterfacePreferences?
+    let questionTimeout: MobileQuestionTimeoutPreferences?
     static let invalid = GatewayError(status: nil, message: "Studio returned incompatible access settings.")
 
     func googleWorkspaceSignInChange(brainID: String, revision: String) -> MobileAccessChange? {
@@ -863,6 +895,69 @@ struct MobileAccessSnapshot: Decodable, Sendable {
 
 struct MobileGoogleWorkspaceSignIn: Decodable, Sendable {
     let revision: String
+}
+
+struct MobileMcpConnectionNames: Decodable, Sendable {
+    struct Connection: Decodable, Identifiable, Sendable {
+        let id: String
+        let label: String
+        let scope: String
+        let connected: Bool?
+        let canRequestReconnect: Bool?
+
+        var valid: Bool {
+            id.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"#, options: .regularExpression) != nil &&
+                MobileMcpConnectionNames.validLabel(label) && (scope == "all" || scope == "instance")
+        }
+        var scopeLabel: String { scope == "all" ? "All brains on this Studio installation" : "This brain" }
+    }
+
+    let revision: Int
+    let servers: [Connection]
+
+    var valid: Bool {
+        (0...9_007_199_254_740_991).contains(revision) && servers.allSatisfy(\.valid) &&
+            Set(servers.map(\.id)).count == servers.count
+    }
+
+    static func validLabel(_ label: String) -> Bool {
+        (1...120).contains(label.utf16.count) && label == label.trimmingCharacters(in: .whitespacesAndNewlines) &&
+            label.range(of: #"[/\\\p{C}\p{Zl}\p{Zp}]"#, options: .regularExpression) == nil
+    }
+}
+
+struct MobileStudioInterfacePreferences: Decodable, Equatable, Sendable {
+    static let modes = ["system", "light", "dark"]
+    static let palettes = ["violet", "graphite", "spectrum", "aqua"]
+    static let layouts = ["standard", "classic", "expressive", "glass"]
+    static let arrangements = ["split", "focus", "stacked", "mixed"]
+    static let composerActions = ["steer", "queue"]
+
+    let revision: Int
+    var mode: String
+    var palette: String
+    var layout: String
+    var arrangement: String
+    var notificationsEnabled: Bool
+    var busyComposerAction: String
+
+    var valid: Bool {
+        (1...9_007_199_254_740_991).contains(revision) && Self.modes.contains(mode) && Self.palettes.contains(palette) &&
+            Self.layouts.contains(layout) && Self.arrangements.contains(arrangement) && Self.composerActions.contains(busyComposerAction)
+    }
+}
+
+struct MobileQuestionTimeoutPreferences: Decodable, Sendable {
+    let revision: String
+    let timeoutEnabled: Bool
+    let timeoutSeconds: Int
+
+    var valid: Bool {
+        revision.range(of: #"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$"#, options: .regularExpression) != nil &&
+            Self.validWait(timeoutSeconds)
+    }
+
+    static func validWait(_ seconds: Int) -> Bool { (1...8_640_000_000_000).contains(seconds) }
 }
 
 struct MobileAgentFamilyPolicy: Decodable, Sendable {
@@ -965,6 +1060,10 @@ enum MobileAccessChange: Sendable {
     case configureAgentFamilyPolicy(MobileAgentFamilyPolicy, enabled: Bool, maximum: Int, branchOverrideEnabled: Bool)
     case modelConnection(channel: String, revision: Int, provider: String, endpoint: String?, model: String, enabled: Bool, maxOutputTokens: Int)
     case googleWorkspaceSignIn(revision: String)
+    case renameMcpConnection(serverID: String, revision: Int, label: String)
+    case reconnectMcpConnection(serverID: String, revision: Int)
+    case studioInterface(MobileStudioInterfacePreferences)
+    case questionTimeout(revision: String, enabled: Bool, seconds: Int)
 
     var body: [String: Any] {
         func plugin(_ kind: String, _ row: MobileAccessPlugin, _ hash: String? = nil) -> [String: Any] {
@@ -1009,6 +1108,16 @@ enum MobileAccessChange: Sendable {
                     "endpoint": endpoint.map { $0 as Any } ?? NSNull(), "model": model, "enabled": enabled, "maxOutputTokens": maxOutputTokens]
         case let .googleWorkspaceSignIn(revision):
             return ["kind": "google-workspace-sign-in", "revision": revision, "confirmed": true]
+        case let .renameMcpConnection(serverID, revision, label):
+            return ["kind": "mcp-connection-rename", "serverId": serverID, "revision": revision, "label": label]
+        case let .reconnectMcpConnection(serverID, revision):
+            return ["kind": "mcp-connection-reconnect", "serverId": serverID, "revision": revision]
+        case let .studioInterface(settings):
+            return ["kind": "studio-interface", "revision": settings.revision, "mode": settings.mode,
+                "palette": settings.palette, "layout": settings.layout, "arrangement": settings.arrangement,
+                "notificationsEnabled": settings.notificationsEnabled, "busyComposerAction": settings.busyComposerAction]
+        case let .questionTimeout(revision, enabled, seconds):
+            return ["kind": "question-timeout", "revision": revision, "timeoutEnabled": enabled, "timeoutSeconds": seconds]
         }
     }
 }
@@ -1056,7 +1165,7 @@ protocol CompanionGateway: Sendable {
     func streamChat(brainID: String, input: String, turnID: String, attachmentIDs: [String], replacesTurnID: String?,
         onFrame: @escaping @Sendable (ChatFrame) async -> Void) async throws
     func savedTurn(brainID: String) async throws -> SavedTurnInspection
-    func requestSavedTurnFileReview(brainID: String, reviewID: String) async throws -> Bool
+    func requestSavedTurnStudioReview(brainID: String, review: SavedTurnStudioReview) async throws -> Bool
     func resumeTurn(brainID: String, saved: SavedTurnResume,
         onFrame: @escaping @Sendable (ChatFrame) async -> Void) async throws
     func steerBestWork(brainID: String, turnID: String, episodeID: String, branchIndex: Int?, text: String) async throws

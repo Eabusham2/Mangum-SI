@@ -43,18 +43,32 @@ def _unique_json_fields(pairs):
 
 def _guard(brain, cancelled):
     fence = unlearning_fence.require_brain_source_fence(brain)
-    allows = literal_span_matcher(brain, fence, cancelled=cancelled, require_complete=True)
-    if allows is None:
+    if fence is None:
         return None
+    if not fence["selected"]:
+        # Retained ledger exclusions still matter even without a current
+        # span entry. With neither source there is nothing to scan.
+        ledger = getattr(brain, "conversation", None)
+        if ledger is None or ledger.connection.execute("SELECT 1 FROM unlearning_learning_exclusions "
+                "WHERE source_text_sha256 IS NOT NULL LIMIT 1").fetchone() is None:
+            return None
+    allows = literal_span_matcher(brain, fence, cancelled=cancelled, require_complete=True)
 
-    def scan(serialized):
+    def scan(serialized=None, *, record=None):
         try:
             _check_cancelled(cancelled)
-            # The serialized text is itself learnable. Its admitted window
-            # count also bounds the sum of windows in decoded keys/strings.
-            if not allows(serialized):
-                raise AutomaticActionResultRefused("excluded-span")
-            record = json.loads(serialized, object_pairs_hook=_unique_json_fields)
+            # A retained wire record can teach both serialized and decoded
+            # text; an already typed route receipt has no additional wire.
+            digests = set()
+
+            def inspect_text(value):
+                if allows is not None and not allows(value):
+                    raise AutomaticActionResultRefused("excluded-span")
+                digests.add(sha256(value.encode("utf-8")).hexdigest())
+
+            if serialized is not None:
+                inspect_text(serialized)
+                record = json.loads(serialized, object_pairs_hook=_unique_json_fields)
             if type(record) is not dict:
                 raise AutomaticActionResultRefused("scan-unverified")
             pending = [record]
@@ -62,19 +76,56 @@ def _guard(brain, cancelled):
                 _check_cancelled(cancelled)
                 value = pending.pop()
                 if type(value) is str:
-                    if not allows(value):
-                        raise AutomaticActionResultRefused("excluded-span")
+                    inspect_text(value)
+                    # Record ingestion strips boundaries and NULs; role
+                    # content can teach the cleaned text, not its JSON wire.
+                    cleaned = value.replace("\0", "").strip()
+                    if cleaned and cleaned != value:
+                        inspect_text(cleaned)
                 elif type(value) is dict:
                     pending.extend(value.keys())
                     pending.extend(value.values())
-                elif type(value) is list:
+                elif type(value) in (list, tuple):
                     pending.extend(value)
+            if unlearning_fence.source_blocked(brain, hashes=digests):
+                raise AutomaticActionResultRefused("excluded-span")
         except (LiteralSpanScanLimit, ValueError, RecursionError):
             raise AutomaticActionResultRefused("scan-unverified") from None
         if unlearning_fence.require_brain_source_fence(brain) != fence:
             raise RuntimeError("automatic tool-result forgetting policy changed during its scan")
 
     return scan
+
+
+def admit_tool_route_source(brain, *, event_id, turn_id, utterance, tool_id, action, arguments, cancelled=None):
+    """Route credit is a separate retryable learner; recheck its actual operands."""
+    fence = unlearning_fence.require_brain_source_fence(brain)
+
+    def require_current():
+        if unlearning_fence.require_brain_source_fence(brain) != fence:
+            raise RuntimeError("Tool-route source exclusions changed before the update was committed")
+
+    if fence is None:
+        return require_current
+    if unlearning_fence.source_blocked(brain, logical_ids=("action:" + event_id,) if event_id else (),
+            turn_ids=(turn_id,) if turn_id else ()):
+        raise AutomaticActionResultRefused("excluded-span")
+    scan = _guard(brain, cancelled)
+    if scan is not None:
+        from .standard_action_selection import metadata_bound
+
+        record = {"utterance": utterance, "toolId": tool_id, "action": action, "arguments": arguments}
+        try:
+            extent = metadata_bound(record)
+        except (ValueError, RecursionError):
+            raise AutomaticActionResultRefused("scan-unverified") from None
+        if extent > 8 * _MAX_EVIDENCE_BYTES:
+            raise AutomaticActionResultRefused("scan-unverified")
+        reserve = getattr(getattr(brain, "resource_policy", None), "reserve_ram", None)
+        with reserve(65536 + 3 * extent, "Completed tool-route forgetting source") if callable(reserve) else nullcontext():
+            scan(record=record)
+    require_current()
+    return require_current
 
 
 def reject_completed_action_payload(brain, payload_json, *, cancelled=None):

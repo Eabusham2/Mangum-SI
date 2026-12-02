@@ -295,6 +295,44 @@ def close_joined_metal(decoder):
     _HISTORY.pop(decoder, None)
 
 
+def _owned_regional_probe_controls(decoder, payer):
+    """Borrow the original worker's reader Events, never its effectful callbacks."""
+    from .best_work_controls import BestWorkControlFlags
+    from .chat_output_custody import chat_output_finalization_origin
+    from .mini_connected_decoder import _MOUNTED_CONTROLLERS
+
+    reference = _MOUNTED_CONTROLLERS.get(decoder)
+    brain = None if reference is None else reference()
+    if brain is None or brain.decoder is not decoder or brain.resource_policy is not payer:
+        return None
+    flags = getattr(brain, "_native_search_private_flags", None)
+    if type(flags) is not BestWorkControlFlags or flags.brain is not brain or not flags.current():
+        return None
+    try:
+        output = chat_output_finalization_origin(brain)
+    except ValueError:
+        return None
+    if (output is None or output.brain is not brain or output.root is not brain or output.decoder is not decoder
+            or output.transport_method != "chat" or output.execution_session is not None
+            or output.transport_request_id != flags.request_id or output.turn_id != flags.turn_id
+            or flags.worker_ref is None or flags.worker_ref() is not output.worker):
+        return None
+    session = flags.session
+
+    def current():
+        if (not flags.current() or output.worker._active_request != ("chat", flags.request_id)
+                or not session.generation_open or session.suspension_freezing or session.self_wait_requested.is_set()
+                or any(event.is_set() for event in flags.events)):
+            return False
+        try:
+            output.require()
+        except ValueError:
+            return False
+        return True
+
+    return current
+
+
 class _ChatForward:
     backend = "metal"
     label = "Metal"
@@ -307,6 +345,7 @@ class _ChatForward:
         self.cancelled, self.thread = cancelled, get_ident()
         self.used, self.program = False, None
         self.probed, self.cached_plan = False, None
+        self.regional_current, self.routing_retry = None, None
         self.live_batches = f"live{self.label.title()}Batches"
         self.report = {"status": "cpu-until-qualified", self.live_batches: 0}
 
@@ -355,10 +394,21 @@ class _ChatForward:
                 stopped.retirement_owner, stopped.cleanup_error = runner, cleanup
                 raise stopped from cleanup
 
+    def _live_window(self, geometry, body, cancelled):
+        current = self.regional_current
+        if current is None:
+            return self.window(geometry, body, cancelled, live=True)
+        if not current():
+            return None
+        # Recheck after opening the arena, before entering the real forward.
+        # An already-entered bounded forward keeps its original Stop/fence.
+        return self.window(geometry, lambda arena: body(arena) if current() else None, cancelled, live=True)
+
     def choice(self, ids, cue, *, cached=False):
         # The accepted input can update the real regional VSA owners before
         # routing. The current loaded closure, not a pre-ACK seal, is priced.
-        if self._grant() != self.grant:
+        current = self.regional_current
+        if (current is not None and not current()) or self._grant() != self.grant:
             return None
         cue_shape = tuple(cue.shape) if cue is not None else None
         stamp = self._artifact_stamp()
@@ -366,7 +416,7 @@ class _ChatForward:
         history = self.histories.setdefault(self.decoder, _History())
         choice = history.choices.get(key)
         report = self.report.setdefault("cachedDecode", {}) if cached else self.report
-        if choice is None and self.probed:
+        if choice is None and self.probed and (cached or self.routing_retry is None):
             return None
         source = _source(self.decoder, self.kernel)
         if source.policy is not self.payer:
@@ -384,10 +434,23 @@ class _ChatForward:
                 self.program = program
                 return source, choice
         if self.probed:
-            return None
+            # The other geometry gets exactly one chance, and only against
+            # the same live source, artifact and grant that just missed.
+            if cached or self.routing_retry != (key[1:], signature):
+                return None
+            self.routing_retry = None
         self.probed = True
         self.program = program  # Reuse the same separately tracked process program, not a tensor arena.
         whole_input_bytes = 4096 + 8 * (ids.numel() + (0 if cue is None else cue.numel()))
+        relinquished = False
+
+        def probe_cancelled():
+            nonlocal relinquished
+            if self.cancelled is not None and self.cancelled():
+                return True
+            relinquished = relinquished or (current is not None and not current())
+            return relinquished
+
         try:
             with self.payer.reserve_ram(whole_input_bytes, f"Mini private {self.label} probe coordinates", _optional_coalesced=True):
                 probe = torch.arange(3, 3 + ids.numel(), dtype=torch.long, device="cpu").reshape_as(ids)
@@ -398,24 +461,32 @@ class _ChatForward:
                 if cached:
                     from .mini_connected_cached_acceleration import compare_cached_device
                     compare = compare_cached_device
-                result = compare(self.decoder, source, self.kernel, self.window, probe, probe_cue, self.cancelled,
+                result = compare(self.decoder, source, self.kernel, self.window, probe, probe_cue,
+                    self.cancelled if current is None else probe_cancelled,
                     backend=self.backend, projection=self.projection)
+        except InterruptedError as error:
+            if (not relinquished or getattr(error, "retirement_owner", None) is not None
+                    or self.cancelled is not None and self.cancelled()):
+                raise
+            return None  # Steer/Suspend/quiet completion belong to the real Chat, not this probe.
         except _OPTIONAL as error:
             if not _optional(error):
                 raise
             result = _refused("device-refused", backend=self.backend)
         _cancel(self.cancelled)
-        if (self._grant() != self.grant or signature != _measured_source(_current_source(self.decoder, source, self.kernel))
-                or self._artifact_stamp() != stamp):
+        if (relinquished or self._grant() != self.grant or signature != _measured_source(_current_source(self.decoder, source, self.kernel))
+                or self._artifact_stamp() != stamp or current is not None and not current()):
             return None
         program = self.program
         if not self._program_current(program, stamp):
             program = None
         history.program = program
-        won = program is not None and result.report["faster"] and bool(result.metal_keys)
+        won = program is not None and result.report.get("exact") is True and result.report["faster"] and bool(result.metal_keys)
         choice = _Choice(signature, result, self._program_id(program) if won else None)
         _remember_device_choice(history, key, choice)
         report.update(result.report, qualificationReused=False)
+        if cached and not won and current is not None and source.device_layer_ids:
+            self.routing_retry = (key[1:], signature)
         return (source, choice) if won else None
 
     def cached_forward(self, decoder, window, cue, cache, forward):
@@ -431,12 +502,16 @@ class _ChatForward:
             return forward()
         self.used = True
         _cancel(self.cancelled)
+        if self.backend in ("metal", "vulkan") and getattr(self.payer, "_mini_regional_projection", None) is not None:
+            self.regional_current = _owned_regional_probe_controls(self.decoder, self.payer)
+            if self.regional_current is None:
+                return forward()
         try:
             from .mini_connected_cached_acceleration import OwnedCachedDevice
             cached = self.choice(ids, cue, cached=True)
             if cached is not None:
                 source, choice = cached
-                self.cached_plan = OwnedCachedDevice(self, source, choice.result, ids, cue)
+                self.cached_plan = OwnedCachedDevice(self, source, choice.result, ids, cue, window_allowed=self.regional_current)
         except _OPTIONAL as error:
             if not _optional(error):
                 raise
@@ -450,8 +525,7 @@ class _ChatForward:
             _cancel(self.cancelled)
             return forward()
         source, choice = selected
-        output, observed = _routing_forward(source, self.kernel, choice.result.cpu_keys,
-            lambda geometry, body, stop: self.window(geometry, body, stop, live=True),
+        output, observed = _routing_forward(source, self.kernel, choice.result.cpu_keys, self._live_window,
             forward, self.cancelled, metal_keys=choice.result.metal_keys, projection=self.projection)
         if observed is not None and observed[0] and observed[2] > 0:
             self.report.update({"status": f"{self.backend}-routed", self.live_batches: observed[2]})

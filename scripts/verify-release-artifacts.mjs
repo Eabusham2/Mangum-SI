@@ -5,7 +5,8 @@ import { basename, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { inspectIosBroadcastPackage } from "./ios-broadcast-release-evidence.mjs";
 import { supportsMiniCudaDesktopSidecar } from "./mini-cuda-desktop-target.cjs";
-import { loadWindowsArm64Promotion, parseWindowsPackageSmoke, verifyWindowsArm64Promotion } from "./windows-arm64-native-promotion.mjs";
+import { loadWindowsArm64Promotion, parseWindowsPackageSmoke, verifyWindowsArm64Promotion,
+  NATIVE_WINDOWS_ARM64_SOURCE_SMOKE_SCOPE, verifyWindowsArm64SourceBuild } from "./windows-arm64-native-promotion.mjs";
 import {
   publicReleaseAssetName,
   releaseArtifactName
@@ -260,7 +261,10 @@ for (const arch of ["x64", "arm64"]) {
   );
 
   requireValue(windows.architecture === arch, `Windows evidence reports the wrong ${arch} architecture.`);
-  const expectedWindowsWorker = promotion ? "arm64" : "x64";
+  const nativeSourceBuild = windows.scope === NATIVE_WINDOWS_ARM64_SOURCE_SMOKE_SCOPE;
+  requireValue(!nativeSourceBuild || arch === "arm64" && !promotion,
+    "Native ARM64 source-build evidence cannot be substituted for another target or an approved bundle.");
+  const expectedWindowsWorker = promotion || nativeSourceBuild ? "arm64" : "x64";
   requireValue(
     windows.zip?.packagedWorkerArchitecture === expectedWindowsWorker,
     `Windows ${arch} ZIP reports an unsupported worker architecture.`
@@ -316,6 +320,7 @@ for (const arch of ["x64", "arm64"]) {
   const windowsExe = `${product}-${version}-Windows-${arch}.exe`;
   const windowsZip = `${product}-${version}-Windows-${arch}.zip`;
   const nativePromotion = promotion ? await verifyWindowsArm64Promotion({ promotion, windows, smokeBytes: windowsEvidenceBytes, sourceRoot: resolve(".") }) : null;
+  const nativeSource = nativeSourceBuild ? await verifyWindowsArm64SourceBuild({ windows, sourceRoot: resolve(".") }) : null;
   await validateRecordedArtifact(windows.nsis, windowsExe, files, `Windows ${arch} NSIS evidence`);
   await validateRecordedArtifact(windows.zip, windowsZip, files, `Windows ${arch} ZIP evidence`);
   platformStatus.windows[arch] = {
@@ -324,7 +329,8 @@ for (const arch of ["x64", "arm64"]) {
     portableProtocol: 1,
     runtimeReceiptVerified: true,
     signing: windowsSigning.state,
-    ...(nativePromotion ? { nativePromotion } : {})
+    ...(nativePromotion ? { nativePromotion } : {}),
+    ...(nativeSource ? { nativeSourceBuild: nativeSource } : {})
   };
   const validatePosixPortable = (smoke, platform, archive, label) => {
     const portable = smoke.portableRuntime;

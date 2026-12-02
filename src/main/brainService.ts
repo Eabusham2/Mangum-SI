@@ -252,7 +252,7 @@ import {
   InheritedImaginationFileClaim,
   InheritedImaginationContinuationClaim,
   type EngineActivityTransition,
-  type EngineEvent,
+  type EngineEvent, type EngineRequestContext,
   type RetainedMiniLiveObservationOwner, type ConnectedMiniLiveVisualOwner, type ConnectedMiniLiveResumeCapture, type ConnectedMiniWorkingSnapshotWire,
   type MiniMetalChatWire
 } from "./engineSupervisor";
@@ -271,6 +271,7 @@ import { requireIssuedGlobalResidency } from "./runtimeResidencyCollector";
 import { runManagedMiniConnectedIdentityStage } from "./managedMiniConnectedIdentityStage";
 import { prepareMiniConnectedLoadHandoff, publishMiniConnectedLoadHandoff, publishMiniConnectedMergeHandoff } from "./miniConnectedLoadHandoff";
 import { publishMiniPrimaryKvLoadHandoff } from "./miniPrimaryKvLoadHandoff";
+import { publishMiniBuildTrainingSpillHandoff } from "./miniBuildTrainingSpillHandoff";
 import { issueMiniPrimaryKvResumeReceipt } from "./miniPrimaryKvResumeReceipt";
 import { readSavedMiniConnectedCheckpoint, readSavedMiniConnectedExecutionManifest, readSavedMiniConnectedReplayCount, readSavedMiniConnectedSource, type MiniConnectedCheckpointBinding,
   type SavedMiniConnectedRuntimePlan, type SavedMiniConnectedSource } from "./miniConnectedRuntimePlan";
@@ -4790,7 +4791,7 @@ interface AgentParentOutputReviewStage {
 
 export function hasMiniPrimaryKvPreference(config: BrainConfig): boolean {
   return config.nativeArchitecture?.formatVersion === 8 &&
-    ((config.contextOffloadBudgetBytes ?? 0) > 0 || config.memoryOffloadBytes > 0);
+    (config.deviceResources?.allowStorageSpill === true || (config.contextOffloadBudgetBytes ?? 0) > 0 || config.memoryOffloadBytes > 0);
 }
 
 export class BrainService {
@@ -4799,6 +4800,9 @@ export class BrainService {
     cohort: NonNullable<SavedMiniConnectedRuntimePlan["cudaProjectionCohort"]> }>();
   private readonly miniPrimaryKvRuntimes = new Map<string, { workerPid: number; ramEpoch: number; ramBudgetBytes: number;
     plan: WorkingMemoryResourcePlan }>();
+  private readonly miniBuildTrainingSpillPlans = new Map<string, WorkingMemoryResourcePlan>();
+  private readonly miniBuildTrainingSpillRuntimes = new Map<string, { workerPid: number; ramEpoch: number; ramBudgetBytes: number;
+    architectureSha256: string }>();
   private chatOutputSourceMemoryReading?: (brainId: string) => Promise<HostReceiveMemoryReading>;
   /** Actual Main-global collector for the separately admitted source proof. */
   setChatOutputSourceMemoryReading(provider: (brainId: string) => Promise<HostReceiveMemoryReading>): void {
@@ -5822,14 +5826,51 @@ export class BrainService {
     return hasMiniPrimaryKvPreference(config);
   }
 
-  private miniBuildWorkerConfig(config: BrainConfig): BrainConfig {
-    if (!this.usesMiniPrimaryKv(config)) return config;
-    // The saved choice is inference capacity for a later ready cold Load.
-    // Construction and learning keep the exact born shape and no spill grant.
+  private miniBuildWorkerConfig(config: BrainConfig, plan?: WorkingMemoryResourcePlan): BrainConfig {
+    if (config.nativeArchitecture?.formatVersion !== 8) return config;
+    const training = plan && this.resourcePlanner?.requireMiniTrainingSpillPlan(plan);
+    // KV is a later inference selection. Model/training storage remains
+    // available only under a separate one-shot private Build admission.
     return { ...config, memoryOffloadBytes: 0, contextOffloadBudgetBytes: 0, memoryOffloadSlowdownPercent: 0,
-      ...(config.deviceResources ? { deviceResources: { ...config.deviceResources, allowStorageSpill: false,
+      ...(!training && config.deviceResources ? { deviceResources: { ...config.deviceResources, allowStorageSpill: false,
         autoIncreaseStorage: false, storageDirectories: [],
         allocations: config.deviceResources.allocations.filter(row => !row.deviceId.startsWith("storage:")) } } : {}) };
+  }
+
+  private miniBuildTrainingSpillContext(brain: BrainDocument, plan: WorkingMemoryResourcePlan,
+    builderConfig: BrainConfig): EngineRequestContext | undefined {
+    if (!this.resourcePlanner?.requireMiniTrainingSpillPlan(plan)) return undefined;
+    if (!this.sharedResources || !this.engine.independentBrainWorkers || brain.readiness.state !== "initializing" ||
+        brain.config.nativeArchitecture?.formatVersion !== 8)
+      throw new Error("Mini Build model/training storage needs its initializing Main owner and managed Worker.");
+    const registry = this.sharedResources, planner = this.resourcePlanner, brainId = brain.id;
+    this.miniBuildTrainingSpillPlans.set(brainId, plan);
+    return { requestId: `mini-build-spill-${randomUUID()}`, brainId, owner: "system", label: "Building Mini with reviewed model/training storage",
+      beforeMiniBuildTrainingSpill: async wire => {
+        const retire = await publishMiniBuildTrainingSpillHandoff(this.repository, registry, planner, plan, builderConfig, wire);
+        const live = registry.status().activeRuntimeBudgets.find(value => value.brainId === brainId);
+        const epoch = registry.activeRuntimeEpoch(brainId);
+        if (!live || epoch === undefined || !Number.isSafeInteger(live.budgetBytes)) {
+          retire(); throw new Error("Mini Build storage lost its just-published active allocation.");
+        }
+        this.miniBuildTrainingSpillRuntimes.set(brainId, { workerPid: wire.workerPid, ramEpoch: epoch,
+          ramBudgetBytes: live.budgetBytes, architectureSha256: brain.config.nativeArchitecture!.sha256 });
+        return retire;
+      } };
+  }
+
+  private requireMiniBuildTrainingSpillRuntime(brain: BrainDocument, plan: WorkingMemoryResourcePlan): boolean {
+    const active = this.miniBuildTrainingSpillRuntimes.get(brain.id);
+    if (!active) return false;
+    const registry = this.sharedResources, training = this.resourcePlanner?.requireMiniTrainingSpillPlan(plan);
+    const live = registry?.status().activeRuntimeBudgets.find(value => value.brainId === brain.id);
+    if (!registry || !training || this.engine.pidForBrain(brain.id) !== active.workerPid ||
+        registry.activeRuntimeEpoch(brain.id) !== active.ramEpoch || live?.budgetBytes !== active.ramBudgetBytes ||
+        brain.config.nativeArchitecture?.sha256 !== active.architectureSha256 ||
+        training.workingRamBytes > active.ramBudgetBytes || runtimeRamAdmission(plan).minimumBytes > active.ramBudgetBytes)
+      throw new Error("Mini Build model/training storage needs its original Worker and unchanged allocation; stop and resume this Build to review a replacement.");
+    this.miniBuildTrainingSpillPlans.set(brain.id, plan);
+    return true;
   }
 
   private readonly miniPrimaryKvBuildScope = new AsyncLocalStorage<{
@@ -5891,6 +5932,8 @@ export class BrainService {
       throw new Error("Disk-backed Mini initial learning cannot reconstruct its missing committed Root.");
     }
     this.requireMiniPrimaryKvBuild(await this.repository.get(brain.id, false));
+    if (this.resourcePlanner!.requireMiniTrainingSpillPlan(plan)) this.miniBuildTrainingSpillPlans.set(brain.id, plan);
+    else this.miniBuildTrainingSpillPlans.delete(brain.id);
     return plan;
   }
 
@@ -5919,6 +5962,8 @@ export class BrainService {
     }
     registry.requireSynchronized();
     if (registry.activeRuntimeEpoch(id) !== undefined) throw new Error("Mini Build still owns its resident RAM allocation.");
+    this.miniBuildTrainingSpillPlans.delete(id);
+    this.miniBuildTrainingSpillRuntimes.delete(id);
   }
 
   private async refreshMiniPrimaryKvWorkerOwnership(brainId: string, workerPid: number): Promise<void> {
@@ -5943,7 +5988,7 @@ export class BrainService {
       if (this.engine.pidForBrain(brain.id) !== running.workerPid || this.sharedResources.activeRuntimeEpoch(brain.id) !== running.ramEpoch ||
           grant?.budgetBytes !== running.ramBudgetBytes ||
           config.contextWindowTokens !== running.plan.context.selectedTokens ||
-          config.contextOffloadBudgetBytes !== running.plan.context.evidence.contextOffloadBudgetBytes ||
+          (config.contextOffloadBudgetBytes ?? 0) !== (running.plan.context.evidence.contextOffloadBudgetBytes ?? 0) ||
           config.storagePoolBytes !== running.plan.resources.sharedStoragePoolBytes ||
           config.nativeArchitecture?.sha256 !== running.plan.nativeArchitecture?.sha256)
         throw new Error("The disk-backed Mini lost its exact running allocation. Unload and review it again.");
@@ -7013,12 +7058,16 @@ export class BrainService {
           const review = await planner.requireSavedMiniPrimaryKvReview(plan);
           const ramEpoch = registry.activeRuntimeEpoch(id);
           const ramBudget = registry.status().activeRuntimeBudgets.find(row => row.brainId === id)?.budgetBytes;
-          if (ramEpoch === undefined || ramBudget === undefined || review.coldPageBudgetBytes !== brain.config.contextOffloadBudgetBytes ||
+          if (ramEpoch === undefined || ramBudget === undefined || review.coldPageBudgetBytes !== (brain.config.contextOffloadBudgetBytes ?? 0) ||
               review.contextTokens !== brain.config.contextWindowTokens || review.primaryStoragePoolBytes !== brain.config.storagePoolBytes)
             throw new Error("Disk-backed Mini Load differs from its saved context and primary KV ceiling.");
           let publishedPid: number | undefined;
+          // Old resident-only selections may omit this optional zero. The
+          // private wire still names an exact integer KV ceiling independently
+          // of its model/training spill allocation.
+          const loadConfig = { ...brain.config, contextOffloadBudgetBytes: brain.config.contextOffloadBudgetBytes ?? 0 };
           const { miniPrimaryKv } = await this.engine.request<{ miniPrimaryKv?: { coldPageBudgetBytes: number;
-            contextTokens: number; selectedRootSha256: string } }>("load", { brainId: id, config: brain.config, storagePath: directory },
+            contextTokens: number; selectedRootSha256: string } }>("load", { brainId: id, config: loadConfig, storagePath: directory },
             timeout, undefined, "foreground", {
               requestId: randomUUID(), brainId: id, owner: "system", label: "Load Mini with primary cold KV",
               beforeMiniPrimaryKvLoad: async wire => {
@@ -7075,6 +7124,10 @@ export class BrainService {
       if (!event.brainId) return; // Metadata inspection is not a resident brain.
       if (this.connectedMiniCudaCohortWorkers.get(event.brainId)?.workerPid === event.pid) this.connectedMiniCudaCohortWorkers.delete(event.brainId);
       if (this.miniPrimaryKvRuntimes.get(event.brainId)?.workerPid === event.pid) this.miniPrimaryKvRuntimes.delete(event.brainId);
+      if (this.miniBuildTrainingSpillRuntimes.get(event.brainId)?.workerPid === event.pid) {
+        this.miniBuildTrainingSpillRuntimes.delete(event.brainId);
+        this.miniBuildTrainingSpillPlans.delete(event.brainId);
+      }
       const replacement = this.engine.pidForBrain(event.brainId);
       if (replacement !== undefined && replacement !== event.pid) return;
       this.instanceLifecycle.workerClosed(event.brainId);
@@ -7629,7 +7682,7 @@ export class BrainService {
               job.receipt = validateActionEvidenceReceipt(receipt, job);
               await store.save(job); // native committed receipt survives route retry/lost host ACK
             }
-            if (job.route && !job.routeComplete) {
+            if (job.route && !job.routeComplete && !job.routeDisposition) {
               if (connectedMini) {
                 // The consequence was learned; the separate route head was
                 // not. No native effect or route trainer is called here.
@@ -7637,8 +7690,10 @@ export class BrainService {
               } else {
                 if (!this.ownsCompletedActionLearning(brainId) || this.pausedChatLearning.has(brainId) || this.nativeUnlearningSourcePauses.has(brainId)) throw new Error("Tool-route evidence remains pending for its exact identity.");
                 const chatTurnId = job.route.chatTurnId ?? (typeof job.provenance.chatTurnId === "string" ? job.provenance.chatTurnId : undefined);
-                await this.learnToolRouteOutcome(brainId, { ...job.route, ...(chatTurnId ? { chatTurnId } : {}) }, undefined, "background"); // actual event ID is native-idempotent
-                job.routeComplete = true;
+                const route = await this.learnToolRouteOutcome(brainId, { ...job.route, ...(chatTurnId ? { chatTurnId } : {}) }, undefined, "background");
+                if (route?.reason === "forgetting-source-refused" && !route.processed && !route.applied) {
+                  job.routeDisposition = "forgetting-source-refused";
+                } else job.routeComplete = true; // actual event ID is native-idempotent
               }
             }
             job.state = "complete"; job.error = undefined; job.updatedAt = new Date().toISOString();
@@ -7857,7 +7912,7 @@ export class BrainService {
     } : {}), ...(scopedBrainId ? { brainId: scopedBrainId } : {}) };
     const config = brain ? { ...brain.config, ...saved } : undefined;
     const primaryPreview = this.engine.independentBrainWorkers && this.sharedResources !== undefined &&
-      config?.nativeArchitecture?.formatVersion === 8 && scoped.mode === "extended" &&
+      config?.nativeArchitecture?.formatVersion === 8 &&
       (scoped.deviceResources ?? config.deviceResources)?.allowStorageSpill === true;
     const planningOptions = {
       architectureChoice: options.architectureChoice,
@@ -7933,7 +7988,7 @@ export class BrainService {
           throw new Error("The held Best Work batch retains its runtime selection. Finish or review that exact turn first.");
       };
       requireCurrent();
-      if (!this.miniPrimaryKvRuntimes.has(brainId)) {
+      if (!this.miniPrimaryKvRuntimes.has(brainId) && !(miniBuild && this.requireMiniBuildTrainingSpillRuntime(brain, plan))) {
         const selection = await this.admitRuntimePlan(brain.id, brain.config, plan, false, undefined, requireCurrent);
         if (selection && (connected || brain.config.nativeArchitecture?.formatVersion === 8 && !this.usesMiniPrimaryKv(brain.config)))
           options.onMiniProjectionRamSelected?.(plan, selection);
@@ -8275,16 +8330,35 @@ export class BrainService {
         systemRamSharePercent:
           config.systemRamMode === "manual" ? config.systemRamSharePercent : 0
       });
-      const reviewedRamConfig = resolvedConfig;
       const primaryKv = this.usesMiniPrimaryKv(resolvedConfig);
+      const retiringMiniKv = this.usesMiniPrimaryKv(current.config) && !primaryKv;
+      if (retiringMiniKv && resolvedConfig.deviceResources === undefined) {
+        // Absence would inherit the old Runtime Root's selected drives at
+        // cold Load. Save an explicit empty CPU policy with the zero caps.
+        resolvedConfig = { ...resolvedConfig, deviceResources: { version: 1, allocations: [], storageDirectories: [],
+          allowStorageSpill: false, autoIncreaseStorage: false } };
+      }
+      const reviewedRamConfig = resolvedConfig;
       if (primaryKv && current.readiness.state !== "ready") throw new Error("Finish Mini initialization before changing its reviewed Build settings.");
       if (runtimeLoaded && (primaryKv || this.usesMiniPrimaryKv(current.config)))
         throw new Error("Unload Mini before changing a disk-backed context allocation.");
-      if (primaryKv && (!this.resourcePlanner || !this.sharedResources || !this.engine.independentBrainWorkers))
+      if ((primaryKv || retiringMiniKv) && (!this.resourcePlanner || !this.sharedResources || !this.engine.independentBrainWorkers))
         throw new Error("Disk-backed Mini settings require the private Main review and managed CPU Worker.");
+      const requireRetiredMiniKv = (selected = native) => {
+        const registry = this.sharedResources!;
+        const epoch = registry.activeRuntimeEpoch(brainId);
+        registry.requireSynchronized();
+        if (selected.resume || selected.inheritedExecutions?.rootMutationHeld || pendingOutput || checkpointWait)
+          throw new Error("Finish or stop the retained Mini turn before switching off storage-backed context.");
+        if (selected.learnedRuntimeResident || this.instanceLifecycle.isLoaded(brainId) || this.miniPrimaryKvRuntimes.has(brainId) ||
+            this.engine.ownedManagedProcessIds(brainId).length || epoch !== undefined)
+          throw new Error("Unload Mini and let its original spill owner retire before switching off storage-backed context.");
+      };
+      if (retiringMiniKv) requireRetiredMiniKv();
       if (pendingOutput || checkpointWait) requireOutputRamOnlyConfiguration(current.config, reviewedRamConfig);
       let selectedRamBudget: number | undefined;
       let selectedRuntimePlan: WorkingMemoryResourcePlan | undefined;
+      let retiringMiniKvRoot: string | undefined;
       if (this.resourcePlanner) {
         const request = {
             // Settings already carries the user's resolved context choice.
@@ -8312,6 +8386,12 @@ export class BrainService {
           : await this.resourcePlanner.plan(request, runtimeOptions);
         if (!plan.allowed) {
           throw new Error(`These device settings are not safe: ${plan.blockers.join(" ")}`);
+        }
+        if (retiringMiniKv) {
+          if (!plan.savedMini || plan.resources.configuredMemorySpillBytes !== 0 ||
+              plan.context.evidence.contextOffloadBudgetBytes !== 0)
+            throw new Error("Switching off storage-backed Mini context requires a checked resident-only allocation.");
+          retiringMiniKvRoot = plan.savedMini.metadataSha256;
         }
         selectedRamBudget = plan.resources.systemRamBudgetBytes;
         selectedRuntimePlan = plan;
@@ -8373,7 +8453,17 @@ export class BrainService {
           name: resolvedConfig.name,
           config: resolvedConfig
         };
-        return await this.repository.save(updated);
+        if (!retiringMiniKv) return await this.repository.save(updated);
+        return await this.repository.save(updated, true, async () => {
+          const selected = await this.inspectNativeInstance(brainId);
+          requireRetiredMiniKv(selected);
+          const root = join(storagePath, "engine", "brain.json");
+          const { raw } = await readWholeBrainCatalogMetadata(root, { signal: guard?.signal,
+            admit: (bytes, purpose) => this.repository.admitMetadataTransfer(bytes, purpose) });
+          if (createHash("sha256").update(raw).digest("hex") !== retiringMiniKvRoot)
+            throw new Error("The selected Mini checkpoint changed before saving the resident allocation; review it again.");
+          requireRetiredMiniKv(selected);
+        });
       } catch (error) {
         // The worker persists its own config, so restore it if the desktop
         // document's atomic commit unexpectedly fails.
@@ -8752,9 +8842,10 @@ export class BrainService {
       }
     });
     const storagePath = this.repository.brainDirectory(brain.id);
+    const buildConfig = this.miniBuildWorkerConfig(brain.config, memoryPlan);
     const createParams = {
       brainId: brain.id,
-      config: this.miniBuildWorkerConfig(brain.config),
+      config: buildConfig,
       hardwareTier: resolvedTier,
       modalities,
       origin: "ground-up" as const,
@@ -8766,14 +8857,15 @@ export class BrainService {
     // resume preflight to establish the shared policy.
     const resourceSelection = await this.admitRuntimePlan(brain.id, brain.config, memoryPlan);
     try {
+      const createContext = this.miniBuildTrainingSpillContext(brain, memoryPlan, buildConfig);
       // Mini's admitted first curriculum may legitimately take more than the
       // ordinary Build RPC deadline. Treat it like the other long-running
       // learning operations; the selected worker, resource guards and
       // initializing document still own the operation until it settles.
       const timeout = selectedMini ? ENGINE_REQUEST_NO_DEADLINE : 300_000;
       const workerSummary = onBuildEvent
-        ? await this.engine.requestStream("create", createParams, onBuildEvent, timeout)
-        : await this.engine.request("create", createParams, timeout);
+        ? await this.engine.requestStream("create", createParams, onBuildEvent, timeout, undefined, undefined, "foreground", createContext)
+        : await this.engine.request("create", createParams, timeout, undefined, "foreground", createContext);
       if (synchronizeWorkerSummary(brain, workerSummary)) {
         brain = await this.repository.save(brain);
       }
@@ -8816,6 +8908,7 @@ export class BrainService {
     const pendingMini = descriptor?.formatVersion === 8 &&
       brain.readiness.state === "initializing" && !await hasRoot();
     let retrySelection: SharedRamSelection | undefined;
+    let retryPlan: WorkingMemoryResourcePlan | undefined;
     if (this.usesMiniPrimaryKv(brain.config)) {
       this.requireRuntimeAdmissionOpen();
       this.instanceExecutionGuard?.(brainId);
@@ -8824,6 +8917,7 @@ export class BrainService {
       this.sharedResources!.observeSaved(brainId, brain.config.storagePoolBytes);
       this.sharedResources!.requireSynchronized();
       const plan = await this.reviewMiniPrimaryKvBuild(brain, foundation);
+      retryPlan = plan;
       retrySelection = await this.admitRuntimePlan(brainId, brain.config, plan, false, undefined, () => this.requireMiniPrimaryKvBuild(brain));
     } else if (pendingMini) {
       this.requireRuntimeAdmissionOpen();
@@ -8845,6 +8939,7 @@ export class BrainService {
         : 0;
       const plan = await this.resourcePlanner.planPendingMiniBuild(brain.config,
         Math.max(currentSources, foundation.diskBudget?.selectedDatasetBytes ?? 0), brain.id);
+      retryPlan = plan;
       if (!plan.allowed) throw new Error(`This mind cannot retry safely: ${plan.blockers.join(" ")}`);
       requireNewBrainBuildHeadroom(plan);
       if (await hasRoot()) await this.preflightStart(brainId);
@@ -8884,9 +8979,10 @@ export class BrainService {
     } else {
       await this.preflightStart(brainId);
     }
+    const buildConfig = this.miniBuildWorkerConfig(brain.config, retryPlan);
     const params = {
       brainId,
-      config: this.miniBuildWorkerConfig(brain.config),
+      config: buildConfig,
       hardwareTier: foundation.hardwareTier,
       modalities: foundation.modalities,
       origin: foundation.origin,
@@ -8896,9 +8992,10 @@ export class BrainService {
     let workerSummary: unknown;
     const timeout = brain.config.nativeArchitecture?.formatVersion === 8 ? ENGINE_REQUEST_NO_DEADLINE : 300_000;
     try {
+      const createContext = retryPlan ? this.miniBuildTrainingSpillContext(brain, retryPlan, buildConfig) : undefined;
       workerSummary = onBuildEvent
-        ? await this.engine.requestStream("create", params, onBuildEvent, timeout)
-        : await this.engine.request("create", params, timeout);
+        ? await this.engine.requestStream("create", params, onBuildEvent, timeout, undefined, undefined, "foreground", createContext)
+        : await this.engine.request("create", params, timeout, undefined, "foreground", createContext);
     } catch (error) {
       if (retrySelection) {
         if (this.engine.independentBrainWorkers) await this.engine.stopBrain(brainId);
@@ -13327,7 +13424,7 @@ export class BrainService {
             allowReplay: Boolean(entry.pluginFormat) || forceReplay || epoch > 0,
             epoch,
             config: this.usesMiniPrimaryKv(brain.config) && brain.readiness.state === "initializing"
-              ? this.miniBuildWorkerConfig(brain.config) : brain.config,
+              ? this.miniBuildWorkerConfig(brain.config, this.miniBuildTrainingSpillPlans.get(brainId)) : brain.config,
             storagePath: this.repository.brainDirectory(brainId)
           },
           // Exhaustive dataset learning can legitimately span days. Its

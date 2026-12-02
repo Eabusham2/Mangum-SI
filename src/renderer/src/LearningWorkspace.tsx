@@ -146,13 +146,22 @@ function LearningWorkspaceInstance({ brainId, api, questions, data, starterMater
         ...sourceUrls.map(url => ({ kind: "web" as const, url, followLinks, followExternalLinks: externalLinks, respectRobots: robots })) ];
       if (!inputs.length) throw new Error("Add text, selected files or a source URL.");
       const payload = { ...common, inputs };
+      const submittedText = text, submittedUrls = urls;
+      const submittedManifestIds = new Set(manifests.map(manifest => manifest.id));
+      const submittedMaterialIds = new Set(materials.map(material => material.id));
       const signature = JSON.stringify(payload);
       if (submission.current?.signature !== signature) submission.current = { signature, requestId: crypto.randomUUID() };
       const requestId = submission.current.requestId;
       const saved = await api.start({ ...common, inputs, requestId });
       if (alive.current) {
         receive(saved); setSelectedId(saved.id); setNotice("");
-        submission.current = undefined; setText(""); setUrls(""); setManifests([]); setMaterials([]);
+        submission.current = undefined;
+        // Accepting this task can take time. Clear only the submitted draft;
+        // edits and newly added sources belong to the next learning request.
+        setText(current => current === submittedText ? "" : current);
+        setUrls(current => current === submittedUrls ? "" : current);
+        setManifests(current => current.filter(manifest => !submittedManifestIds.has(manifest.id)));
+        setMaterials(current => current.filter(material => !submittedMaterialIds.has(material.id)));
         requestAnimationFrame(() => { if (alive.current) taskPanel.current?.scrollIntoView({ behavior: "smooth", block: "start" }); });
       }
     } catch (failure) { if (alive.current) setError(messageOf(failure)); }

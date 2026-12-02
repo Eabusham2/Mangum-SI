@@ -113,3 +113,7 @@ def recall_source_snapshot(binding, *, reserve, check_cancelled=lambda: None):
             "synapses": [str(id(synapses)), synapses.graph_revision, synapses.persistence_revision],
             "sourceStateRevision": int(memory.state_revision), "attentionEpoch": int(memory.attention_epoch),
             "attentionLegacy": bool(memory.attention_legacy_raw_active), "attentionSetsSha256": attention.hexdigest()}
+
+
+_NATIVE_RECALL_BINDING_CALL = ConnectedRecallBinding.__call__
+_NATIVE_RECALL_BINDING_CALL_CODE = ConnectedRecallBinding.__call__.__code__

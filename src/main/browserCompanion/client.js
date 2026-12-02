@@ -527,6 +527,23 @@ click("resume", async () => {
   await operation(async () => {
     const path = brainPath(id) + "/resume", preview = await get(path);
     if (generation !== revision || control("brains") !== id) return;
+    if (preview.reconnectReview) {
+      const { id: reviewId } = preview.reconnectReview;
+      if (preview.schemaVersion !== 1 || preview.resume !== null || preview.fileReview || typeof reviewId !== "string" ||
+          !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(reviewId))
+        throw new Error("Studio returned an invalid saved app review.");
+      if (!window.confirm("Ask Studio to review the saved app reconnection?\n\nOnly Studio can approve the exact connection. No tools or subscriptions are replayed.")) {
+        status("The saved reply is still paused.");
+        return;
+      }
+      status("Waiting for the app reconnection review in Studio…");
+      const decision = await post(path + "/connection-review", { reviewId });
+      if (generation !== revision || control("brains") !== id) return;
+      if (decision.schemaVersion !== 1 || !["reconnected", "declined"].includes(decision.status)) throw new Error("Studio did not confirm the connection review.");
+      status(decision.status === "reconnected" ? "Studio restored the app connection. Choose Resume saved reply to check the checkpoint again."
+        : "Studio did not reconnect the app. The saved reply is still paused.");
+      return;
+    }
     if (preview.fileReview) {
       const { id: reviewId, fileCount } = preview.fileReview;
       if (preview.schemaVersion !== 1 || preview.resume !== null || typeof reviewId !== "string" ||
@@ -1145,7 +1162,7 @@ function createMapGraphViewport(panel, scope) {
   viewport.tabIndex = 0;
   viewport.setAttribute("role", "region"); viewport.setAttribute("aria-label", "Graph viewport");
   dialog.className = "map-graph-dialog";
-  const state = { scope, viewport, dialog };
+  const state = { scope, viewport, dialog, spatial: false, yaw: 0, pitch: 0 };
   const button = (label, action) => {
     const element = document.createElement("button");
     element.type = "button"; element.textContent = label; element.onclick = action;
@@ -1161,7 +1178,13 @@ function createMapGraphViewport(panel, scope) {
   const reset = button("Reset graph view", () => {
     slider.value = "100"; resize();
     state.emptyPan = undefined;
+    state.resetRotation?.();
     viewport.scrollTo(0, 0);
+  });
+  viewport.addEventListener("keydown", event => {
+    if (event.target !== viewport || !state.spatial || event.shiftKey) return;
+    const move = { ArrowLeft: [-0.25, 0], ArrowRight: [0.25, 0], ArrowUp: [0, -0.25], ArrowDown: [0, 0.25] }[event.key];
+    if (move) { event.preventDefault(); state.rotate?.(...move); }
   });
   const expand = button("Expand graph", () => setExpanded(!dialog.open));
   expand.setAttribute("aria-expanded", "false");
@@ -1179,6 +1202,24 @@ function createMapGraphViewport(panel, scope) {
   panel.replaceChildren(toolbar, viewport, dialog);
   mapGraphViewports.set(panel, state);
   return state;
+}
+
+// Same stable-ID sphere and perspective as Studio. These are display coordinates only.
+function savedGraphPosition(id, yaw, pitch) {
+  const hash = seed => {
+    let n = seed;
+    for (let index = 0; index < id.length; index++) n = Math.imul(n ^ id.charCodeAt(index), 16_777_619);
+    n = Math.imul(n ^ (n >>> 16), 0x85ebca6b);
+    n = Math.imul(n ^ (n >>> 13), 0xc2b2ae35);
+    return ((n ^ (n >>> 16)) >>> 0) / 0x1_0000_0000;
+  };
+  const longitude = hash(2_166_136_261) * Math.PI * 2, vertical = hash(2_246_822_519) * 2 - 1;
+  const radius = 0.3 + hash(3_266_489_917) * 0.7, ring = Math.sqrt(1 - vertical * vertical) * radius;
+  const x = Math.cos(longitude) * ring, y = vertical * radius, z = Math.sin(longitude) * ring;
+  const xRotated = x * Math.cos(yaw) + z * Math.sin(yaw), zRotated = -x * Math.sin(yaw) + z * Math.cos(yaw);
+  const yRotated = y * Math.cos(pitch) - zRotated * Math.sin(pitch), depth = y * Math.sin(pitch) + zRotated * Math.cos(pitch);
+  const perspective = 1 / (1.8 - depth * 0.5);
+  return { x: 500 + xRotated * 620 * perspective, y: 325 + yRotated * 400 * perspective, depth };
 }
 
 function showMapGraph(graph, records, regionId, panel, scope) {
@@ -1230,7 +1271,7 @@ function showMapGraph(graph, records, regionId, panel, scope) {
   lines.append(defs);
   const canvas = document.createElement("div");
   canvas.className = "map-graph-canvas";
-  const positions = new Map();
+  const spatialAllowed = !graph.kind || graph.kind === "combined";
   const buttons = [];
   let restoreSelection;
   for (const { id, label, action, targetId = id, detail, fired } of graph.nodes) {
@@ -1284,23 +1325,79 @@ function showMapGraph(graph, records, regionId, panel, scope) {
       if (id === selected) restoreSelection = select;
     }
     buttons.push(node);
-    positions.set(id, positions.size * 44 + 22);
     canvas.append(node);
   }
-  lines.setAttribute("viewBox", `0 0 54 ${positions.size * 44}`);
-  for (const edge of graph.edges) {
-    const y1 = positions.get(edge.source), y2 = positions.get(edge.target);
-    if (y1 === undefined || y2 === undefined) continue;
-    const x = edge.kind === "bridge" ? 5 : 24;
-    const path = svg("path");
-    path.setAttribute("d", y1 === y2 ? `M54 ${y1} C${x} ${y1 - 20} ${x} ${y1 + 20} 54 ${y1}`
-      : `M54 ${y1} C${x} ${y1} ${x} ${y2} 54 ${y2}`);
-    path.setAttribute("class", edge.kind === "bridge" ? "map-graph-bridge" : "map-graph-membership");
-    path.setAttribute("marker-end", `url(#${arrow.id})`);
-    lines.append(path);
-  }
+  const draw = () => {
+    const spatial = spatialAllowed && state.spatial;
+    canvas.classList.toggle("map-graph-spatial", spatial);
+    canvas.classList.toggle("map-graph-spatial-dense", spatial && buttons.length > 24);
+    viewport.setAttribute("aria-label", spatial ? "3D graph viewport; display layout, not anatomy" : "Graph viewport");
+    const positions = new Map(graph.nodes.map(({ id }, index) => [id, spatial ? savedGraphPosition(id, state.yaw, state.pitch)
+      : { x: 54, y: index * 44 + 22, depth: 0 }]));
+    buttons.forEach((node, index) => {
+      const point = positions.get(graph.nodes[index].id);
+      node.style.left = spatial ? `${point.x / 10}%` : "";
+      node.style.top = spatial ? `${point.y / 6.5}%` : "";
+      node.style.zIndex = spatial ? String(Math.round((point.depth + 1) * 100) + 1) : "";
+    });
+    lines.setAttribute("viewBox", spatial ? "0 0 1000 650" : `0 0 54 ${positions.size * 44}`);
+    if (spatial) lines.setAttribute("preserveAspectRatio", "none");
+    else lines.removeAttribute("preserveAspectRatio");
+    lines.replaceChildren(defs);
+    for (const edge of graph.edges) {
+      const from = positions.get(edge.source), to = positions.get(edge.target);
+      if (!from || !to) continue;
+      const path = svg("path"), x = edge.kind === "bridge" ? 5 : 24;
+      const data = spatial ? (edge.source === edge.target
+        ? `M${from.x} ${from.y} Q${from.x - 45} ${from.y - 45} ${from.x} ${from.y - 45} Q${from.x + 45} ${from.y - 45} ${from.x} ${from.y}`
+        : `M${from.x} ${from.y} L${(from.x + to.x) / 2} ${(from.y + to.y) / 2} L${to.x} ${to.y}`)
+        : (from.y === to.y ? `M54 ${from.y} C${x} ${from.y - 20} ${x} ${from.y + 20} 54 ${from.y}`
+          : `M54 ${from.y} C${x} ${from.y} ${x} ${to.y} 54 ${to.y}`);
+      path.setAttribute("d", data);
+      path.setAttribute("class", edge.kind === "bridge" ? "map-graph-bridge" : "map-graph-membership");
+      path.setAttribute(spatial ? "marker-mid" : "marker-end", `url(#${arrow.id})`);
+      lines.append(path);
+    }
+  };
   canvas.prepend(lines);
   viewport.append(legend);
+  if (spatialAllowed) {
+    const controls = document.createElement("div"), rotations = document.createElement("div");
+    controls.className = "map-graph-dimensions";
+    controls.setAttribute("role", "group"); controls.setAttribute("aria-label", "Graph dimensions");
+    rotations.className = "map-graph-dimensions";
+    const note = document.createElement("p");
+    note.textContent = "3D positions show layout, not anatomy or activity. Use 2D to browse a dense map as a list.";
+    const button = (name, action) => {
+      const value = document.createElement("button");
+      value.type = "button"; value.textContent = name; value.onclick = action;
+      return value;
+    };
+    const setDimension = spatial => {
+      state.spatial = spatial;
+      two.setAttribute("aria-pressed", String(!spatial));
+      three.setAttribute("aria-pressed", String(spatial));
+      rotations.hidden = note.hidden = !spatial;
+      draw();
+    };
+    const two = button("2D", () => setDimension(false)), three = button("3D", () => setDimension(true));
+    state.rotate = (yaw, pitch) => {
+      state.yaw = (state.yaw + yaw) % (2 * Math.PI);
+      state.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, state.pitch + pitch));
+      draw();
+    };
+    state.resetRotation = () => { state.yaw = state.pitch = 0; draw(); };
+    for (const [icon, direction, yaw, pitch] of [["←", "left", -0.25, 0], ["→", "right", 0.25, 0], ["↑", "up", 0, -0.25], ["↓", "down", 0, 0.25]]) {
+      const rotate = button(icon, () => state.rotate(yaw, pitch));
+      rotate.title = "Rotate graph " + direction;
+      rotate.setAttribute("aria-label", rotate.title);
+      rotations.append(rotate);
+    }
+    rotations.append(button("Reset rotation", state.resetRotation));
+    controls.append(two, three, rotations);
+    viewport.append(controls, note);
+    setDimension(state.spatial);
+  } else draw();
   if (title) viewport.append(selection);
   viewport.append(canvas);
   restoreSelection?.();
@@ -1312,14 +1409,24 @@ async function readMap(scope = {}, cursor) {
   const query = new URLSearchParams({ ...scope, ...(cursor ? { cursor } : {}) });
   const page = await get(brainPath(id) + "/map" + (query.size ? "?" + query : ""));
   if (owner !== revision || id !== control("brains")) return;
+  const fencedRow = scope.subjectId && ["connections", "controls"].includes(scope.view);
   if (page.schemaVersion !== 1 || (page.view ?? "topology") !== (scope.view ?? "topology") || (page.ownerId ?? null) !== (scope.ownerId ?? null) ||
-      (page.subjectId ?? null) !== (scope.subjectId ?? null))
+      (page.subjectId ?? null) !== (scope.subjectId ?? null) ||
+      (fencedRow || scope.view === "rows") && page.moduleId !== scope.moduleId ||
+      fencedRow && page.row !== Number(scope.row))
     throw new Error("Studio returned a different Brain Map owner.");
   const selectedRegion = scope.regionId ?? page.regionId;
   const regionId = selectedRegion && selectedRegion !== "root" ? { regionId: selectedRegion } : {};
   const controlRows = page.view === "controls";
   const list = (page.records ?? []).map(row => {
     const moduleView = row.kind === "control-module" ? "controls" : row.kind === "module" ? "connections" : undefined;
+    const storedView = row.kind === "control-row" ? "controls" : row.kind === "module-row" ? "connections" : undefined;
+    const storedRow = Number(row.id);
+    if (page.view === "rows" && storedView && Number.isSafeInteger(storedRow) && String(storedRow) === row.id &&
+        storedRow >= 0 && storedRow < page.moduleRows && /^[a-f0-9]{64}$/.test(row.targetId ?? "")) {
+      return actionRow(row.label + " — " + row.detail, "Open " + row.label.toLowerCase(), () =>
+        readMap({ ...regionId, view: storedView, moduleId: page.moduleId, row: storedRow, subjectId: row.targetId }));
+    }
     const target = moduleView ? { ...regionId, view: moduleView, moduleId: row.moduleId ?? row.id, row: 0 }
       : row.kind === "owner" && page.view === "owners" ? { ...regionId, view: "owner", ownerId: row.id }
       : row.kind === "pathway" && row.targetId ? { ...regionId, view: page.view === "combined" ? "combined-pathway" : "pathway", subjectId: row.targetId }
@@ -1333,13 +1440,15 @@ async function readMap(scope = {}, cursor) {
   });
   mapRowSelection = undefined;
   if (controlRows || page.view === "connections") {
-    const next = { ...regionId, view: page.view, moduleId: page.moduleId };
+    const next = { ...regionId, view: page.view, moduleId: page.moduleId, ...(page.subjectId ? { subjectId: page.subjectId } : {}) };
     if (page.available && page.moduleId === scope.moduleId && page.row === Number(scope.row) &&
         Number.isSafeInteger(page.moduleRows) && page.moduleRows > 0 && page.row >= 0 && page.row < page.moduleRows) {
       mapRowSelection = { scope: next, count: page.moduleRows };
       const field = byId("map-stored-row");
       field.max = String(page.moduleRows - 1);
       field.value = String(page.row);
+      list.unshift(actionRow(page.moduleRows + " stored rows", "List saved rows", () =>
+        readMap({ ...next, view: "rows" })));
     }
     const currentRow = `Current ${controlRows ? "control " : ""}row: ${page.row}`;
     if (page.row > 0) list.push(actionRow(currentRow, "Previous row", () => readMap({ ...next, row: page.row - 1 })));

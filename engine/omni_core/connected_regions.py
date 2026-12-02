@@ -780,8 +780,8 @@ class ConnectedOmniDecoder(OmniDecoder):
 
     def _forward_bounded(self, input_ids, memory_bias=None, labels=None,
                          use_global_workspace=None, attention_mask=None):
-        from .basic_generation import basic_generation_domain
-        basic_generation_domain(self)  # SAME original host/Step entry as the solo decoder; non-Basic is unchanged.
+        from .basic_generation import basic_generation_forward_entry
+        basic_generation_forward_entry(self)  # Original host/Step, or a sealed private no-grad DATA lane.
         loop_policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
         if loop_policy is not None and (self.training or torch.is_grad_enabled()):
             raise RuntimeError("middle-layer looping is inference-only")
@@ -1311,5 +1311,8 @@ class ConnectedModalityHub(ModalityHub):
         return combined
 
 
+_BASIC_BEST_WORK_CONNECTED_METHODS = tuple((cls, field, getattr(cls, field), getattr(cls, field).__code__)
+    for cls, fields in ((ConnectedOmniDecoder, ("forward", "_forward_bounded", "_generation_step_bounded", "_apply_experts")),
+                       (NativeRegion, ("condition",))) for field in fields)
 from .exact_prefix_reuse import register_native_pure_module as _register_pure_module
 _register_pure_module(globals())

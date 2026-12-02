@@ -291,14 +291,15 @@ class MiniNativeConvolution(torch.nn.Module):
                 raise RuntimeError("Mini convolution learning requires live gradient-enabled activity")
             factors, grants = state
             bias_state = None if self.bias_owner is None else mini_training_binding(self, self.bias_owner)[0]
-            grants.enter_context(policy.reserve_ram(size, "Mini convolution QAT graph admission"))
-            bias = None
-            if bias_state is not None:
-                from .mini_paged_vector import mini_qat_vector
+            from .mini_training_spill import mini_qat_operation
+            with mini_qat_operation(self._pager, grants, size, "Mini convolution QAT graph admission"):
+                bias = None
+                if bias_state is not None:
+                    from .mini_paged_vector import mini_qat_vector
 
-                bias = mini_qat_vector(bias_state)
-            with torch.autocast(device_type="cpu", enabled=False):
-                return _apply_geometry(activity, geometry, _qat_contraction(factors), bias, block, learning=True)
+                    bias = mini_qat_vector(bias_state)
+                with torch.autocast(device_type="cpu", enabled=False):
+                    return _apply_geometry(activity, geometry, _qat_contraction(factors), bias, block, learning=True)
         kernel, extra = None, 0
         if acceleration_enabled() and self.groups == 1 and geometry.batch:
             layout = self.owner.layout

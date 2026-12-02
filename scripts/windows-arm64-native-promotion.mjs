@@ -16,6 +16,7 @@ const CUDA_OBSERVATION_FIELDS = ["hostArchitecture", "workerExecutableSha256", "
   "cudaOutputSha256", "fallbackObserved", "samples", "cpuMedianMs", "cudaMedianMs"];
 const take = (value, fields) => Object.fromEntries(fields.map(key => [key, value?.[key]]));
 export const NATIVE_WINDOWS_ARM64_SMOKE_SCOPE = "native-windows-arm64-signed-package-smoke";
+export const NATIVE_WINDOWS_ARM64_SOURCE_SMOKE_SCOPE = "native-windows-arm64-source-package-smoke";
 
 export function parseWindowsPackageSmoke(bytes) {
   // Windows PowerShell can prefix UTF-8 JSON with a BOM. The parse view
@@ -59,10 +60,18 @@ export async function loadWindowsArm64Promotion({ path, receiptSha256, sourceCom
   return { receipt, receiptSha256, evidenceRoot: dirname(receiptPath) };
 }
 
-async function verifyDependencyClosure(evidenceRoot, dependencies, sourceFile) {
+async function verifyDependencyClosure(evidenceRoot, dependencies, sourceFile, inlineEvidence) {
+  const selected = async (name, hash, label, inline) => {
+    if (!inlineEvidence) return sealedEvidence(join(evidenceRoot, name), hash, label);
+    requireValue(typeof inline === "string" && Buffer.byteLength(inline) > 0 && Buffer.byteLength(inline) <= 65536,
+      `Native source build requires its exact ${label} bytes.`);
+    const bytes = Buffer.from(inline, "utf8");
+    requireValue(sha256(bytes) === hash, `Native source build ${label} differs from its sealed digest.`);
+    return bytes;
+  };
   const [qualifiedBytes, runtimeLock, builder, buildLock, upstreamLock] = await Promise.all([
-    sealedEvidence(join(evidenceRoot, "dependency-qualification.json"), dependencies.dependencyReceiptSha256, "dependency qualification receipt"),
-    sealedEvidence(join(evidenceRoot, "windows-arm64-candidate-resolved.lock"), dependencies.runtimeWheelLockSha256, "resolved native dependency lock"),
+    selected("dependency-qualification.json", dependencies.dependencyReceiptSha256, "dependency qualification receipt", inlineEvidence?.dependencyReceipt),
+    selected("windows-arm64-candidate-resolved.lock", dependencies.runtimeWheelLockSha256, "resolved native dependency lock", inlineEvidence?.runtimeWheelLock),
     sourceFile("scripts/build-windows-arm64-dependency-candidate.py"), sourceFile("engine/locks/windows-arm64-candidate-arrow-tools.lock"),
     sourceFile("engine/locks/windows-arm64-candidate-upstream.lock")
   ]);
@@ -80,6 +89,41 @@ async function verifyDependencyClosure(evidenceRoot, dependencies, sourceFile) {
     qualified.pyarrow.file === `repaired-wheel/pyarrow-${arrowVersion}-cp311-cp311-win_arm64.whl` && digest(wheelHash) &&
     runtimeLock.equals(Buffer.concat([upstreamLock, Buffer.from(`\npyarrow==${arrowVersion} --hash=sha256:${wheelHash}\n`)])),
     "Native promotion requires the exact checked-in native dependency closure plus the reviewed source-built ARM64 PyArrow wheel pin.");
+}
+
+/** Ordinary same-source release custody; no independent device-performance attestation. */
+export async function verifyWindowsArm64SourceBuild({ windows, sourceRoot }) {
+  const dependencies = windows.nativeSourceBuild;
+  const payload = windows.nsis?.nativeWorker;
+  requireValue(windows.scope === NATIVE_WINDOWS_ARM64_SOURCE_SMOKE_SCOPE && windows.architecture === "arm64" &&
+    /^[a-f0-9]{40}$/u.test(windows.sourceCommit ?? "") && dependencies &&
+    [dependencies.dependencyReceiptSha256, dependencies.runtimeWheelLockSha256, ...NATIVE_PAYLOAD_SEALS.map(key => payload?.[key])].every(digest),
+    "Native source release requires its exact source, dependency and sealed worker identities.");
+  requireValue([windows.zip?.nativeWorker, windows.nsis?.nativeWorker].every(runtime =>
+    runtime?.workerPeMachine === "arm64" && runtime?.pythonPeMachine === "arm64" &&
+    runtime?.workerArchitecture === "arm64" && runtime?.nativeFormatLibrariesPeVerified === true && runtime?.payloadBytesVerified === true &&
+    digest(runtime.workerReceiptSha256) && runtime.workerReceiptSha256 === payload.workerReceiptSha256 &&
+    NATIVE_PAYLOAD_SEALS.every(key => runtime[key] === payload[key])),
+    "Native source release requires identical, verified ARM64 worker payloads in ZIP and NSIS.");
+  if (windows.signing?.fullySigned) {
+    const signatures = [windows.zip?.desktopSignature, windows.nsis?.desktopSignature, windows.nsis?.installerSignature];
+    const signer = signatures[0]?.signerThumbprint;
+    requireValue(typeof signer === "string" && THUMBPRINT.test(signer) && signatures.every(signature =>
+      signature?.valid === true && signature.status === "Valid" && signature.signerThumbprint?.toLowerCase() === signer.toLowerCase() &&
+      typeof signature.timestampSubject === "string" && signature.timestampSubject.trim()),
+      "Signed native source packages require the same timestamped Authenticode signer on both app copies and the installer.");
+  }
+  const sourceFile = relative => execFileSync("git", ["show", `${windows.sourceCommit}:${relative}`], {
+    cwd: sourceRoot, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" }, timeout: 5000, maxBuffer: 1024 ** 2, stdio: ["ignore", "pipe", "pipe"]
+  });
+  await verifyDependencyClosure(undefined, dependencies, sourceFile, dependencies);
+  const cudaSource = await checkedInCudaSource(sourceFile);
+  requireValue([windows.zip?.miniCudaSidecar, windows.nsis?.miniCudaSidecar].every(sidecar =>
+    sidecar?.workerArchitecture === "arm64" && sidecar.manifest?.sourceSha256 === cudaSource),
+    "Native source release requires the matching native CUDA sidecar from its checked-in sources.");
+  return { workerExecutableSha256: payload.workerExecutableSha256,
+    runtimeWheelLockSha256: dependencies.runtimeWheelLockSha256,
+    cudaSidecarSha256: windows.nsis.miniCudaSidecar.manifest.sha256 };
 }
 
 async function checkedInWindowsArm64Codec(sourceFile) {

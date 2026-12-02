@@ -96,6 +96,7 @@ class _DeviceLease:
         self.weak, self.closed, self.bound = None, False, False
         self.unused_ram_retirement = None
         self.read_envelope_held = False
+        self.counted_packed = False
 
     def bind(self, value):
         if self.closed or self.bound or type(value) is not torch.Tensor or str(value.device).split(":")[0] != self.device.split(":")[0]:
@@ -131,6 +132,9 @@ class _DeviceLease:
             self.weak = None
         self.closed = True
         self.read_envelope_held = False
+        if self.counted_packed:
+            self.owner._execution_counters["corePageOuts"] += 1
+            self.counted_packed = False
 
 
 class _DeviceBatchLease(_DeviceLease):
@@ -332,6 +336,8 @@ class UltraDeviceResources:
         self._packed_tile_retirement_pending = set()
         self._reclaiming_packed_tiles = False
         self._byte_storage_only = False
+        self._execution_counters = {"coreTransferBytes": 0, "corePageIns": 0,
+            "corePageOuts": 0, "activationTransferBytes": 0}
 
     @staticmethod
     def canonical(device):
@@ -728,7 +734,7 @@ class UltraDeviceResources:
         self._leases[native.token] = lease; self._queue.append(native.token)
         return lease
 
-    def _allocate(self, size, device, purpose, factory, *, byte_storage=False):
+    def _allocate(self, size, device, purpose, factory, *, byte_storage=False, packed_transfer=False):
         if self._byte_storage_only and not byte_storage:
             raise ValueError("optional storage owner cannot dispatch native neural allocations")
         device = self.canonical(device)
@@ -741,7 +747,11 @@ class UltraDeviceResources:
                 self._factory_thread = threading.get_ident()
                 try: value = factory(device)
                 finally: self._factory_thread = None
-                return lease.bind(value)
+                result = lease.bind(value)
+                if packed_transfer:
+                    lease.counted_packed = True
+                    self._execution_counters["corePageIns"] += 1
+                return result
             except BaseException as error:
                 # If allocation succeeded but binding/acknowledgement failed,
                 # capture its real storage lifetime before discarding the local
@@ -765,6 +775,30 @@ class UltraDeviceResources:
     def in_owned_factory(self):
         """Exact thread-local trusted op window, NEVER a resource callback."""
         return self._busy and self._factory_thread == threading.get_ident()
+
+    @contextmanager
+    def external_activity_transition(self):
+        """Serialize a metadata-only mode transition with actual commands.
+
+        A peer thread waits for the real operation's lock. A callback on the
+        operation's own thread acquires the RLock recursively and is refused;
+        it cannot mistake another lane's `_busy` for its own authority.
+        """
+        with self._lock:
+            if self._closed or self._busy:
+                raise RuntimeError("Ultra mode transition cannot reenter its native allocation/resource callback")
+            yield
+
+    def record_transfer(self, byte_count, *, kind):
+        if type(byte_count) is not int or byte_count < 0 or kind not in ("packed", "activation"):
+            raise ValueError("Ultra transfer counters require exact completed byte inventory")
+        with self._lock:
+            self._execution_counters["coreTransferBytes" if kind == "packed" else "activationTransferBytes"] += byte_count
+
+    def execution_counters(self):
+        with self._lock:
+            if self._closed: raise RuntimeError("Ultra device counters outlived their actual allocator")
+            return dict(self._execution_counters)
 
     def owns_storage(self, value):
         """Views inherit their actual native storage lease; no new allowance."""
@@ -896,11 +930,15 @@ class UltraDeviceResources:
         return self._allocate(size, device, purpose,
             lambda target: (torch.zeros if zero else torch.empty)(shape, dtype=dtype, device=target))
 
-    def from_cpu(self, value, *, device, purpose):
+    def from_cpu(self, value, *, device, purpose, transfer_kind="activation"):
         if type(value) is not torch.Tensor or value.device.type != "cpu" or not value.is_contiguous() or value.requires_grad:
             raise ValueError("Ultra device transfer needs an admitted contiguous CPU activity/packed-byte source")
         size = value.numel() * value.element_size()
-        return self._allocate(size, device, purpose, lambda target: value.to(device=target, copy=True))
+        if transfer_kind not in ("packed", "activation"): raise ValueError("Ultra upload needs its exact transfer category")
+        result = self._allocate(size, device, purpose, lambda target: value.to(device=target, copy=True),
+            packed_transfer=transfer_kind == "packed")
+        self.record_transfer(size, kind=transfer_kind)
+        return result
 
     def from_cpu_storage(self, value, *, device, purpose):
         """Exact bounded byte/activity copy, not a native math dispatch."""

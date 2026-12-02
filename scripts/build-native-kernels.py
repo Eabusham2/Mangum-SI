@@ -34,20 +34,25 @@ def runtime_architecture():
     raise RuntimeError("The native worker requires an x64 or ARM64 runtime.")
 
 
-def windows_developer_command(command_processor, target):
+def windows_developer_command(command_processor, target, host=None):
     if target not in {"x64", "arm64"}:
         raise ValueError("Unsupported native Windows compiler target.")
+    if host is not None and host not in {"x64", "arm64"}:
+        raise ValueError("Unsupported native Windows compiler host.")
     # cmd.exe parses the /c remainder itself. Passing this program as an argv
     # item applies CRT backslash-quote escaping, which cmd does not understand.
     # /s strips only these outer quotes and preserves the quoted batch path.
     return (subprocess.list2cmdline([command_processor]) + ' /d /u /s /c "call '
-        '"%OMNI_KERNEL_VSDEVCMD%" -no_logo -arch=' + target + ' >nul && set"')
+        '"%OMNI_KERNEL_VSDEVCMD%" -no_logo -arch=' + target +
+        (" -host_arch=" + host if host is not None else "") + ' >nul && set"')
 
 
-def windows_msvc_environment(architecture):
+def windows_msvc_environment(architecture, *, host=None):
     target = "x64" if architecture == "x86_64" else "arm64"
     environment = {name.upper(): value for name, value in os.environ.items()}
-    if environment.get("VSCMD_ARG_TGT_ARCH", "").lower() == target and shutil.which("cl", path=environment.get("PATH")):
+    if (environment.get("VSCMD_ARG_TGT_ARCH", "").lower() == target and
+            (host is None or environment.get("VSCMD_ARG_HOST_ARCH", "").lower() == host) and
+            shutil.which("cl", path=environment.get("PATH"))):
         return environment
     program_files = environment.get("PROGRAMFILES(X86)", environment.get("PROGRAMFILES", ""))
     installed = Path(program_files) / "Microsoft Visual Studio/Installer/vswhere.exe"
@@ -68,7 +73,7 @@ def windows_msvc_environment(architecture):
     # process target explicitly instead of trusting the runner's default PATH.
     command_processor = environment.get("COMSPEC", "cmd.exe")
     try:
-        initialized = subprocess.run(windows_developer_command(command_processor, target), executable=command_processor,
+        initialized = subprocess.run(windows_developer_command(command_processor, target, host), executable=command_processor,
             env=environment, check=True, capture_output=True, encoding="utf-16-le", errors="replace", timeout=60)
     except subprocess.CalledProcessError as error:
         # VsDevCmd's captured environment can contain signing credentials.
@@ -80,7 +85,9 @@ def windows_msvc_environment(architecture):
         if "=" in line and not line.startswith("="):
             name, value = line.split("=", 1)
             environment[name.upper()] = value
-    if environment.get("VSCMD_ARG_TGT_ARCH", "").lower() != target or not shutil.which("cl", path=environment.get("PATH")):
+    if (environment.get("VSCMD_ARG_TGT_ARCH", "").lower() != target or
+            (host is not None and environment.get("VSCMD_ARG_HOST_ARCH", "").lower() != host) or
+            not shutil.which("cl", path=environment.get("PATH"))):
         raise RuntimeError("Visual Studio did not initialize the requested Python worker architecture.")
     environment.pop("OMNI_KERNEL_VSDEVCMD", None)
     return environment

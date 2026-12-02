@@ -3113,9 +3113,35 @@ async function bootstrap(): Promise<void> {
     { native: nativeAgents, helper: externalAgents, createFork: createCompanionFork }
   );
   mobileGateway.attachBrainSettings(brainSettings);
+  mobileGateway.attachCompanionSavedConnectionReview({
+    inspect: mcp.inspectCompanionSavedConnection.bind(mcp),
+    reconnect: mcp.reconnectCompanionSavedConnection.bind(mcp),
+    consent: async (review, { brainName, deviceName }, signal) => {
+      const window = mainWindow;
+      if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return;
+      const assertStudioCurrent = () => {
+        signal.throwIfAborted();
+        if (mainWindow !== window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress)
+          throw new Error("The local Studio connection review ended.");
+        service.requireRuntimeAdmissionOpen();
+        portableWorkspace.assertRuntimeAllowed();
+      };
+      assertStudioCurrent();
+      const label = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim().slice(0, 120);
+      const decision = await dialog.showMessageBox(window, {
+        type: "warning", title: "Omni AGI Studio — saved app reconnection", message: "Reconnect the app for this saved reply?",
+        detail: `${label(deviceName) || "A paired companion"} requested reconnection for ${label(brainName) || "the selected brain"}.\n\n${label(review.label) || "Configured app"}\n${review.endpoint}\n\nUse this existing Studio connection only. Do not resume the reply, replay tools, or restore subscriptions.`,
+        buttons: ["Decline", "Reconnect exact app"], defaultId: 0, cancelId: 0, noLink: true, signal
+      });
+      if (decision.response !== 1) return;
+      assertStudioCurrent();
+      return assertStudioCurrent;
+    }
+  });
   mobileGateway.attachRouterActivity({ routerActivity: service.routerActivity.bind(service) });
   mobileGateway.attachCompanionAccess({
-    brain: service, plugins, interfaceSettings, agentFamily: brainSettings, googleWorkspace: mcp,
+    brain: service, plugins, interfaceSettings, questionSettings: questions, agentFamily: brainSettings,
+    googleWorkspace: mcp, mcpConnectionNames: mcp,
     modelConnections: {
       globalSettings: () => advice.globalSettings(),
       configureGlobal: async (input, guard) => {

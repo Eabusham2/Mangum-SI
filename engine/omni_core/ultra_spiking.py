@@ -950,3 +950,7 @@ class UltraSTDPSynapses(nn.Module):
 
 
 __all__ = ["UltraSTDPSynapses"]
+
+
+from .exact_prefix_reuse import register_native_pure_module as _register_wave_recurrent_module
+_register_wave_recurrent_module(globals())

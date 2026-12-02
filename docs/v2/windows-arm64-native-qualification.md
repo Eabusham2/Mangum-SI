@@ -1,10 +1,15 @@
-# Windows ARM64 native worker qualification
+# Windows ARM64 native builds and reviewed artifact intake
 
-The normal Windows-on-Arm release still pairs a native Electron shell with an
-emulated x64 worker. The opt-in steps below prepare a native dependency
-candidate, freeze a worker in private staging, and let the usual Windows
-packager use that exact worker for an unsigned qualification package. None of
-these steps change the stable release target or publish an artifact.
+Normal Windows-on-Arm packages pair the native Electron shell with a native
+ARM64 worker. `package:win:arm64` and the Windows release workflows prepare
+the pinned native dependencies, worker, and available native sidecars from
+the same source. This is the default build route; it does not need a
+pre-existing promotion bundle or physical-device performance receipt.
+See [release packaging](../RELEASE.md) for the normal commands.
+
+The steps below also support manually preparing native inputs and reviewing
+prebuilt signed packages. Reviewed-artifact intake is an optional alternative
+to the normal source build, not a feature-enabling switch.
 
 ## Prepare the exact inputs
 
@@ -195,9 +200,10 @@ recorded native evidence agree. The draft marks redistribution as unreviewed,
 and stable intake rejects its format even if its hash is pinned. An independent
 reviewer must author the final receipt and provide its SHA-256 separately.
 
-Without a native approval for the exact tagged source, stable releases still
-package the x64 worker for Windows ARM64. Once the native signed package and
-physical-device evidence have been independently reviewed, stage these six
+Without a prebuilt approval for the exact tagged source, stable releases build
+the native ARM64 worker from that source. To use the stricter reviewed-prebuilt
+route instead, once its signed package and physical-device evidence have
+been independently reviewed, stage these six
 files in the review run's same-repository Actions artifact named
 **omni-native-windows-arm64-promotion**:
 
@@ -275,6 +281,10 @@ Both `zip.nativeWorker` and `nsis.nativeWorker` record `workerPeMachine`,
 
 The verifier checks the records against the actual artifact hashes and the
 locally available verified Git commit; it does not perform Authenticode,
-codec, or GPU testing itself. No qualifying bundle is checked in. With no
-promotion input, release verification still requires the x64 worker and
-same-run x64 Spark sidecar. An explicit but invalid promotion is rejected.
+codec, or GPU testing itself. No qualifying prebuilt bundle is checked in.
+With no promotion input, release verification instead checks the native
+source-package receipt, resolved dependency lock, source commit, actual ARM64
+payloads, and same-stage sidecar integrity. The receipt scope is
+`native-windows-arm64-source-package-smoke`; it does not assert physical
+codec or GPU performance. An explicit but invalid reviewed promotion is
+rejected rather than silently substituted.

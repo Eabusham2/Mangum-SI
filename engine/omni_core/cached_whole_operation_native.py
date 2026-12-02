@@ -167,8 +167,19 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
                 for name in ("embedding", "global_workspace", "workspace_strength", "memory_projection", "memory_strength",
                              "blocks", "experts", "expert_prototypes", "final_norm", "language_head"):
                     roots.append((path + "." + name, getattr(decoder, name)))
+                if basic is not None:
+                    # Basic uncached private forwards compute this genuine
+                    # auxiliary head too. Include its exact packed subtree in
+                    # the same owner/state proof and host-read closure, rather
+                    # than skipping the original full-forward computation.
+                    roots.append((path + ".action_policy", decoder.action_policy))
             visiting.remove(id(decoder))
         walk(brain.decoder, "decoder")
+        basic_structural, basic_types = set(), set()
+        if basic is not None and regions:
+            from .basic_connected_best_work import connected_basic_closure
+            memory_roots, basic_structural, basic_types = connected_basic_closure(basic, regions)
+            roots.extend(memory_roots)
         allowed = {m.PackedAdaptiveBitLinear, m.PackedAdaptiveTernaryEmbedding, m.PackedAdaptiveTernaryScalar, m.RMSNorm,
             m.RotaryEmbedding, m.GlobalWorkspace, m.DecoderBlock, m.CausalSelfAttention, m.SwiGLU, m.TernaryExpert,
             c.RegionExchange, l.LiquidController, l.CfCCell, l.LTCCell, s.AssociativeSpikingRouter, s.LIFPopulation,
@@ -182,14 +193,15 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
             from .basic_packed_owner import BasicPackedOwner
             from .basic_tables import BasicPackedEmbedding, require_basic_table
             from .basic_gains import BasicRMSNorm, BasicPackedScalar, require_basic_gain
-            allowed.update({BasicPackedOwner, BasicPackedEmbedding, BasicRMSNorm, BasicPackedScalar})
+            allowed.update({BasicPackedOwner, BasicPackedEmbedding, BasicRMSNorm, BasicPackedScalar, m.ActionPolicyHead})
+            allowed.update(basic_types)
         modules, names = {}, {}
         for path, root in roots:
             for suffix, module in root.named_modules():
                 if basic is not None:
                     if type(module) is BasicPackedEmbedding: require_basic_table(module, kind="embedding")
                     elif type(module) in (BasicRMSNorm, BasicPackedScalar): require_basic_gain(module)
-                if type(module) not in allowed or any(name in module.__dict__ for name in ("forward", "forward_cached", "causal_step", "causal_summaries", "recurrent")) or any(getattr(module, name, {})
+                if (type(module) not in allowed and id(module) not in basic_structural) or any(name in module.__dict__ for name in ("forward", "forward_cached", "causal_step", "causal_summaries", "recurrent")) or any(getattr(module, name, {})
                         for name in ("_forward_hooks", "_forward_pre_hooks", "_backward_hooks")):
                     raise ValueError("unknown decoder module/hook prevents a complete read-only comparison")
                 if type(module) is torch.nn.SiLU and module.inplace: raise ValueError("in-place decoder activity cannot enter private Auto")
@@ -209,6 +221,14 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
                 for key, module in modules.items()):
             raise ValueError("complete cached operation has an unregistered packed or foreign learned owner")
         for _key, region in regions:
+            if basic is not None:
+                # The actual plain topology/activity constructor, not legacy
+                # weighted sparse-state attributes, is Basic's read fence.
+                from .basic_router import require_basic_router_view
+                origin = require_basic_router_view(region.router)
+                if origin.domain() is not basic:
+                    raise ValueError("Basic connected recurrence has another actual owner domain")
+                continue
             synapses = region.router.synapses
             sparse = getattr(synapses, "_sparse_state", None)
             if sparse is None or not sparse.ready or sparse._transaction_active or getattr(synapses, "_router_failed_journal", None) is not None:
@@ -283,9 +303,19 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
         if closure["regions"]: versions["connected-sparse-router-binding"] = scope["routerEpoch"]
         graph = []
         for key, _region, binding in closure["bindings"]:
-            source = recall_source_snapshot(binding, reserve=lambda size: self.brain.resource_policy.reserve_ram(size, "exact connected graph revision metadata"),
-                check_cancelled=self.brain.working_attention_pager.check_cancelled)
+            reserve = lambda size: self.brain.resource_policy.reserve_ram(size, "exact connected graph revision metadata")
+            if closure.get("basicDomain") is not None:
+                from .basic_connected_best_work import basic_recall_snapshot
+                source = basic_recall_snapshot(binding, closure["basicDomain"], reserve=reserve,
+                    check_cancelled=self.brain.working_attention_pager.check_cancelled)
+            else:
+                source = recall_source_snapshot(binding, reserve=reserve,
+                    check_cancelled=self.brain.working_attention_pager.check_cancelled)
             graph.append([key, source]); versions["graph:" + key] = source["sourceStateRevision"]
+        if closure.get("basicDomain") is not None and closure["regions"]:
+            from .basic_connected_best_work import basic_connected_state
+            controls.update(json.dumps(basic_connected_state(closure["basicDomain"], closure["regions"], self._hash_tensor),
+                separators=(",", ":")).encode())
         if not versions: raise RuntimeError("complete decoder state lacks a proven native owner")
         return {"kind": "live-owner-epochs", "bindingSha256": digest([scope["registry"], versions, controls.hexdigest(), token, graph]),
             "ownerSessionId": session, "complete": True, "ownerVersions": versions}

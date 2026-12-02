@@ -11,6 +11,7 @@ import threading
 
 import torch
 
+from .basic_best_work_reads import host_read
 from .basic_packed_owner import BasicPackedOwner, BasicSourceIntegrityError
 
 
@@ -33,8 +34,21 @@ def basic_generation_domain(module):
     return domain
 
 
+def basic_generation_forward_entry(decoder):
+    """Boolean full-forward entry; never lend the actual host domain.
+
+    Only an admitted original uncached Best Work request can receive the
+    private read-lane answer. Ordinary inference and all learning still enter
+    through the unchanged original domain/Step checks.
+    """
+    borrowed = host_read("forward-entry", decoder)
+    return basic_generation_domain(decoder) is not None if borrowed is NotImplemented else borrowed
+
+
 def basic_generation_signature(decoder):
     """Metadata/version identity, NOT a per-token whole-weight checksum."""
+    borrowed = host_read("signature", decoder)
+    if borrowed is not NotImplemented: return borrowed
     domain = basic_generation_domain(decoder)
     if domain is None: return None
     from .basic_native_factory import basic_brain_binding
@@ -142,4 +156,8 @@ def basic_cpu_generation(brain, target):
             raise
 
 
-__all__ = ["basic_generation_domain", "basic_generation_signature", "basic_cpu_generation"]
+__all__ = ["basic_generation_domain", "basic_generation_forward_entry", "basic_generation_signature", "basic_cpu_generation"]
+
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
+_register_pure_helpers(globals())

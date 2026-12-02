@@ -7,9 +7,10 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BrainRepository } from "../src/main/brainRepository";
 import { prepareMiniConnectedLoadHandoff } from "../src/main/miniConnectedLoadHandoff";
-import { GIB, MIB, ResourcePlanner } from "../src/main/resourcePlanner";
+import { GIB, MIB, ResourcePlanner, type ResourcePlannerDependencies } from "../src/main/resourcePlanner";
 import { runtimeRamAdmission } from "../src/main/runtimeRamAdmission";
 import { SharedResourceRegistry } from "../src/main/sharedResourceRegistry";
+import type { DeviceResourceTopology } from "../src/shared/deviceResources";
 import { DEFAULT_CONFIG, type BrainConfig } from "../src/shared/types";
 
 const python = process.env.OMNI_MINI_RCC_PYTHON;
@@ -33,7 +34,9 @@ describe.skipIf(!python)("desktop saved Connected Mini RCC", () => {
   }, 60_000);
   afterAll(async () => { if (root) await rm(root, { recursive: true, force: true }); });
 
-  const plannerFor = (volumeId = filesystemDeviceId) => new ResourcePlanner(root, {
+  const plannerFor = (volumeId = filesystemDeviceId,
+    connectedMiniProjectionTopology?: ResourcePlannerDependencies["connectedMiniProjectionTopology"]) => new ResourcePlanner(root, {
+    connectedMiniProjectionTopology,
     readResources: async () => ({ totalMemoryBytes: 16 * GIB, availableMemoryBytes: 14 * GIB,
       diskTotalBytes: 128 * GIB, diskFreeBytes: 80 * GIB, diskBlockSizeBytes: 4096 }),
     benchmark: async () => ({ volumeId, measuredAt: new Date(0).toISOString(), sampleBytes: 16 * MIB,
@@ -71,6 +74,44 @@ describe.skipIf(!python)("desktop saved Connected Mini RCC", () => {
       expect(await readFile(metadata)).toEqual(rootBytes);
     } finally { registry.close(); }
   });
+
+  it.runIf(process.platform === "darwin" && process.arch === "arm64" || process.platform === "linux" || process.platform === "win32")(
+    "makes the reviewed regional allocation available to the first Chat review without making preview issue one", async () => {
+      const metal = process.platform === "darwin", deviceId = metal ? "mps:0" : "vulkan:0123456789abcdef0123456789abcdef";
+      const executionDevice = metal ? "mps" : deviceId, memoryGroupId = metal ? "ram:system" : deviceId;
+      let discoveries = 0;
+      const planner = plannerFor(filesystemDeviceId, async (): Promise<DeviceResourceTopology> => {
+        discoveries++;
+        return { format: "omni-device-resource-topology", version: 1, measuredAt: new Date().toISOString(),
+          platform: metal ? "Darwin" : process.platform === "win32" ? "Windows" : "Linux", architecture: process.arch,
+          measurementRequested: false, neuralModelConstructed: false, warnings: [], links: [], devices: [
+            { id: "ram:system", label: "System RAM", kind: "ram", backend: "cpu", executionDevice: "cpu", memoryGroupId: "ram:system",
+              totalBytes: 16 * GIB, availableBytes: 14 * GIB, allocatedBytes: 0, reservedBytes: null,
+              nativeComputeSupported: true, unifiedMemory: false },
+            { id: deviceId, label: metal ? "Metal" : "Vulkan", kind: "gpu", backend: metal ? "mps" : "vulkan", executionDevice, memoryGroupId,
+              totalBytes: 8 * GIB, recommendedLimitBytes: 8 * GIB, availableBytes: GIB, allocatedBytes: metal ? 0 : null,
+              reservedBytes: metal ? 0 : null, nativeComputeSupported: metal, tensorStorageSupported: metal,
+              allocatorLimitSupported: metal, unifiedMemory: metal, ...(metal ? {} : { miniVulkanDirect: true }) }
+          ] };
+      });
+      const selected: BrainConfig = { ...config, deviceResources: { version: 1, allowStorageSpill: false,
+        autoIncreaseStorage: false, storageDirectories: [], allocations: [{ deviceId, enabled: true, mode: "manual", percent: 100, autoIncrease: false }],
+        regionalExecution: { version: 1, mode: "manual", enabled: true,
+          routes: [{ regionId: "mini-region-1", deviceId, executionMode: "native" }] } } };
+      await planner.planSavedMiniConnectedRuntime(storage, brainId, selected, { coldResourcePreview: true });
+      expect(discoveries).toBe(0);
+      const proof = await planner.planSavedMiniConnectedRuntime(storage, brainId, selected);
+      expect(proof.regionalProjection).toEqual({ deviceId, regionIds: ["mini-region-1"] });
+      expect(planner.runtimeDeviceDeclarations(proof.rcc)).toEqual([]);
+      const ram = planner.runtimeRamAdmissionForPlan(proof.rcc, selected.storagePoolBytes).maximumBytes;
+      const review = (candidate: BrainConfig) => metal ? planner.reviewMiniMetalChat(proof.rcc, candidate, ram)
+        : planner.reviewMiniOptionalProjection(proof.rcc, candidate, ram);
+      expect(await review(selected)).toEqual({ deviceId, executionDevice, memoryGroupId, sharedWithRam: metal, ceilingBytes: GIB });
+      expect(discoveries).toBe(1);
+      const settings = selected.deviceResources!, regional = settings.regionalExecution!;
+      expect(await review({ ...selected, deviceResources: { ...settings, regionalExecution: { ...regional,
+        routes: [{ ...regional.routes[0]!, regionId: "mini-region-0" }] } } })).toBeUndefined();
+    });
 
   it("refuses foreign primary measurements, silent pool expansion, and changed saved context", async () => {
     await expect(plannerFor("other-volume").planSavedMiniConnectedRuntime(storage, brainId, config)).rejects.toThrow(/selected primary engine volume/i);

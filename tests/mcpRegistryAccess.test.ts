@@ -65,6 +65,36 @@ describe("shared MCP registration and instance access", () => {
 
   const registration = { brainId: "first", id: "coding", label: "Coding", transport: "http" as const, url: "http://127.0.0.1:8197/mcp" };
 
+  it("reconnects only the locally reviewed saved HTTPS connection without replaying calls or discovering new tools", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    await service.add({ ...registration, url: "https://reviewed-connection.invalid/mcp", scope: "instance", bearerToken: "studio-only" });
+    service.suspendBrain("first");
+    const before = f.remoteCalls.length;
+    const review = await service.inspectCompanionSavedConnection?.("first", "coding");
+    expect(review).toMatchObject({ label: "Coding", endpoint: "https://reviewed-connection.invalid/mcp" });
+    expect(f.remoteCalls).toHaveLength(before);
+    const guard = { signal: new AbortController().signal, assertCurrent: async () => {} };
+    await service.rename("first", "coding", "Changed application");
+    await expect(service.reconnectCompanionSavedConnection("first", "coding", review!.revision, guard)).rejects.toThrow(/changed/i);
+    expect(f.remoteCalls).toHaveLength(before);
+    const fresh = (await service.inspectCompanionSavedConnection("first", "coding"))!;
+    const cancelled = new AbortController(); cancelled.abort();
+    await expect(service.reconnectCompanionSavedConnection("first", "coding", fresh.revision, { ...guard, signal: cancelled.signal })).rejects.toThrow();
+    expect(f.remoteCalls).toHaveLength(before);
+    const interrupted = new AbortController();
+    await expect(service.reconnectCompanionSavedConnection("first", "coding", fresh.revision, {
+      signal: interrupted.signal, assertCurrent: async () => { if (f.remoteCalls.length > before) interrupted.abort(); }
+    })).rejects.toThrow();
+    expect(service.hostConnection("first", "coding").ready).toBe(false);
+    expect(f.remoteCalls.slice(before).map(call => call.method)).toEqual(["initialize"]);
+    const available = (await service.inspectCompanionSavedConnection("first", "coding"))!;
+    const permitted = await service.reconnectCompanionSavedConnection("first", "coding", available.revision, guard);
+    expect(permitted).toBe(true);
+    expect(service.hostConnection("first", "coding").ready).toBe(true);
+    expect(f.remoteCalls.slice(before + 1).map(call => call.method)).toEqual(["initialize", "notifications/initialized"]);
+    expect(f.remoteCalls.at(-1)?.headers.get("authorization")).toBe("Bearer studio-only");
+  });
+
   it("refreshes only the reviewed MCP server from the model settings path without granting or teaching tools", async () => {
     const f = fixture(), service = f.create(); await service.initialize();
     const added = await service.add({ ...registration, scope: "instance" });

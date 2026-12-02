@@ -5426,8 +5426,8 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
         attention_mask: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         loop_policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
-        from .basic_generation import basic_generation_domain
-        basic_domain = basic_generation_domain(self)
+        from .basic_generation import basic_generation_forward_entry
+        basic_native = basic_generation_forward_entry(self)
         standard_regional = None
         if "standard_regional" in self._modules:
             from .standard_regional import standard_regional_for
@@ -5507,7 +5507,7 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                 apply_depth=apply_depth, policy=loop_policy, pager=self._working_pager())
         else:
             for block in self.blocks:
-                if self.training and self.config.gradient_checkpointing and basic_domain is None:
+                if self.training and self.config.gradient_checkpointing and not basic_native:
                     working_pager = self._working_pager()
                     # Backward recomputation runs after forward's ContextVar scope
                     # has exited. Restore the exact pager for both passes: otherwise
@@ -5561,7 +5561,7 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                 labels[:, 1:].contiguous().view(-1),
                 ignore_index=0,
             )
-            if basic_domain is not None and torch.is_grad_enabled():
+            if basic_native and torch.is_grad_enabled():
                 # These are real returned native branches, not new losses.
                 # A zero scalar adjoint also closes their actual bindings
                 # when a language-only caller consumes just output['loss'].
@@ -7211,6 +7211,8 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
 
 # Preserve native callable/code provenance before any plugin or RSI override.
 # Unknown/replaced operators retain ordinary execution, not cached side effects.
+_BASIC_BEST_WORK_DECODER_METHODS = tuple((field, getattr(OmniDecoder, field), getattr(OmniDecoder, field).__code__)
+    for field in ("forward", "_forward_bounded", "_generation_step_bounded", "_apply_experts"))
 from .exact_prefix_reuse import register_native_pure_module as _register_pure_module, _register_canonical_pure
 _paired_swiglu.bind_original_model(sys.modules[__name__])
 _residual_rms.bind_original_norm(RMSNorm)

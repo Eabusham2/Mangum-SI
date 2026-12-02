@@ -41,6 +41,8 @@ class MiniConnectedLoadPlan:
     page_tokens: int
     resume_checkpoint: tuple[str, str] | None = None
     region_scratch_bytes: tuple[int, ...] = ()
+    region_cpu_hot_bytes: tuple[int, ...] = ()
+    region_resident_bytes: tuple[int, ...] = ()
 
     def require(self, storage):
         if not is_mini_connected_digest(self.root_sha256):
@@ -49,10 +51,22 @@ class MiniConnectedLoadPlan:
                 or type(self.resume_checkpoint[0]) is not str or not re.fullmatch(r"[a-f0-9]{32}", self.resume_checkpoint[0])
                 or not is_mini_connected_digest(self.resume_checkpoint[1])):
             raise ValueError("Connected Mini Load needs its exact reviewed cursor and manifest")
-        _require_mini_connected_cpu_plan(self, storage)
+        _require_mini_connected_cpu_plan(self, storage, region_scratch_bytes=self.region_scratch_bytes)
+        hot = self.region_cpu_hot_bytes
+        if (type(hot) is not tuple or hot and (not 2 <= len(hot) <= 256
+                or any(type(n) is not int or not 0 < n < (1 << 53) for n in hot) or sum(hot) > self.cpu_hot_bytes)):
+            raise ValueError("Connected Mini needs its bounded per-region CPU weight budget")
+        resident = self.region_resident_bytes
+        if (type(resident) is not tuple or resident and (not 2 <= len(resident) <= 256
+                or self.region_scratch_bytes and len(resident) != len(self.region_scratch_bytes)
+                or any(type(n) is not int or not 0 < n < (1 << 53) for n in resident) or sum(resident) > self.resident_bytes)):
+            raise ValueError("Connected Mini needs its bounded per-region resident context budget")
+        lengths = {len(values) for values in (hot, resident, self.region_scratch_bytes) if values}
+        if len(lengths) > 1:
+            raise ValueError("Connected Mini needs matching ordered regional resource maps")
 
 
-def _require_mini_connected_cpu_plan(plan, storage):
+def _require_mini_connected_cpu_plan(plan, storage, *, region_scratch_bytes=()):
     payer = plan.policy
     if (type(payer) is not ResourcePolicy or payer.probe_path.resolve() != storage / "engine"
             or payer.shared_resource_owner_id != storage.name or payer.execution_device != "cpu"
@@ -61,19 +75,22 @@ def _require_mini_connected_cpu_plan(plan, storage):
                 plan.cpu_hot_bytes, plan.resident_bytes, plan.tile_bytes, plan.page_tokens))
             or type(plan.scratch_bytes) is not int or not 0 <= plan.scratch_bytes <= payer.shared_storage_pool_bytes):
         raise ValueError("Connected Mini needs its exact admitted CPU and primary-storage policy")
-    scratch = plan.region_scratch_bytes
+    # Only a Load plan selects a regional scratch map. Merge assembles into
+    # its reviewed primary-storage owner, never an external retained KV pool.
+    scratch = region_scratch_bytes
     mapped = bool(scratch)
     if (type(scratch) is not tuple or mapped and (not 2 <= len(scratch) <= 256 or plan.scratch_bytes != 0
             or any(type(n) is not int or n < 0 or n % 4096 for n in scratch)
             or not 0 < sum(scratch) <= payer.shared_storage_pool_bytes)):
         raise ValueError("Connected Mini needs exact non-overlapping retained KV region caps")
     settings = None if payer.device_resources is None else payer.device_resources.settings
+    training = getattr(payer, "_mini_training_spill_budget", None) is not None
     if (mapped != payer._retained_kv_drive_placement or mapped and settings is None
-            or settings is not None and (settings["allowStorageSpill"] != mapped
-                or bool(settings["storageDirectories"]) != mapped or not mapped and settings["autoIncreaseStorage"]
+            or settings is not None and (settings["allowStorageSpill"] != (mapped or training)
+                or bool(settings["storageDirectories"]) and not (mapped or training) or not mapped and not training and settings["autoIncreaseStorage"]
                 or (settings.get("regionalExecution") or {}).get("enabled")
                 or any(row["enabled"] and row["deviceId"] != "ram:system"
-                    and not (mapped and row["deviceId"].startswith("storage:")) for row in settings["allocations"]))):
+                    and not ((mapped or training) and row["deviceId"].startswith("storage:")) for row in settings["allocations"]))):
         raise ValueError("Connected Mini requires its admitted CPU payer and exact retained KV placement")
 
 
@@ -423,7 +440,8 @@ def load_leased_mini_connected(cls, storage, expected_brain_id, runtime_config, 
                 page_tokens=plan.page_tokens, resource_policy=payer)
             mount.retirements.append(working.close)
             opened = open_mini_connected_checkpoint(storage, weights, working, scratch / "regions", cancelled=cancelled,
-                _resume_checkpoint=plan.resume_checkpoint, _region_scratch_bytes=plan.region_scratch_bytes)
+                _resume_checkpoint=plan.resume_checkpoint, _region_scratch_bytes=plan.region_scratch_bytes,
+                _region_cpu_hot_bytes=plan.region_cpu_hot_bytes, _region_resident_bytes=plan.region_resident_bytes)
             checkpoint = opened.__enter__()
             mount.retirements.append(lambda: opened.__exit__(None, None, None))
             with _record(engine / "mini-connected-sources", _MANIFEST, payer) as (source, _):
@@ -463,6 +481,8 @@ def load_leased_mini_connected(cls, storage, expected_brain_id, runtime_config, 
             restore_mini_connected_working_clock(brain)
             from .mini_connected_resident_working import restore_mini_connected_resident_working
             restore_mini_connected_resident_working(brain, stores, cancelled=cancelled)
+            from .mini_connected_lifecycle_runtime import restore_regional_lifecycles
+            restore_regional_lifecycles(brain, stores, descriptor, cancelled=cancelled)
             with _record(engine, "brain.json", payer) as (reopened, root_sha):
                 if root_sha != plan.root_sha256 or reopened != checkpoint.selected_root:
                     raise ValueError("Connected Mini selected Root changed before Worker adoption")

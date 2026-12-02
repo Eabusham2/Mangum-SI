@@ -20,7 +20,7 @@ _NUMBERS = ("priority", "replayStrength", "retentionScore", "reinforcementDrive"
 _FIELDS = {"format", "formatVersion", "jobId", "turnId", "inputSha256", "humanMessageId", "evidenceRole", "afterimageId",
     "replayCursor", "completedReplayPasses", "queuedAt", "onlineSteps", "retentionEvidence", "retentionReasons",
     "fastEpisodePolicy", "candidateCheckpoint", *_NUMBERS}
-_OPTIONAL = {"lastProgressAt", "inputProvenance"}
+_OPTIONAL = {"lastProgressAt", "inputProvenance", "afterimagePinState"}
 
 
 def _replay_app_source(role, digest, provenance):
@@ -75,6 +75,7 @@ def _validate(brain, value, *, ledger=None):
                 or not is_mini_connected_digest(job["jobId"]) or job["jobId"] in seen
                 or not is_mini_connected_digest(job["inputSha256"]) or job["evidenceRole"] not in ("human", "brain", "mcp-app")
                 or (job["evidenceRole"] == "mcp-app") != ("inputProvenance" in job)
+                or "afterimagePinState" in job and _INHERITED not in job
                 or type(job["turnId"]) is not str or not 0 < len(job["turnId"]) <= 133 or "\0" in job["turnId"]
                 or type(job["humanMessageId"]) is not str or not 0 < len(job["humanMessageId"]) <= 128
                 or type(job["onlineSteps"]) is not int or type(job["completedReplayPasses"]) is not int
@@ -223,7 +224,9 @@ def consolidate_mini_connected_replay(brain, job_id, cancel_check):
         complete = passes >= record["onlineSteps"]
         progressed = {**record, "replayCursor": initial_replay_cursor() if pass_complete else cursor,
                       "completedReplayPasses": passes, "lastProgressAt": _iso_now()}
-        brain._cool_recent_dialogue()
+        pinned_replay = scope is not None and bool(record["afterimageId"])
+        if not pinned_replay:
+            brain._cool_recent_dialogue()
         growth = (connected_mini_completed_replay_growth(brain, record, cue, replay_strength, cancelled=stopped, **scoped)
                   if complete else nullcontext(False))
         with growth as grew:
@@ -235,6 +238,10 @@ def consolidate_mini_connected_replay(brain, job_id, cancel_check):
                 brain.completed_chat_slow_learning, inherited["completed"] = append_mini_replay_completion(
                     brain.completed_chat_slow_learning, inherited["completed"], operation, origin,
                     per_scope=COMPLETED_CHAT_SLOW_LEARNING)
+            if pinned_replay:
+                # The original solo law sees the progressed queue: on the
+                # last pass its pin releases before the same Root is sealed.
+                brain._cool_recent_dialogue()
             mount.commit_checkpoint(worker, brain, operation, cancelled=stopped)
         after = brain._slow_parameter_checksum()
     except BaseException as error:

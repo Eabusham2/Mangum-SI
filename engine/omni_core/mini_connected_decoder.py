@@ -228,12 +228,13 @@ class MiniConnectedDecoder(ConnectedOmniDecoder):
         self._regional_lifetime.close()
 
 
-def _make_regional_working_pager(location, working, count, index, region_scratch_bytes):
+def _make_regional_working_pager(location, working, count, index, region_scratch_bytes, region_resident_bytes=()):
     if region_scratch_bytes and (len(region_scratch_bytes) != count or working.scratch_budget_bytes != 0
             or not working.resource_policy._retained_kv_drive_placement):
         raise ValueError("Connected Mini KV scratch cannot cross the original regional owner map")
     scratch = region_scratch_bytes[index] if region_scratch_bytes else working.scratch_budget_bytes
-    return WorkingAttentionPager(location / "context", resident_budget_bytes=working.resident_budget_bytes // count,
+    resident = region_resident_bytes[index] if region_resident_bytes else working.resident_budget_bytes // count
+    return WorkingAttentionPager(location / "context", resident_budget_bytes=resident,
         scratch_budget_bytes=scratch, device_tile_budget_bytes=working.device_tile_budget_bytes,
         page_tokens=working.page_tokens, resource_policy=working.resource_policy,
         retained_kv_spill_only=bool(region_scratch_bytes and scratch))
@@ -249,7 +250,8 @@ def _joined_mini_config(regions):
 
 
 def load_mini_connected_decoder(stage, architecture, links, working, scratch_directory, *, cancelled=None, _overlays=(),
-                                _expert_growth=None, _depth_growth=None, _router_growth=None, _region_scratch_bytes=()):
+                                _expert_growth=None, _depth_growth=None, _router_growth=None, _region_scratch_bytes=(),
+                                _region_cpu_hot_bytes=(), _region_resident_bytes=()):
     from .mini_connected_depth_growth_state import mini_connected_depth_frontier
     from .mini_connected_expert_growth_state import checked_mini_connected_expert_growth
     from .mini_router_growth import checked_mini_connected_router_growth
@@ -274,6 +276,17 @@ def load_mini_connected_decoder(stage, architecture, links, working, scratch_dir
     with link_pager._lock:
         _require_link_bank_graph(links, binding)
     paths = verify_mini_connected_sources(stage, descriptor["sha256"], policy=policy, cancelled=cancelled)
+    if (type(_region_cpu_hot_bytes) is not tuple or _region_cpu_hot_bytes and
+            (len(_region_cpu_hot_bytes) != len(paths)
+             or any(type(n) is not int or not 0 < n < (1 << 53) for n in _region_cpu_hot_bytes)
+             or sum(_region_cpu_hot_bytes) > link_pager.cpu_hot_bytes)):
+        raise ValueError("Mini connected decoder needs its selected regional CPU weight budgets")
+    regional_hot = _region_cpu_hot_bytes or (link_pager.cpu_hot_bytes // len(paths),) * len(paths)
+    if (type(_region_resident_bytes) is not tuple or _region_resident_bytes and
+            (len(_region_resident_bytes) != len(paths)
+             or any(type(n) is not int or not 0 < n < (1 << 53) for n in _region_resident_bytes)
+             or sum(_region_resident_bytes) > working.resident_budget_bytes)):
+        raise ValueError("Mini connected decoder needs its selected regional resident context budgets")
     if (_overlays and (type(_overlays) is not tuple or len(_overlays) != len(paths)
             or any(type(overlay) is not _RegionalOverlay or overlay.source_sha256 != role["rootSha256"]
                 for overlay, role in zip(_overlays, descriptor["regions"], strict=True)))):
@@ -311,11 +324,12 @@ def load_mini_connected_decoder(stage, architecture, links, working, scratch_dir
             config, core, role_path = source
             location = scratch / str(index)
             location.mkdir()
-            regional_pager = NativeCorePager(location / "weights", cpu_hot_bytes=link_pager.cpu_hot_bytes // len(paths),
+            regional_pager = NativeCorePager(location / "weights", cpu_hot_bytes=regional_hot[index],
                 accelerator_hot_bytes=0, resource_policy=policy, reserve_disk=policy.require_disk)
             regional_working = None
             try:
-                regional_working = _make_regional_working_pager(location, working, len(paths), index, _region_scratch_bytes)
+                regional_working = _make_regional_working_pager(location, working, len(paths), index, _region_scratch_bytes,
+                    _region_resident_bytes)
                 host = load_mini_host(mini_born_plan(config), regional_pager, regional_working,
                     _overlays[index].core if _overlays else core,
                     expected_identity=_overlays[index].core_identity if _overlays else None,

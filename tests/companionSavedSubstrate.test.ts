@@ -270,11 +270,12 @@ it("browses exact saved assembly members and their synapses without exposing pri
         const topologyReads = calls.length;
         expect(await topology.getByRole("button", { name: "2D", exact: true }).getAttribute("aria-pressed", { timeout: 800 })).toBe("true");
         await topology.getByRole("button", { name: "3D", exact: true }).click();
-        const origin = await savedRegion.evaluate(node => [node.offsetLeft, node.offsetTop]);
+        const offset = () => savedRegion.evaluate(node => [(node as HTMLElement).offsetLeft, (node as HTMLElement).offsetTop]);
+        const origin = await offset();
         await topology.getByRole("button", { name: "Rotate graph right", exact: true }).click();
-        expect(await savedRegion.evaluate(node => [node.offsetLeft, node.offsetTop])).not.toEqual(origin);
+        expect(await offset()).not.toEqual(origin);
         await topology.getByRole("button", { name: "Reset graph view", exact: true }).click();
-        expect(await savedRegion.evaluate(node => [node.offsetLeft, node.offsetTop])).toEqual(origin);
+        expect(await offset()).toEqual(origin);
         expect(calls).toHaveLength(topologyReads);
         await topology.getByRole("button", { name: "2D", exact: true }).click();
         expect(await topology.getByRole("button", { name: "2D", exact: true }).getAttribute("aria-pressed")).toBe("true");

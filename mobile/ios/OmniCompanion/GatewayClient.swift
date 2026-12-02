@@ -126,11 +126,16 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
     static func validatedSavedTurn(_ value: [String: Any]) throws -> SavedTurnInspection {
         let error = GatewayError(status: nil, message: "Studio returned an invalid saved-reply preview.")
         guard safeInteger(value["schemaVersion"]) == 1 else { throw error }
+        if let rawReview = value["reconnectReview"] {
+            guard value["fileReview"] == nil, value["resume"] is NSNull, let review = rawReview as? [String: Any],
+                  let id = review["id"] as? String, UUID(uuidString: id)?.uuidString.lowercased() == id else { throw error }
+            return .studioReview(SavedTurnStudioReview(id: id, fileCount: nil))
+        }
         if let rawReview = value["fileReview"] {
             guard value["resume"] is NSNull, let review = rawReview as? [String: Any],
                   let id = review["id"] as? String, UUID(uuidString: id)?.uuidString.lowercased() == id,
                   let count = safeInteger(review["fileCount"]), (1...4).contains(count) else { throw error }
-            return .fileReview(SavedTurnFileReview(id: id, fileCount: count))
+            return .studioReview(SavedTurnStudioReview(id: id, fileCount: count))
         }
         if value["resume"] is NSNull { return .none }
         guard let saved = value["resume"] as? [String: String],
@@ -138,14 +143,16 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         return .ready(SavedTurnResume(turnId: turnId, checkpointId: checkpointId, executionId: saved["executionId"]))
     }
 
-    func requestSavedTurnFileReview(brainID: String, reviewID: String) async throws -> Bool {
-        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resume/file-review",
-            method: "POST", body: ["reviewId": reviewID], authorized: true, timeout: 125)
+    func requestSavedTurnStudioReview(brainID: String, review: SavedTurnStudioReview) async throws -> Bool {
+        let route = review.isConnection ? "connection-review" : "file-review"
+        let expected = review.isConnection ? "reconnected" : "approved"
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resume/\(route)",
+            method: "POST", body: ["reviewId": review.id], authorized: true, timeout: 125)
         guard Self.safeInteger(value["schemaVersion"]) == 1, let decision = value["status"] as? String,
-              ["approved", "declined"].contains(decision) else {
-            throw GatewayError(status: nil, message: "Studio did not confirm the saved-file review.")
+              [expected, "declined"].contains(decision) else {
+            throw GatewayError(status: nil, message: "Studio did not confirm the saved-reply review.")
         }
-        return decision == "approved"
+        return decision == expected
     }
 
     func resumeTurn(brainID: String, saved: SavedTurnResume,
@@ -435,8 +442,11 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         guard let route = path.string else { throw GatewayError(status: nil, message: "Invalid Brain Map request.") }
         let reply = try await requestJSON(path: route, method: "GET", authorized: true)
         let page = try JSONDecoder().decode(MobileBrainMapPage.self, from: JSONSerialization.data(withJSONObject: reply))
+        let fencedRow = subjectID != nil && (view == "connections" || view == "controls")
         guard page.schemaVersion == 1, (page.view ?? "topology") == (view ?? "topology"),
-              page.ownerId == ownerID, page.subjectId == subjectID else {
+              page.ownerId == ownerID, page.subjectId == subjectID,
+              (!fencedRow && view != "rows") || page.moduleId == moduleID,
+              !fencedRow || page.row == row else {
             throw GatewayError(status: nil, message: "Studio returned an incompatible Brain Map.")
         }
         return page
@@ -671,6 +681,9 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         let value = try JSONDecoder().decode(MobileAccessSnapshot.self, from: JSONSerialization.data(withJSONObject: body))
         guard value.schemaVersion == 1, value.brainId == brainID, value.policyRevision > 0,
               body["agentFamily"] == nil || value.agentFamily?.valid == true,
+              body["mcpConnectionNames"] == nil || value.mcpConnectionNames?.valid == true,
+              body["studioInterface"] == nil || value.studioInterface?.valid == true,
+              body["questionTimeout"] == nil || value.questionTimeout?.valid == true,
               value.plugins.allSatisfy(\.valid) else { throw MobileAccessSnapshot.invalid }
         if let reviewed = body["googleWorkspaceSignIn"] {
             guard let metadata = reviewed as? [String: Any], Set(metadata.keys) == ["revision"],

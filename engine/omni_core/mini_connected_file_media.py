@@ -12,6 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from .image_contrastive import image_assembly_identity, require_image_source, verified_image_source
+from .mini_connected_file_lifecycle import RECORD_IMPORTANCE, record_lifecycle_admission, settle_file_media_lifecycle
 from .mini_connected_layout import is_mini_connected_digest
 from .mini_connected_learning import _mounted_graph
 from .mini_dialogue_learning import _stage_gradients
@@ -194,7 +195,7 @@ def _learn_image_step(brain, mount, hosts, target, idea, seed, boundary):
 
 @torch.no_grad()
 def _learn_sensory(brain, hosts, embedding, fingerprint, source_name, boundary):
-    result = []
+    result, admitted = [], []
     for region, host, part in zip(brain.decoder.regions, hosts, embedding.split(brain.decoder.widths, -1), strict=True):
         boundary()
         vector = region.memory_bridge.transpose_projection(part)[0]
@@ -206,12 +207,14 @@ def _learn_sensory(brain, hosts, embedding, fingerprint, source_name, boundary):
                 source="media", source_label=source_name, importance=.72)
             boundary()
             record = host.memory.learn_vector(cue, fingerprint=f"{fingerprint}:record", kind="image",
-                source="media", source_label=source_name, child_ids=[window["assembly_id"]], importance=.82)
+                source="media", source_label=source_name, child_ids=[window["assembly_id"]], importance=RECORD_IMPORTANCE)
             boundary()
         identity = region.identity.region_id
+        effect = record_lifecycle_admission(region, record)
+        admitted.append(effect)
         result.append({"regionId": identity, "windowAssemblyId": identity + "/" + str(window["assembly_id"]),
-                       "wholeRecordAssemblyId": identity + "/" + str(record["assembly_id"])})
-    return result
+                       "wholeRecordAssemblyId": effect["assembly_id"]})
+    return result, tuple(admitted)
 
 
 def _response(brain, mount, trace_id, content, source_bytes, receipt, *, retry):
@@ -283,7 +286,7 @@ def ingest_mini_connected_image(worker, brain, path, *, source_name, content_sha
         raise ValueError("Connected Mini image requires its original unlinked local source file")
     trace_id = sha256((brain.brain_id + "\0" + transaction_key + "\0still-image-v1").encode()).hexdigest()
     mount.require_checkpoint_authority(worker, brain, trace_id)
-    reject_source(brain, hashes=(content_sha256,))
+    reject_source(brain, hashes=(content_sha256,), logical_ids=("trace:" + trace_id,))
     label = sha256(source_name.encode()).hexdigest()
 
     def stopped():
@@ -304,6 +307,7 @@ def ingest_mini_connected_image(worker, brain, path, *, source_name, content_sha
         if stopped():
             return True
         require_image_source(source)
+        reject_source(brain, hashes=(content_sha256,), logical_ids=("trace:" + trace_id,))
         return False
 
     prior = _completed_image(brain, trace_id, content_sha256, label, transaction_key, parser_alias)
@@ -325,7 +329,8 @@ def ingest_mini_connected_image(worker, brain, path, *, source_name, content_sha
         try:
             seed = sha256((trace_id + content_sha256).encode("ascii")).digest()
             loss, embedding = _learn_image_step(brain, mount, hosts, target, idea, seed, boundary)
-            regions = _learn_sensory(brain, hosts, embedding, content_sha256, source_name, boundary)
+            regions, admitted = _learn_sensory(brain, hosts, embedding, content_sha256, source_name, boundary)
+            settle_file_media_lifecycle(brain, admitted, loss, kind="image", cancelled=checkpoint_cancelled)
             receipt = {"transactionKey": transaction_key, "contentSha256": content_sha256,
                        "sourceNameSha256": label, "loss": loss, "regions": regions}
             if parser_alias is not None:

@@ -47,7 +47,9 @@ data class SavedTurnResume(val turnId: String, val checkpointId: String, val exe
 sealed interface SavedTurnInspection {
     data object None : SavedTurnInspection
     data class Ready(val saved: SavedTurnResume) : SavedTurnInspection
-    data class FileReview(val id: String, val fileCount: Int) : SavedTurnInspection
+    data class StudioReview(val id: String, val fileCount: Int?) : SavedTurnInspection {
+        val isConnection get() = fileCount == null
+    }
 }
 data class MobileTaskFile(val id: String, val displayName: String, val bytes: Long, val sha256: String)
 data class MobileBuildMaterial(val id: String, val name: String, val bytes: Long)
@@ -311,7 +313,7 @@ class OmniGatewayClient(
     val endpoint: String = endpointIdentity.endpoint
     private val certificateSha256: String? = endpointIdentity.certificateSha256
     private val activeChats = ConcurrentHashMap.newKeySet<HttpURLConnection>()
-    private val activeSavedFileReviews = ConcurrentHashMap.newKeySet<HttpURLConnection>()
+    private val activeSavedTurnReviews = ConcurrentHashMap.newKeySet<HttpURLConnection>()
 
     fun pair(code: String, deviceName: String): PairedSession {
         require(code.matches(Regex("^\\d{6}$"))) { "Enter the six-digit pairing code." }
@@ -415,6 +417,15 @@ class OmniGatewayClient(
     fun savedTurn(brainId: String): SavedTurnInspection {
         val response = requestJson("/v1/brains/${encodePath(brainId)}/resume", "GET", null, true)
         requireSchema(response)
+        if (response.has("reconnectReview")) {
+            val review = response.optJSONObject("reconnectReview") ?: throw IOException("Studio returned an invalid connection review.")
+            val id = review.getString("id")
+            require(!response.has("fileReview") && response.has("resume") && response.isNull("resume") &&
+                runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)) {
+                "Studio returned an invalid connection review."
+            }
+            return SavedTurnInspection.StudioReview(id, null)
+        }
         if (response.has("fileReview")) {
             val review = response.optJSONObject("fileReview") ?: throw IOException("Studio returned an invalid saved-file review.")
             val id = review.getString("id")
@@ -423,25 +434,27 @@ class OmniGatewayClient(
                 runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)) {
                 "Studio returned an invalid saved-file review."
             }
-            return SavedTurnInspection.FileReview(id, count)
+            return SavedTurnInspection.StudioReview(id, count)
         }
         val saved = response.optJSONObject("resume") ?: return SavedTurnInspection.None
         return SavedTurnInspection.Ready(SavedTurnResume(saved.getString("turnId"), saved.getString("checkpointId"),
             saved.optString("executionId").takeIf { it.isNotBlank() }))
     }
 
-    fun requestSavedTurnFileReview(brainId: String, reviewId: String): Boolean {
-        val reply = requestJson("/v1/brains/${encodePath(brainId)}/resume/file-review", "POST",
-            JSONObject().put("reviewId", reviewId), true, readTimeoutMs = 125_000, activeRequests = activeSavedFileReviews)
+    fun requestSavedTurnStudioReview(brainId: String, review: SavedTurnInspection.StudioReview): Boolean {
+        val route = if (review.isConnection) "connection-review" else "file-review"
+        val expected = if (review.isConnection) "reconnected" else "approved"
+        val reply = requestJson("/v1/brains/${encodePath(brainId)}/resume/$route", "POST",
+            JSONObject().put("reviewId", review.id), true, readTimeoutMs = 125_000, activeRequests = activeSavedTurnReviews)
         requireSchema(reply)
         return when (reply.optString("status")) {
-            "approved" -> true
+            expected -> true
             "declined" -> false
-            else -> throw IOException("Studio did not confirm the saved-file review.")
+            else -> throw IOException("Studio did not confirm the saved-reply review.")
         }
     }
 
-    fun disconnectSavedFileReviews() { activeSavedFileReviews.forEach { it.disconnect() } }
+    fun disconnectSavedTurnReviews() { activeSavedTurnReviews.forEach { it.disconnect() } }
 
     fun resumeTurn(brainId: String, saved: SavedTurnResume, onFrame: (ChatFrame) -> Unit) {
         val body = JSONObject().put("turnId", saved.turnId).put("checkpointId", saved.checkpointId)
@@ -569,7 +582,11 @@ class OmniGatewayClient(
         val confirmedOwner = reply.optString("ownerId").takeIf { it.isNotEmpty() }
         val confirmedSubject = reply.optString("subjectId").takeIf { it.isNotEmpty() }
         val confirmedView = reply.optString("view").takeIf { it.isNotEmpty() }
-        require((confirmedView ?: "topology") == (view ?: "topology") && confirmedOwner == ownerId && confirmedSubject == subjectId) {
+        val confirmedModule = reply.optString("moduleId").takeIf { it.isNotEmpty() }
+        val confirmedRow = reply.optInt("row", -1).takeIf { it >= 0 }
+        val fencedRow = subjectId != null && (view == "connections" || view == "controls")
+        require((confirmedView ?: "topology") == (view ?: "topology") && confirmedOwner == ownerId && confirmedSubject == subjectId &&
+            ((!fencedRow && view != "rows") || confirmedModule == moduleId) && (!fencedRow || confirmedRow == row)) {
             "Studio returned a different Brain Map selection."
         }
         val records = reply.getJSONArray("records")
@@ -594,8 +611,8 @@ class OmniGatewayClient(
                 MobileBrainMapRecord(item.getString("id"), item.getString("kind"), item.getString("label"), item.getString("detail"),
                     item.optString("moduleId").takeIf { it.isNotEmpty() }, item.optString("targetId").takeIf { it.isNotEmpty() })
             }, if (reply.isNull("nextCursor")) null else reply.getString("nextCursor"),
-            confirmedView, reply.optString("moduleId").takeIf { it.isNotEmpty() },
-            reply.optInt("row", -1).takeIf { it >= 0 }, reply.optInt("moduleRows", -1).takeIf { it >= 0 }, confirmedOwner, confirmedSubject, graph)
+            confirmedView, confirmedModule, confirmedRow,
+            reply.optInt("moduleRows", -1).takeIf { it >= 0 }, confirmedOwner, confirmedSubject, graph)
     }
 
     private fun routerActivityPath(brainId: String, captureId: String?): String =

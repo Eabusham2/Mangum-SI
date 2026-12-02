@@ -575,3 +575,7 @@ def restore_cfc_activity(domain,records,reader,guard):
             _CFC_ACTIVITY_ORIGINS[domain][declaration.module_name]=_SavedState(
                 _KEY,declaration,value,activity_binding(value),digest)
         finally:promise.close()
+
+
+from .exact_prefix_reuse import register_native_pure_module as _register_pure_module
+_register_pure_module(globals())

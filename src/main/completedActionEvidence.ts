@@ -48,9 +48,9 @@ export interface CompletedActionEvidenceJob {
     /** Stamped only from the actual Main action context, never tool arguments. */
     chatTurnId?: string };
   routeComplete: boolean;
-  /** Separate capability training was not performed; only a checked v9
-   * consequence receipt authorizes this explicit terminal disposition. */
-  routeDisposition?: "unsupported-connected-mini";
+  /** Separate capability training was not performed. The exact consequence
+   * receipt is retained without representing a refused route as trained. */
+  routeDisposition?: "unsupported-connected-mini" | "forgetting-source-refused";
   receipt?: CompletedActionEvidenceReceipt;
   error?: string;
   /** Learning-only continuation of a retained native cursor, never an effect/grant. */
@@ -242,8 +242,10 @@ export function validateActionEvidenceJob(value: unknown, brainId?: string): Com
   }
   if (job.provenance.ultraTiming !== undefined) checkedUltraToolTiming(job.provenance.ultraTiming,
     { brainId: String(job.provenance.originBrainId), executionId: job.executionId });
-  if (job.routeDisposition !== undefined && (job.routeDisposition !== "unsupported-connected-mini" || job.routeComplete || !job.route ||
-      !job.receipt?.connectedMini)) throw new Error("Completed evidence has no exact Connected Mini route disposition.");
+  if (job.routeDisposition !== undefined && (job.routeComplete || !job.route || !job.receipt ||
+      (job.routeDisposition === "unsupported-connected-mini" ? !job.receipt.connectedMini :
+        job.routeDisposition !== "forgetting-source-refused" || !!job.receipt.connectedMini)))
+    throw new Error("Completed evidence has no exact route disposition.");
   if (job.state === "complete" && (!job.receipt || !job.routeComplete && !job.routeDisposition)) throw new Error("Completed evidence job lacks exact neural/route receipts.");
   return job;
 }

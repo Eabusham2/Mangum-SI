@@ -2469,6 +2469,9 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 "artifactPresent": True}} if mini_cuda_chat else {}),
             **({"miniSoloCudaChat": {"format": "omni-mini-solo-cuda-chat-candidate", "version": 1,
                 "artifactPresent": True}} if mini_solo_cuda_chat else {}),
+            **({"miniTrainingSpill": {"format": "omni-mini-training-spill-capability", "version": 1,
+                "artifactPresent": True, "overflowOnly": True, "authorization": "sealed-main-owner-placement"}}
+               if self.worker_role == "neural" and importlib.util.find_spec("omni_core.mini_training_spill") is not None else {}),
             "capabilities": {
                 "cpu": True,
                 "nativePackedKernels": {
@@ -2798,6 +2801,31 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         return raw_config
 
     def create(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
+        # Only the original Main-authenticated model/training placement may
+        # precede Mini config translation. Ordinary RAM-only Create retains
+        # its existing validation/acquisition order.
+        raw = params.get("config")
+        from omni_core.mini_native_architecture import is_mini_descriptor
+        selected = (is_mini_descriptor(params.get("nativeArchitecture")) and type(raw) is dict
+                    and type(raw.get("deviceResources")) is dict
+                    and raw["deviceResources"].get("allowStorageSpill") is True)
+        if not selected:
+            return self._create_owned(params, request_id)
+        brain_id = self._brain_id(params, required=True)
+        storage = self._storage(params, brain_id)
+        self._require_no_mini_connected_stage(storage)
+        lease, acquired = self._owner_lease(brain_id, storage)
+        from omni_core.mini_build_training_spill_authority import mini_build_training_spill_scope
+        try:
+            with mini_build_training_spill_scope(self, storage, request_id, lease, params):
+                return self._create_owned(params, request_id)
+        except BaseException as error:
+            if (acquired and brain_id not in self.brains
+                    and getattr(error, "mini_build_retirement_lease", None) is not lease):
+                self._release_owner_lease(brain_id)
+            raise
+
+    def _create_owned(self, params: Dict[str, Any], request_id: Optional[str]) -> Dict[str, Any]:
         brain_id = self._brain_id(params, required=False) or uuid.uuid4().hex
         storage = self._storage(params, brain_id)
         self._require_no_mini_connected_stage(storage)
@@ -3952,6 +3980,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         if direction not in {"up", "down"}:
             raise RpcFault(-32602, "params.direction must be up or down")
         brain = self._get(params)
+        from omni_core.unlearning_replay import FeedbackSourceExcluded
         try:
             return native_activity_call(brain, brain.feedback,
                 text,
@@ -3959,6 +3988,10 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                 trace_id=str(params.get("traceId", "")),
                 message_id=str(params.get("messageId", "")),
             )
+        except FeedbackSourceExcluded as error:
+            # The source guard runs before a feedback mutation; keep the
+            # selected worker and the visible retained reply untouched.
+            raise RpcFault(-32602, str(error)) from error
         except Exception as error:
             # STDP, optional cortical learning and working state may have
             # changed before a checkpoint write fails. Keep only the last
@@ -5734,6 +5767,7 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
                     outcome=str(params.get("outcome", "")),
                     source="host-tool-outcome",
                     event_id=str(params.get("eventId", "")),
+                    turn_id=str(params.get("chatTurnId", "")),
                     arguments=(
                         params.get("arguments")
                         if isinstance(params.get("arguments"), dict)
@@ -8489,6 +8523,12 @@ class Worker(WorkerLifecycle, WorkerMcpSampling, WorkerAppObservation, WorkerSpa
         from omni_core.unlearning_fence import SourceCleanupRequired
         try:
             from omni_core.unlearning_private import private_operation_request
+            if method == "mcp_sample":
+                # The enqueue, not this continuation RPC, issued the work.
+                # Narrow the whole dispatch before backend hooks activate.
+                with self._mcp_sampling_lock:
+                    sampling_policy = self._sampling_owned_record(params, backend_request=True).acceleration
+                acceleration = acceleration and sampling_policy
             with acceleration_scope(acceleration), private_operation_request(self, private_unlearning_token, method, params):
                 loaded = self.brains.get(str(params.get("brainId", "")))
                 if mounted and method not in {"load", "unload", "suspend_instance", "instance_status", "health", "list", "shutdown",

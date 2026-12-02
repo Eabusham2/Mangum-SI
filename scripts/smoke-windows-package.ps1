@@ -10,7 +10,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-if ($env:GITHUB_ACTIONS -ceq "true" -and -not $env:OMNI_MINI_CUDA_SIDECAR_STAGE) {
+$NativeSourceBuild = $env:OMNI_WINDOWS_ARM64_SOURCE_BUILD -ceq "1"
+if ($env:GITHUB_ACTIONS -ceq "true" -and -not $env:OMNI_MINI_CUDA_SIDECAR_STAGE -and -not ($NativeSourceBuild -and $env:OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE)) {
   throw "The Windows $Arch CI package needs its compiled Mini CUDA sidecar stage."
 }
 if ($env:OMNI_MINI_CUDA_SIDECAR_STAGE -and $ExpectedWorkerArch -cne "x64") {
@@ -44,7 +45,7 @@ if (($NativeCudaStage -or $NativeSignedQualification) -and -not $NativeCandidate
 $VerifiedSourceCommit = $null
 if ($NativeCandidate) {
   if ($Arch -ne "arm64" -or $ExpectedWorkerArch -ne "arm64" -or
-      $env:GITHUB_ACTIONS -ceq "true" -or $env:OMNI_RELEASE_COMMIT -or $env:OMNI_MINI_CUDA_SIDECAR_STAGE -or
+      (-not $NativeSourceBuild -and ($env:GITHUB_ACTIONS -ceq "true" -or $env:OMNI_RELEASE_COMMIT)) -or $env:OMNI_MINI_CUDA_SIDECAR_STAGE -or
       -not $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT -or $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT_SHA256 -cnotmatch '^[a-f0-9]{64}$') {
     throw "Native ARM64 qualification smoke requires the exact candidate receipt/SHA and a local ARM64 package."
   }
@@ -52,7 +53,13 @@ if ($NativeCandidate) {
     throw "Native ARM64 qualification smoke requires a Windows ARM64 host."
   }
   $CandidateReceipt = (Resolve-Path -LiteralPath $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT).Path
-  if ($NativeSignedQualification) {
+  if ($NativeSourceBuild) {
+    $VerifiedSourceCommit = (& node (Join-Path $PSScriptRoot "windows-arm64-source-build.cjs") | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $VerifiedSourceCommit -cnotmatch '^[a-f0-9]{40}$' -or
+        ($SourceCommit -and $SourceCommit -cne $VerifiedSourceCommit)) {
+      throw "Native ARM64 source package smoke requires the exact verified source commit."
+    }
+  } elseif ($NativeSignedQualification) {
     if (-not $ExpectedSigned) { throw "Set OMNI_EXPECT_SIGNED=1 for signed native ARM64 qualification smoke." }
     $VerifiedSourceCommit = (& node (Join-Path $PSScriptRoot "windows-arm64-signed-qualification.cjs") smoke | Out-String).Trim()
     if ($LASTEXITCODE -ne 0 -or $VerifiedSourceCommit -cnotmatch '^[a-f0-9]{40}$' -or
@@ -63,8 +70,11 @@ if ($NativeCandidate) {
     throw "Unsigned native ARM64 qualification does not accept a release commit or signing expectation."
   }
   if (-not $ReleaseRoot) {
-    $Folder = if ($NativeSignedQualification) { "desktop-native-arm64-signed-qualification" } else { "desktop-native-arm64-candidate" }
-    $ReleaseRoot = Join-Path (Split-Path -Parent $CandidateReceipt) $Folder
+    if ($NativeSourceBuild) { $ReleaseRoot = Join-Path $RepoRoot "release" }
+    else {
+      $Folder = if ($NativeSignedQualification) { "desktop-native-arm64-signed-qualification" } else { "desktop-native-arm64-candidate" }
+      $ReleaseRoot = Join-Path (Split-Path -Parent $CandidateReceipt) $Folder
+    }
   }
 } else {
   $ActualSourceCommit = (& git -C $RepoRoot rev-parse --verify "HEAD^{commit}" | Out-String).Trim().ToLowerInvariant()
@@ -104,7 +114,7 @@ function Get-OneArtifact {
     [Parameter(Mandatory = $true)]
     [string]$Extension
   )
-  $CandidateSuffix = if ($NativeCandidate -and -not $NativeSignedQualification) { "-native-candidate" } else { "" }
+  $CandidateSuffix = if ($NativeCandidate -and -not $NativeSourceBuild -and -not $NativeSignedQualification) { "-native-candidate" } else { "" }
   $Matches = @(
     Get-ChildItem -LiteralPath $ReleaseRoot -File |
       Where-Object {
@@ -468,10 +478,10 @@ try {
   if ($ExpectedSigned -and -not $FullySigned) {
     throw "Signing credentials were configured, but the Windows package is not fully signed."
   }
-  if ($NativeCandidate -and -not $NativeSignedQualification -and $FullySigned) {
+  if ($NativeCandidate -and -not $NativeSourceBuild -and -not $NativeSignedQualification -and $FullySigned) {
     throw "Unsigned native ARM64 qualification artifacts must remain unsigned."
   }
-  if ($NativeSignedQualification) {
+  if ($NativeSignedQualification -or ($NativeSourceBuild -and $FullySigned)) {
     $Signer = $SignatureRecords[0].signerThumbprint
     foreach ($Record in $SignatureRecords) {
       if (-not $Record.valid -or $Record.signerThumbprint -cne $Signer -or $Signer -notmatch '^[a-f0-9A-F]{40}$' -or
@@ -577,7 +587,23 @@ try {
   if ($NativeCandidate) {
     if (-not $DesktopShellLaunched) { throw "Native ARM64 package qualification requires its installed desktop shell smoke." }
     $PackageEvidence["cudaDeviceTested"] = $false
-    if ($NativeSignedQualification) {
+    if ($NativeSourceBuild) {
+      $CurrentSourceCommit = (& node (Join-Path $PSScriptRoot "windows-arm64-source-build.cjs") | Out-String).Trim()
+      if ($LASTEXITCODE -ne 0 -or $CurrentSourceCommit -cne $VerifiedSourceCommit) {
+        throw "Native ARM64 source changed before recording package smoke evidence."
+      }
+      $DependencyReceipt = Join-Path (Split-Path -Parent $CandidateReceipt) "dependency-qualification.json"
+      $DependencyLock = $env:OMNI_NATIVE_ARM64_DEPENDENCY_LOCK
+      $PackageEvidence["scope"] = "native-windows-arm64-source-package-smoke"
+      $PackageEvidence.zip["nativeWorker"] = $ZipNativeCandidate
+      $PackageEvidence.nsis["nativeWorker"] = $InstalledNativeCandidate
+      $PackageEvidence["nativeSourceBuild"] = @{
+        dependencyReceiptSha256 = (Get-FileHash -LiteralPath $DependencyReceipt -Algorithm SHA256).Hash.ToLowerInvariant()
+        runtimeWheelLockSha256 = (Get-FileHash -LiteralPath $DependencyLock -Algorithm SHA256).Hash.ToLowerInvariant()
+        dependencyReceipt = [System.IO.File]::ReadAllText($DependencyReceipt)
+        runtimeWheelLock = [System.IO.File]::ReadAllText($DependencyLock)
+      }
+    } elseif ($NativeSignedQualification) {
       $CurrentSignedCommit = (& node (Join-Path $PSScriptRoot "windows-arm64-signed-qualification.cjs") smoke | Out-String).Trim()
       if ($LASTEXITCODE -ne 0 -or $CurrentSignedCommit -cne $VerifiedSourceCommit) {
         throw "Signed native ARM64 qualification source changed before publishing local smoke evidence."

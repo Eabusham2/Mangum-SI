@@ -24,6 +24,7 @@ _EXECUTION_SOURCES = (
     "mini_native_host.py", "mini_native_host_checkpoint.py", "mini_native_kernel.py", "mini_native_linear.py",
     "mini_native_liquid.py", "mini_native_modalities.py", "mini_native_router.py", "mini_native_tables.py",
     "mini_paged_owner.py", "mini_paged_vector.py", "mini_parameter_diagnostics.py", "mini_projection_abi.py",
+    "mini_training_spill.py", "mini_build_training_spill_authority.py",
     "mini_projection_birth.py", "mini_router_learning.py",
     "mini_substrate.py", "mini_substrate_checkpoint.py", "kernels/mini_littlebit.cpp",
 )
@@ -338,20 +339,23 @@ def _read_mini_application_selection(engine, metadata, *, _primary_kv_data=False
     config = OmniConfig(**{**raw, "device_resource_settings": mini_cpu_resource_settings(raw.get("device_resource_settings"))})
     require_mini_working_memory_selection(config.working_memory_mode, config.extended_working_memory,
         memory_offload_bytes=config.memory_offload_bytes, context_offload_bytes=config.working_attention_scratch_budget_bytes,
-        device_resources=config.device_resource_settings, allow_primary_kv=_primary_kv_data)
+        device_resources=config.device_resource_settings, allow_primary_kv=_primary_kv_data,
+        allow_model_spill=_primary_kv_data)
     occupied = require_mini_generation_context(config, descriptor, origin, metadata)
     return config, source, generation, occupied
 
 
 def prepare_mini_application_restore(storage, metadata, *, runtime_config=None):
     from .mini_primary_kv_load_authority import adopt_selected_primary_kv, requests_primary_kv, require_primary_kv_request
+    from .mini_build_training_spill_authority import mini_build_training_spill_config_allowed
 
+    build_spill = mini_build_training_spill_config_allowed()
     saved_positive = requests_primary_kv(None, metadata["config"])
-    primary_kv = saved_positive or requests_primary_kv(runtime_config)
+    primary_kv = not build_spill and (saved_positive or requests_primary_kv(runtime_config))
     if primary_kv:
         require_primary_kv_request(storage, runtime_config)
     config, source, _generation, occupied = _read_mini_application_selection(
-        storage / "engine", metadata, _primary_kv_data=saved_positive)
+        storage / "engine", metadata, _primary_kv_data=saved_positive or build_spill)
     if runtime_config is not None:
         from .mini_projection_preferences import mini_cpu_runtime_config
         from .runtime_load_config import apply_runtime_load_config
@@ -365,4 +369,6 @@ def prepare_mini_application_restore(storage, metadata, *, runtime_config=None):
         config = replace(working, native_architecture=config.native_architecture)
     if primary_kv:
         adopt_selected_primary_kv(storage, metadata, config, runtime_config)
+    if build_spill and not mini_build_training_spill_config_allowed(config):
+        raise ValueError("Mini Build resume cannot inherit another geometry or an inference KV grant")
     return config, source

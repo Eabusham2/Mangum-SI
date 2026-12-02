@@ -18,6 +18,10 @@ class LiteralSpanScanLimit(RuntimeError):
     """The exact-span scan cannot prove eligibility inside its work budget."""
 
 
+class FeedbackSourceExcluded(RuntimeError):
+    """A feedback cue was refused before any learned-state update."""
+
+
 def literal_span_matcher(brain, fence, *, cancelled=None, require_complete=False):
     """Return a bounded check of persisted text against its exact span hashes."""
     if fence is None:
@@ -61,6 +65,51 @@ def literal_span_matcher(brain, fence, *, cancelled=None, require_complete=False
         return True
 
     return allows
+
+
+def admit_feedback_source(brain, text, cue, *, message_id, trace_id, cancelled=None):
+    """Apply forgetting to visible retained replies and their actual feedback cue."""
+    from .unlearning_fence import require_brain_source_fence, source_blocked
+
+    fence = require_brain_source_fence(brain)
+
+    def require_current():
+        if require_brain_source_fence(brain) != fence:
+            raise RuntimeError("Feedback source exclusions changed before the neural update was published")
+
+    if fence is None:
+        return require_current
+
+    def refused():
+        raise FeedbackSourceExcluded("Feedback cannot learn from an excluded or unverified source")
+
+    logical_ids = tuple(kind + ":" + identifier for kind, identifier in (("message", message_id), ("trace", trace_id)) if identifier)
+    reserve = getattr(getattr(brain, "resource_policy", None), "reserve_ram", None)
+    variants = (text,) if text == cue else (text, cue)
+    with reserve(4096 + 4 * max(map(len, variants)), "Feedback exact source text") if callable(reserve) else nullcontext():
+        digests = tuple(hashlib.sha256(value.encode("utf-8")).hexdigest() for value in variants)
+        if source_blocked(brain, logical_ids=logical_ids, hashes=digests):
+            refused()
+        allows = literal_span_matcher(brain, fence, cancelled=cancelled)
+        if allows is not None and any(not allows(value) for value in variants):
+            refused()
+
+    # Main supplies the displayed text. When its message has a native home,
+    # also bind the vote to the actual retained turn, not a caller's alias.
+    ledger = getattr(brain, "conversation", None)
+    if ledger is not None and message_id:
+        extent = ledger.connection.execute("SELECT length(CAST(payload_json AS BLOB)) FROM entries WHERE entry_key=?",
+            ("message:" + message_id,)).fetchone()
+        if extent is not None:
+            with reserve(65536 + 16 * extent[0], "Feedback exact native source") if callable(reserve) else nullcontext():
+                row = ledger.payload_by_id("message", message_id, learning=True)
+                if row is None or row.get("role") != "brain" or row.get("content") != text:
+                    refused()
+                turn = row.get("turn_id", row.get("turnId"))
+                if type(turn) is str and turn and source_blocked(brain, turn_ids=(turn,)):
+                    refused()
+    require_current()
+    return require_current
 
 
 def eligible_chat_replay_jobs(brain, candidates, *, ledger=None, cancelled=None):

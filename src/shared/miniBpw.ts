@@ -48,5 +48,5 @@ export function miniArchitectureLabel(preset: MiniBpwPreset | undefined, retaine
   if (isMiniBpwPreset(preset)) return `Mini · ${preset} BPW`;
   if (!Array.isArray(retainedPresets) || !retainedPresets.every(isMiniBpwPreset)) return "Mini";
   const known = MINI_BPW_PRESETS.filter(value => retainedPresets.includes(value));
-  return known.length > 1 ? `Mini · ${known.join(" / ")} BPW` : "Mini";
+  return known.length ? `Mini · ${known.join(" / ")} BPW` : "Mini";
 }

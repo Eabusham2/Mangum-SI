@@ -299,7 +299,7 @@ def _u32(allocator, values, device, purpose):
     return result
 def _bytes(allocator, raw, device, purpose):
     value = torch.frombuffer(bytearray(raw or b"\0"), dtype=torch.uint8)
-    return allocator.from_cpu(value, device=device, purpose=purpose)
+    return allocator.from_cpu(value, device=device, purpose=purpose, transfer_kind="packed")
 def _scale(allocator, value, device):
     if not math.isfinite(value) or abs(value) > torch.finfo(torch.float32).max:
         raise ValueError("Ultra MPS scale is not representable as finite float32")

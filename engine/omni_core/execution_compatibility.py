@@ -138,7 +138,10 @@ def capture_execution_compatibility(device):
     directory = Path(__file__).parent
     source_names = ("execution_compatibility.py", "model.py", "brain.py", "connected_regions.py", "cooperative_generation.py", "generation_cursor.py", "activity_clock.py", "working_activity.py", "working_attention_paging.py", "cold_kv_pair.py", "offload.py", "execution_rng.py",
         "packed_connections.py", "packed_native_kernel.py", "expert_activation.py", "parallel_experts.py", "image_contrastive.py", "generation_invocation.py", "generation_forward.py", "connected_recall_wave.py", "vsa.py", "ponder_frontier.py", "ponder_episode.py", "native_action_protocol.py", "best_work.py", "best_work_parallel.py", "best_work_round.py", "best_work_wave.py", "best_work_chat.py", "best_work_controls.py", "cached_whole_operation_native.py", "decoder_execution_native.py", "whole_path_execution.py", "live_sensory_conditioning.py", "cached_operation_layout.py", "cached_activity_snapshot.py", "cached_operation_snapshot.py", "reply_execution_planner.py", "best_work_frontier.py", "execution_state_codec.py", "execution_checkpoint.py", "kernels/weighted_ternary.cpp", "kernels/weighted_ternary.metal")
+    source_names += ("ultra_best_work_wave.py", "ultra_best_work_recall.py", "ultra_best_work_source.py",
+        "ultra_best_work_cohort.py", "ultra_activity_lifecycle.py", "connected_recall_binding.py")
     source_names += ("best_work_boundary.py", "best_work_ponder_control.py", "best_work_feedback.py", "best_work_synthesis.py",
+        "best_work_tool.py", "supplementary_capabilities.py", "paged_neuron_metadata.py",
         "chat_branch_steering.py", "chat_tool_observation.py",
         "fixed_kv_tail.py", "shared_kv_tail.py", "hot_kv_append.py", "best_work_prefix_cohorts.py", "native_token_sampling.py", "utf8_text_boundary.py", "ultra_device_sampling.py",
         "paged_recall_graph.py", "paged_recurrent_spreading.py", "recall_source_counts.py",
@@ -208,7 +211,7 @@ def capture_execution_compatibility(device):
         "basic_connected_factory.py", "basic_connected_plan.py", "basic_connected_load.py", "basic_connected_rng.py", "basic_connected_memory.py",
         "basic_connected_birth.py", "basic_connected_activity.py", "basic_connected_brain.py",
         "basic_connected_merge.py", "basic_connected_snapshot.py", "basic_connected_growth.py", "basic_connected_catalog.py",
-        "basic_preview.py", "basic_generation.py", "basic_action_calibration.py", "basic_action_retention.py", "basic_tool_learning.py",
+        "basic_preview.py", "basic_generation.py", "basic_best_work_reads.py", "basic_connected_best_work.py", "basic_action_calibration.py", "basic_action_retention.py", "basic_tool_learning.py",
         "basic_cortical_inspection.py", "basic_execution_state.py", "basic_sensory_learning.py", "basic_slow_learning.py", "basic_slow_subphase.py",
         "basic_brain_growth_layout.py", "basic_brain_growth.py", "basic_readiness.json",
         "basic_convolution_layout.py", "basic_convolution_kernel.py", "basic_convolutions.py", "basic_convolution_learning.py",

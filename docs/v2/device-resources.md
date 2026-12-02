@@ -101,6 +101,22 @@ choice rather than being silently enabled.
 
 ### Opt-in demand increases and the 90% lock
 
+Connected Mini keeps one shared allocation while sizing each retained region's
+weights and resident context from that region's actual shape. Uneven merges
+do not need a largest-region-sized allowance for every region. With approved
+spill drives, each region also keeps its own disk-backed K/V allowance.
+These live resource settings do not resize the brain or change its learned
+state. Saved selections that cannot fit remain intact until you adjust RCC.
+
+With **Allow storage spill**, Mini can also page cold learned streams and
+private training state. RCC accounts separately for the largest active owner,
+the current operator, resident controls, mapped parameters and gradients,
+rollback copies, and saved activations. A new Build and a saved or merged Mini
+use the same managed storage allocations; the saved checkpoint stays in its
+original brain folder. Context paging remains a separate working-memory choice.
+The complete learning calculation and publication boundary are retained. When
+the complete RAM path fits, it stays available without storage-backed training.
+
 Automatic increases retain the saved starting percentage and increase only the
 effective operating budget. Main measures the safe maximum, issues a real
 shared owner/device grant, and the runtime may increase only within that current
@@ -108,7 +124,7 @@ grant. A manual starting percentage with increases enabled participates in fair
 shared allocation; it does not reserve the entire machine against other brains.
 Known manual-context demands are rechecked against the same selected model and
 workspace, without rerunning a width/depth search. This recheck never re-enters
-Basic's resource-driven plain-ternary birth sizing. The developmental 90% lock
+Basic's material-derived plain-ternary birth geometry. The developmental 90% lock
 continues to target Standard and Ultra.
 
 RAM uses verified owner/family usage plus the next allocation. Each supported

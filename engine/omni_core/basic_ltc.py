@@ -958,3 +958,6 @@ def restore_ltc_activity(domain, records, reader, guard):
 
 __all__ = ["BasicLTCCell", "require_basic_ltc", "create_basic_ltc_view", "ltc_activity_data", "ltc_activity_records",
     "adopt_ltc_activity", "clear_ltc_activity", "restore_ltc_activity"]
+
+from .exact_prefix_reuse import register_native_pure_module as _register_pure_module
+_register_pure_module(globals())

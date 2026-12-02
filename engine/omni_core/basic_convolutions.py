@@ -860,3 +860,6 @@ class BasicConvolutionReadSource:
 __all__ = ["BASIC_CONVOLUTION_TYPES", "BasicPackedConv1d", "BasicPackedConv2d", "BasicPackedConv3d",
     "BasicPackedConvTranspose1d", "BasicPackedConvTranspose2d", "BasicPackedConvTranspose3d",
     "BasicConvolutionReadSource", "require_basic_convolution"]
+
+from .exact_prefix_reuse import register_native_pure_module as _register_pure_module
+_register_pure_module(globals())

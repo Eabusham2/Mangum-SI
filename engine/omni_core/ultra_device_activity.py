@@ -25,12 +25,19 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from .ultra_device_resources import UltraDeviceResources, _RefusedDeviceOutputs
 from .ultra_temporal import UltraTemporalPause
+from .ultra_activity_lifecycle import (ModeLease, AutogradLease, LOCK as _MODE_LOCK,
+    UltraActivityCleanupError, require_clean as _require_clean_modes, retain as _retain_modes,
+    retired as _retired_modes)
 
 
 _ACTIVE = ContextVar("omni_ultra_owned_device_activity", default=None)
 _MAX_LEAVES = 4096
 _MAX_HOST_VALUES = 65536
 _MAX_READBACK_BYTES = 65536
+
+
+class UltraCohortUnavailable(RuntimeError):
+    """A private cohort declined before executing the forbidden callback."""
 
 
 def _walk(value, *, depth=0, counter=None):
@@ -127,9 +134,13 @@ class UltraDeviceActivity(TorchDispatchMode):
         self.allocator, self.purpose = allocator, purpose
         self.thread, self._phase, self._token, self._factories = None, None, None, None
         self._autograd_threading = None
+        self._mode_leases, self._prior, self._callback_token = [], None, None
+        self._cohort = False
 
     def for_thread(self):
-        return type(self)(self.allocator, purpose=self.purpose)
+        result = type(self)(self.allocator, purpose=self.purpose)
+        result._cohort = self._cohort
+        return result
 
     def target(self, device=None):
         try:
@@ -138,28 +149,82 @@ class UltraDeviceActivity(TorchDispatchMode):
             raise UltraTemporalPause("Ultra activity has no qualified requested accelerator backend") from error
 
     def __enter__(self):
-        prior = _ACTIVE.get()
-        if self.thread is not None or prior is not None and (prior.allocator is not self.allocator or prior.thread == threading.get_ident()):
-            raise RuntimeError("Ultra device activity scopes must not alias/reenter across threads")
-        self.thread = threading.get_ident()
-        self._token = _ACTIVE.set(self)
-        # Native learning transactions deliberately hold their canonical
-        # RLocks on the caller thread. Native arithmetic stays on the device;
-        # only Python/autograd callback scheduling stays with that authority.
-        self._autograd_threading = torch.autograd.set_multithreading_enabled(False)
-        self._autograd_threading.__enter__()
-        self._factories = _Factories(self)
-        self._factories.__enter__()
-        super().__enter__()
-        return self
+        with _MODE_LOCK:
+            _require_clean_modes()
+            prior = _ACTIVE.get()
+            if self.thread is not None or prior is not None and (prior.allocator is not self.allocator or prior.thread == threading.get_ident()):
+                raise RuntimeError("Ultra device activity scopes must not alias/reenter across threads")
+            self.thread, self._prior = threading.get_ident(), prior
+            try:
+                self._token = _ACTIVE.set(self)
+                # Journal objects are delivered to this owner BEFORE their
+                # stock constructors/entries may change TLS or mode flags.
+                self._autograd_threading = AutogradLease()
+                self._factories = _Factories(self)
+                self._install_modes()
+                return self
+            except BaseException as operation:
+                self._retire_lifecycle(operation)
+                raise
+
+    def _install_modes(self):
+        self._autograd_threading.enter()
+        factory = ModeLease(self._factories, function=True)
+        self._mode_leases.append(factory)
+        factory.enter()
+        dispatch = ModeLease(self)
+        self._mode_leases.append(dispatch)
+        dispatch.enter()
+
+    def _pop_modes(self, boundary=0):
+        with _MODE_LOCK:
+            while len(self._mode_leases) > boundary:
+                self._mode_leases[-1].close()
+                self._mode_leases.pop()
+            if not boundary and self._autograd_threading is not None:
+                self._autograd_threading.close()
+
+    def _cleanup_failure(self, cleanup, operation=None):
+        failure = _retain_modes(self, cleanup, operation)
+        if isinstance(operation, (InterruptedError, KeyboardInterrupt)):
+            operation.cleanup_error = cleanup
+            operation.retirement_owner = self
+            raise operation from failure
+        raise failure from cleanup
+
+    def _retire_lifecycle(self, operation=None):
+        with _MODE_LOCK:
+            if self.thread is None: return
+            if self.thread != threading.get_ident():
+                self._cleanup_failure(RuntimeError("Ultra mode cleanup must run on its original TLS owner"), operation)
+            try:
+                self._pop_modes()
+                current = _ACTIVE.get()
+                if current is self or self._phase == "external-callback" and current is None:
+                    if self._token is not None: _ACTIVE.reset(self._token)
+                    else: _ACTIVE.set(self._prior)
+                elif current is not self._prior:
+                    raise RuntimeError("Ultra mode cleanup cannot replace a foreign activity context")
+                self.thread, self._token, self._prior = None, None, None
+                self._factories, self._autograd_threading = None, None
+                self._callback_token, self._phase = None, None
+                _retired_modes(self)
+            except BaseException as cleanup:
+                self._cleanup_failure(cleanup, operation)
+
+    def retry_cleanup(self):
+        """Retry only proven-own stock transitions on their original thread."""
+        self._retire_lifecycle()
+
+    def quarantine(self, error):
+        """A failed drain keeps this exact lane's native/TLS cleanup owner."""
+        if self.thread != threading.get_ident():
+            raise RuntimeError("Ultra cohort quarantine requires its original live TLS lane")
+        raise _retain_modes(self, error)
 
     def __exit__(self, kind, error, traceback):
-        try: return super().__exit__(kind, error, traceback)
-        finally:
-            self._factories.__exit__(kind, error, traceback)
-            self._autograd_threading.__exit__(kind, error, traceback)
-            _ACTIVE.reset(self._token)
-            self.thread, self._token, self._factories, self._autograd_threading = None, None, None, None
+        self._retire_lifecycle(error)
+        return False
 
     @contextmanager
     def _operation(self, phase):
@@ -174,12 +239,24 @@ class UltraDeviceActivity(TorchDispatchMode):
         # Dispatch/Function handlers are popped by Torch while executing their
         # bodies. Reinstall during resource callbacks so reentry is refused
         # BEFORE a callback can materialize an unowned accelerator allocation.
-        factories = _Factories(self)
-        factories.__enter__(); TorchDispatchMode.__enter__(self)
-        try: yield
+        boundary, operation = len(self._mode_leases), None
+        try:
+            with _MODE_LOCK:
+                factory = ModeLease(_Factories(self), function=True)
+                self._mode_leases.append(factory); factory.enter()
+                dispatch = ModeLease(self)
+                self._mode_leases.append(dispatch); dispatch.enter()
+            yield
+        except BaseException as error:
+            operation = error
+            raise
         finally:
-            TorchDispatchMode.__exit__(self, None, None, None)
-            factories.__exit__(None, None, None)
+            try: self._pop_modes(boundary)
+            except BaseException as cleanup:
+                # Torch has temporarily popped the outer handler. Never try
+                # to retire that outer TLS frame until its dispatcher restores
+                # it and the actual enclosing activity exits.
+                self._cleanup_failure(cleanup, operation)
 
     @contextmanager
     def external_callback(self):
@@ -190,23 +267,42 @@ class UltraDeviceActivity(TorchDispatchMode):
         The callback may enter a new explicitly owned native command; no
         outer execution gate is acquired or silently transferred here.
         """
+        if self._cohort:
+            raise UltraCohortUnavailable("a private Ultra cohort cannot pop native modes for an external callback")
         if (self.thread != threading.get_ident() or current_device_activity() is not self
-                or self._phase is not None or self.allocator._busy):
+                or self._phase is not None):
             raise RuntimeError("cannot suspend Ultra activity from an allocation/resource callback")
-        self._phase = "external-callback"
-        TorchDispatchMode.__exit__(self, None, None, None)
-        self._factories.__exit__(None, None, None)
-        self._autograd_threading.__exit__(None, None, None)
-        token = _ACTIVE.set(None)
-        try: yield
+        operation = None
+        try:
+            # Another lane's allocation completes before this transition;
+            # reentrant allocation/resource callbacks fail under the RLock.
+            # No allocator lock is held while the external callback runs.
+            with self.allocator.external_activity_transition(), _MODE_LOCK:
+                self._phase = "external-callback"
+                self._pop_modes()
+                self._callback_token = _ACTIVE.set(None)
+        except BaseException as error:
+            self._retire_lifecycle(error)
+            raise
+        try:
+            yield
+        except BaseException as error:
+            operation = error
+            raise
         finally:
-            _ACTIVE.reset(token)
-            # Keep the original context object's prior state. Replacing it
-            # here would accidentally adopt callback-local threading changes.
-            torch.autograd.set_multithreading_enabled(False)
-            self._factories.__enter__()
-            TorchDispatchMode.__enter__(self)
-            self._phase = None
+            try:
+                with self.allocator.external_activity_transition(), _MODE_LOCK:
+                    _require_clean_modes()
+                    if _ACTIVE.get() is not None:
+                        raise RuntimeError("Ultra callback returned with a foreign live activity owner")
+                    if self._callback_token is not None: _ACTIVE.reset(self._callback_token)
+                    else: _ACTIVE.set(self)
+                    self._callback_token = None
+                    self._install_modes()
+                    self._phase = None
+            except BaseException as error:
+                self._retire_lifecycle(operation or error)
+                raise
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         if self.thread != threading.get_ident():
@@ -269,9 +365,13 @@ class UltraDeviceActivity(TorchDispatchMode):
                 if requested is not None and requested.type == "cpu":
                     if sum(size for _key, size in fresh) > _MAX_READBACK_BYTES:
                         raise UltraTemporalPause("Ultra device readback requires its bounded CPU chunk window")
-                    return self._command(func, args, kwargs)
+                    result = self._command(func, args, kwargs)
+                    self._observe_transfer(func, args, kwargs, result)
+                    return result
                 if not fresh:
-                    return self._command(func, args, kwargs)
+                    result = self._command(func, args, kwargs)
+                    self._observe_transfer(func, args, kwargs, result)
+                    return result
                 box = []
                 fresh_keys = {key for key, _size in fresh}
                 def materialize(_device):
@@ -293,8 +393,19 @@ class UltraDeviceActivity(TorchDispatchMode):
                         actual_seen.add(key); result.append(value)
                     return tuple(result)
                 self.allocator._allocate_outputs(tuple(size for _key, size in fresh), target, self.purpose + ": " + str(func), materialize)
-                return box.pop()
+                result = box.pop()
+                self._observe_transfer(func, args, kwargs, result)
+                return result
             finally: metadata.release()
+
+    def _observe_transfer(self, func, args, kwargs, result):
+        # Completed materialized copies only. Owned factories account their
+        # explicit transfer once at the allocator boundary instead.
+        name = func._schema.name
+        source = args[1] if name == "aten::copy_" and len(args) > 1 else args[0] if name == "aten::_to_copy" and args else None
+        target = args[0] if name == "aten::copy_" and args else result
+        if type(source) is torch.Tensor and type(target) is torch.Tensor and source.device != target.device:
+            self.allocator.record_transfer(target.numel() * target.element_size(), kind="activation")
 
     def _command(self, func, args, kwargs):
         # Scalar reads/CPU transfers/in-place commands can grow backend pools
@@ -312,6 +423,83 @@ class UltraDeviceActivity(TorchDispatchMode):
 def current_device_activity(): return _ACTIVE.get()
 
 
+def ultra_cohort_eligible(brain):
+    """Recognize ONLY a prepared genuine MPS owner and its exact live modes."""
+    from .ultra_activity_lifecycle import require_runtime
+    from .ultra_app_activity import _adapter
+    from .exact_prefix_reuse import _modes_clear, _autocast_active, canonical_pure_type
+    from .execution_instrumentation import python_callbacks_clear
+    from .standard_metal_decode_boundary import _audit_delivery_clear
+    from .trusted_backend_extensions import ordinary_native_observers_qualified
+    _require_clean_modes()  # Retained cleanup is never a clean unsupported bid.
+    try:
+        require_runtime()
+        if (str(brain.device) not in ("mps", "mps:0") or _autocast_active()
+                or torch.autograd._profiler_enabled() or not ordinary_native_observers_qualified()
+                or not python_callbacks_clear((), include_future_threads=True) or not _audit_delivery_clear()):
+            return False
+        adapter = _adapter(brain)
+        if adapter is None or str(adapter.allocator.native_target()) not in ("mps", "mps:0"):
+            return False
+        policy = brain.resource_policy
+        budget = policy.device_budget("mps", fresh=True)
+        grant = policy.shared_ledger.device_grant(policy.shared_resource_owner_id, "mps")
+        if (not budget or not grant or budget.get("backend") != "mps"
+                or budget.get("executionDevice") != "mps" or budget.get("enabled") is not True
+                or budget.get("capacityMeasured") is not True or budget.get("allocatorMeasurementVerified") is not True
+                or budget.get("deviceId") != grant["device_id"] or grant["memory_group_id"] != "ram:system"
+                or not grant["shared_with_ram"]):
+            return False
+        current = current_device_activity()
+        if current is None: return _modes_clear()
+        if (type(current) is not UltraDeviceActivity or current.allocator is not adapter.allocator
+                or current.thread != threading.get_ident() or current._phase is not None or current._cohort
+                or type(current._factories) is not _Factories or current._factories.activity is not current
+                or len(current._mode_leases) != 2
+                or not canonical_pure_type(UltraDeviceActivity, "__torch_dispatch__")
+                or not canonical_pure_type(_Factories, "__torch_function__")):
+            return False
+        from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
+        from torch.overrides import _get_current_function_mode_stack
+        dispatch, functions = _get_current_dispatch_mode_stack(), _get_current_function_mode_stack()
+        return (len(dispatch) == len(functions) == 1 and dispatch[0] is current
+            and functions[0] is current._factories)
+    except UltraActivityCleanupError:
+        raise
+    except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
+        return False
+
+
+@contextmanager
+def ultra_cohort_owner_scope(brain):
+    """Yield a lane factory only outside the original exact host mode scope.
+
+    The coordinator must order real entries, start no work before ALL enter,
+    drain every device lane, and reverse-order every exit. This helper does
+    not supply those barriers or qualify timing/equality by itself.
+    """
+    if not ultra_cohort_eligible(brain):
+        raise UltraCohortUnavailable("Ultra fixed cohort has no current genuine MPS owner/mode grant")
+    from contextlib import nullcontext
+    from .ultra_app_activity import _adapter
+    from .exact_prefix_reuse import _modes_clear
+    adapter, original = _adapter(brain), current_device_activity()
+    suspended = nullcontext() if original is None else original.external_callback()
+    with suspended:
+        if current_device_activity() is not None or not _modes_clear():
+            raise UltraCohortUnavailable("Ultra cohort cannot inherit an opaque owner mode stack")
+        def make_lane():
+            _require_clean_modes()
+            if current_device_activity() is not None:
+                raise UltraCohortUnavailable("Ultra cohort lane inherited another thread's activity scope")
+            scope = adapter.domain_activity()
+            if type(scope) is not UltraDeviceActivity or scope.allocator is not adapter.allocator or scope.thread is not None:
+                raise UltraCohortUnavailable("Ultra cohort requires an actual fresh same-owner lane scope")
+            scope._cohort = True
+            return scope
+        yield make_lane
+
+
 def require_device_activity(resources):
     current = current_device_activity()
     resolver = getattr(resources, "device_allocator", None)
@@ -320,7 +508,8 @@ def require_device_activity(resources):
     return current
 
 
-__all__ = ["UltraDeviceActivity", "current_device_activity", "require_device_activity"]
+__all__ = ["UltraDeviceActivity", "UltraCohortUnavailable", "UltraActivityCleanupError",
+    "current_device_activity", "require_device_activity", "ultra_cohort_eligible", "ultra_cohort_owner_scope"]
 
 
 from .exact_prefix_reuse import _register_canonical_pure as _register_prefix_modes

@@ -8,7 +8,7 @@ in `main`; release jobs deliberately reject tags cut from another branch.
 
 | Platform | Architectures | Formats | Worker |
 | --- | --- | --- | --- |
-| Windows | x64, ARM64 shell | NSIS, ZIP | x64 on x64; x64-emulated on ARM64 |
+| Windows | x64, ARM64 | NSIS, ZIP | native |
 | macOS | Intel x64, Apple Silicon ARM64 | DMG, ZIP | native |
 | Linux | x64, ARM64 | AppImage, DEB, tar.gz | native |
 | Android | API 26+ | debug-signed APK, release unsigned APK | same desktop brain over the paired gateway |
@@ -61,52 +61,35 @@ records consumed by the final release verifier.
 The six desktop labels are listed in GitHub's current
 [hosted-runner reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
 Each job records its actual platform and architecture in its package evidence.
-Windows ARM64 uses a native Electron shell and the explicitly labeled x64
-worker through Windows 11 emulation. The pinned CPython 3.11.9, PyTorch, and
-PyInstaller all have official ARM64 builds; the **exact current lock** does not
-have a self-contained ARM64 equivalent. The November 27, 2026 index check found
-no compatible wheel for `pyarrow==22.0.0`, `numpy==2.2.6`,
-`ijson==3.4.0.post0`, or `imageio-ffmpeg==0.6.0`. The universal
-`soundfile==0.13.1` wheel does not bundle the required ARM64 libsndfile DLL.
+Windows ARM64 uses a native Electron shell, CPython worker, packed CPU/Vulkan
+libraries, and native RTX Spark CUDA sidecar by default. The ordinary Windows
+and stable workflows call `scripts/prepare-windows-arm64-runtime.py` in the
+same checked-out source job. `npm run package:win:arm64` selects this recipe
+automatically when no explicit sealed-worker qualification input is supplied.
 
-Newer official builds list ARM64 wheels for [NumPy 2.4.6](https://pypi.org/project/numpy/2.4.6/#files),
-[ijson 3.6.0](https://pypi.org/project/ijson/3.6.0/#files),
-[imageio-ffmpeg 0.8.2](https://pypi.org/project/imageio-ffmpeg/0.8.2/#files),
-and [SoundFile 0.14.0](https://pypi.org/project/soundfile/0.14.0/#files).
-These are candidates, not reviewed Omni pins. [PyArrow 26.0.1](https://pypi.org/project/pyarrow/26.0.1/#files)
-does not list a Windows ARM64 wheel either; the [upstream support issue](https://github.com/apache/arrow/issues/47195)
-tracks the gap. Wheel availability does not change the policy of excluding the
-FFmpeg executable shipped in the imageio-ffmpeg wheel.
+The recipe uses the exact upstream and build-tool wheel hashes in
+`engine/locks/windows-arm64-candidate-*.lock`: native PyTorch, NumPy 2.4.6,
+ijson 3.6.0, imageio-ffmpeg 0.8.2, and SoundFile 0.14.0 with ARM64 libsndfile.
+It builds PyArrow 26.0.1 from the pinned Apache source archive with native
+ARM64 MSVC, repairs the resulting wheel, and adds that wheel's actual SHA-256
+to the resolved runtime lock. A private native Python environment freezes
+the worker in a separate source snapshot; no x64 worker or DLL is substituted.
+The imageio-ffmpeg wheel's FFmpeg executable remains excluded from packages.
 
-To repeat the metadata check, run this with Python and the existing `packaging`
-library (it can run from any OS):
+Packaging rechecks the sealed worker/source inventories and ARM64 PE machine
+types in both ZIP and NSIS layouts, plus the separately compiled native CUDA
+and Vulkan files. Signing follows the normal Windows policy and does not
+modify the sealed worker. The package record includes the dependency receipt
+and resolved lock, which the final release verifier checks against the exact
+tagged sources. Device-specific CUDA admission, exactness, and timing remain
+runtime decisions rather than prerequisites for selecting the native worker.
 
-```sh
-python -B scripts/qualify-windows-worker-dependencies.py
-```
-
-It reads the default Windows lock and queries official PyPI/PyTorch metadata
-for that exact CPython version. It does not download or install wheels, change
-the lock, inspect binaries, or qualify a worker. Zero exit means the metadata
-queries succeeded, not that ARM64 is supported. To change the release target,
-review the full hash-locked ARM64 dependency closure, then build and smoke-test
-the installed native worker, including Arrow/Parquet and audio/video paths.
-The x64 Windows-on-Arm CUDA sidecar cannot be carried into an ARM64 worker;
-the native rollout would also have to qualify an equivalent acceleration route.
-
-The local [Windows ARM64 native qualification](v2/windows-arm64-native-qualification.md)
-lane can feed a sealed, health-checked native worker through the usual NSIS/ZIP
-packager, optionally with a separately staged native ARM64 RTX Spark sidecar.
-Its unsigned artifacts and smoke receipt are explicitly candidate-only;
-tags without a native approval still use the x64 worker and same-run x64 CUDA sidecar.
-An explicit local signing mode can prepare the canonical native package pair
-and commit-bound smoke receipt without altering the sealed worker.
-The final release verifier can also [verify a reviewed native ARM64 promotion offline](v2/windows-arm64-native-qualification.md#stable-verifier-handoff-offline-no-publication).
-It requires independently pinned evidence for the exact signed package pair,
-installed native codec path, and physical RTX Spark CUDA results. The stable
-workflow prefers an [independently reviewed bundle](v2/windows-arm64-native-qualification.md#optional-hosted-handoff)
-when it is registered for that exact tag and commit. A manual override
-requires its own explicit run ID and reviewed receipt digest.
+The separate [Windows ARM64 qualification and reviewed-bundle handoff](v2/windows-arm64-native-qualification.md)
+remains available. A registered, independently reviewed prebuilt bundle can
+replace the same-source native build for its exact tag and commit. Its stricter
+installed-codec and physical RTX Spark review requirements apply only to that
+optional intake route. Missing registration selects the native source recipe,
+not emulation; an explicitly selected invalid bundle still stops the release.
 
 The Intel macOS runtime remains on PyTorch 2.2.2, the last native Intel wheel.
 Transformers, Accelerate, Tokenizers, and the retired external-foundation loader
@@ -116,16 +99,18 @@ and checks the packaged worker's health response without neural training.
 
 Desktop worker packages use a reviewed CPython 3.11 patch and one target lock
 from `engine/locks`. Linux x64/ARM64 uses 3.11.16; macOS Intel/Apple Silicon
-and the Windows x64 worker (also used by the Windows ARM64 shell) use 3.11.9,
+and both Windows workers use 3.11.9,
 the final macOS/Windows 3.11 binary published in setup-python's manifest. The
 installer rejects a different patch release so the interpreter cannot drift.
 Every runtime dependency, applicable transitive dependency, platform helper,
 and PyInstaller is an exact version bound to the SHA-256 of one reviewed binary
-wheel; source distributions are disabled. `scripts/install-engine-lock.py`
+wheel; unpinned source distributions are disabled. Windows ARM64's one
+source-built PyArrow wheel is sealed by its recipe above. `scripts/install-engine-lock.py`
 validates each target-specific closure, selects the lock from the interpreter's
 actual OS and architecture, force-reinstalls only those hashed wheels, checks
-the installed versions, and runs `pip check`. Both engine build scripts call
-that installer before PyInstaller. `OMNI_SKIP_BUILD_DEPENDENCY_INSTALL=1` is
+the installed versions, and runs `pip check`. The ordinary engine build scripts
+call that installer before PyInstaller; the ARM64 snapshot build instead verifies
+its sealed native dependency receipt. `OMNI_SKIP_BUILD_DEPENDENCY_INSTALL=1` is
 safe only after the same lock was provisioned: skip mode still rejects Python
 versions or installed distributions that differ from it.
 
@@ -137,7 +122,7 @@ applies to both indexes.
 
 The packed CPU library is compiled for the selected Python process. On Windows,
 the builder discovers Visual Studio's C++ tools and initializes the matching
-target, including the x64 worker used by an ARM64 shell. A separate stdlib-only
+host and target, including native ARM64 for its source-build recipe. A separate stdlib-only
 process loads the built library, verifies its ABI and required exports, and exits
 before the library is adopted. The worker health check also verifies its packed
 library. These checks do not create a brain or run neural training.
@@ -149,8 +134,8 @@ Windows CI and stable-release jobs require
 worker lock. The synthetic WebM/Opus clip goes through a real fixture FFmpeg
 and Win32 subprocess pipes; the test checks the full decoded PCM and tail,
 exact codec reuse, deadline retirement, and refusal of incomplete input. A
-skipped case fails the gate. The ARM64 job uses its x64 Python worker under
-Windows emulation. This check uses no brain, renderer, or microphone and does
+skipped case fails the gate. The ARM64 job uses its native Python worker.
+This check uses no brain, renderer, or microphone and does
 not validate the packaged app or the provisioned production FFmpeg download.
 
 Optional physical acceptance, on a Windows machine with an existing
@@ -176,9 +161,9 @@ The normal Windows x64 and Linux x64/ARM64 CI and stable-release jobs build a
 small direct Mini CUDA library from the checked-in kernel using the [pinned
 NVIDIA CUDA 12.8 Update 1 compiler and runtime archives](https://developer.download.nvidia.com/compute/cuda/redist/redistrib_12.8.1.json).
 On Linux ARM64, the native Ubuntu runner uses NVIDIA's `linux-sbsa` archives.
-For Windows ARM64, a Windows x64 build job compiles the RTX Spark sidecar
-with NVIDIA CUDA 13.4.3. The ARM64 shell uses the existing emulated x64 worker,
-so the sidecar is also x64. RTX Spark needs a compatible NVIDIA Windows driver.
+For Windows ARM64, the same native ARM64 source job compiles the RTX Spark
+sidecar with the hash-pinned native NVIDIA CUDA 13.4.3 components.
+RTX Spark needs a compatible NVIDIA Windows driver.
 The CUDA Runtime is linked into that library. The installer keeps the original
 CPU Torch worker; it does not bundle CUDA Torch, the toolkit, or a GPU driver.
 The package carries the same sealed library and manifest in the frozen and
@@ -207,7 +192,7 @@ Packaging installs build-time shader inputs and compiles the Mini Vulkan
 bridge for the actual worker architecture. Smoke checks verify the exact
 compiled bridge and shader in both the packaged source and frozen worker.
 The Vulkan loader and GPU driver come from the host, not the installer.
-Windows ARM64 uses its x64 worker and requires a driver that can load Vulkan
+Windows ARM64 uses its native worker and requires a driver that can load Vulkan
 for that worker. A Vulkan implementation without a compatible compute queue
 and measurable physical memory remains CPU-only for Mini.
 

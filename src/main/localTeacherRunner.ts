@@ -33,10 +33,13 @@ export function localTeacherProbeFlags(help: string, kind: LocalTeacherRunnerKin
   const missingFlags = localTeacherRequiredFlags(kind).filter(flag => !new RegExp(`(?:^|[\\s,])${flag}(?=[\\s,=]|$)`, "m").test(help));
   if (kind === "llama-server" && process.platform !== "win32" && !/UNIX socket|socket paths|\.sock/.test(help)) missingFlags.push("documented-private-unix-socket-host");
   const supported = missingFlags.length === 0;
-  // Opt in only to the documented instrumentation switch on a structured
-  // runner. Console stdout is an attributed source and must stay literal.
+  // llama-completion reports diagnostics separately from its token stream.
+  // llama-cli can put timings into its attributed stdout; don't change the
+  // measurements it prints unless its own help says that display is Off.
   const structured = kind === "llama-server" && supported;
-  const omitInternalTimings = structured &&
+  const consoleTimingsHidden = kind === "llama-completion" || kind === "llama-cli" &&
+    /^[ \t]*--show-timings[ \t]*,[ \t]*--no-show-timings\s+whether to show timing information after each response \(default: false\)/im.test(help);
+  const omitInternalTimings = (structured || supported && consoleTimingsHidden) &&
     /^[ \t]*(?:--perf[ \t]*,[ \t]*)?--no-perf\s+whether to enable internal libllama performance timings\b/im.test(help);
   // A named flag alone is not enough: recognize llama.cpp's documented CPU
   // work-wait knob and its explicit non-polling value, not a batch-only flag.

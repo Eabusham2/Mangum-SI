@@ -121,7 +121,7 @@ async function pairedResume(f: Awaited<ReturnType<typeof fixture>>, consent: (re
   const gateway = new MobileGateway({ root: f.temporary, list: async () => [{ id: brainId, name: brain.name, updatedAt: time,
     preset: "whole-brain", runtime: "adaptive-core", concepts: 0, synapses: 0, activeMode: true, generation: 0 }], get: async () => brain }, {
     instanceStatus: async () => lifecycle, instanceResumePresentation: async () => null,
-    instanceInheritedResumePresentation: async () => presentation, ingestPaths: async () => []
+    instanceInheritedResumePresentation: async () => presentation, ingestPaths: async () => [], loadInstance: resume, unloadInstance: resume
   }, Object.assign(new EventEmitter(), { sendMobileTurn: resume, cancel: () => 0 }), () => false, undefined, resume,
   undefined, undefined, undefined, {
     prepare: f.files.prepare.bind(f.files), approve: f.files.approve.bind(f.files),
@@ -136,12 +136,61 @@ async function pairedResume(f: Awaited<ReturnType<typeof fixture>>, consent: (re
   const path = `${base}/v1/brains/${brainId}/resume`;
   const post = (url: string, body: unknown) => fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
   return { gateway, lifecycle, presentation, resume, inspect: () => fetch(path, { headers }),
+    controls: () => fetch(path.replace(/resume$/, "lifecycle"), { headers }),
+    reconnect: (reviewId: string, extra: Record<string, unknown> = {}) => post(`${path}/connection-review`, { reviewId, ...extra }),
     continue: () => post(path, { turnId: frontier.turnId, checkpointId: frontier.checkpointId, executionId }),
     request: (reviewId: string, extra: Record<string, unknown> = {}) => post(`${path}/file-review`, { reviewId, ...extra }) };
 }
 
+it("lets a paired paused reply request one exact Studio reconnect without naming the endpoint or replaying anything", async () => {
+  const f = await fixture();
+  await f.approve();
+  const client = await pairedResume(f, async () => false);
+  const record = { id: "mcp:connection:saved-app", kind: "remote-session" as const,
+    label: "private registered label /local/path", reason: "https://private.invalid/acct", permissionRequired: true };
+  const exact = { revision: "a".repeat(64), label: "Saved app", endpoint: "https://private.invalid/local-path" };
+  let duringStudioReview: () => void = () => {};
+  const approve = vi.fn(async () => { duringStudioReview(); return () => {}; });
+  const reconnect = vi.fn(async (_id: string, _server: string, _revision: string, guard: { assertCurrent(): Promise<void> }) => {
+    await guard.assertCurrent();
+    client.lifecycle.reconnect = [];
+    return true;
+  });
+  client.presentation.companionResuspensionSha256 = "b".repeat(64);
+  client.lifecycle.inheritedExecutions!.entries[0]!.status = "suspended";
+  client.lifecycle.reconnect = [record];
+  client.gateway.attachCompanionSavedConnectionReview?.({ inspect: async () => exact, consent: approve, reconnect });
+  try {
+    const response = await client.inspect();
+    expect(response.status).toBe(200);
+    const preview = await response.json() as { reconnectReview: { id: string } };
+    expect(preview).toEqual({ schemaVersion: 1, resume: null, reconnectReview: { id: expect.any(String) } });
+    const lifecycle = await (await client.controls()).text();
+    expect(lifecycle).not.toContain("private.invalid");
+    expect(lifecycle).not.toContain("/local/path");
+    expect((await client.continue()).status).toBe(409);
+    expect((await client.reconnect(preview.reconnectReview.id, { serverId: "injected" })).status).toBe(400);
+    const original = client.presentation.companionResuspensionSha256;
+    duringStudioReview = () => { client.presentation.companionResuspensionSha256 = "c".repeat(64); };
+    expect((await client.reconnect(preview.reconnectReview.id)).status).toBe(409);
+    expect(reconnect).not.toHaveBeenCalled();
+    client.presentation.companionResuspensionSha256 = original;
+    duringStudioReview = () => {};
+    client.lifecycle.reconnect = [{ ...record, id: "mcp:subscription:saved-app:unavailable" }];
+    expect((await client.inspect()).status).toBe(409);
+    client.lifecycle.reconnect = [record];
+    const currentPreview = await (await client.inspect()).json() as typeof preview;
+    expect(await (await client.reconnect(currentPreview.reconnectReview.id)).json()).toEqual({ schemaVersion: 1, status: "reconnected" });
+    expect(reconnect).toHaveBeenCalledWith(f.brainId, "saved-app", exact.revision, expect.any(Object));
+    expect(approve).toHaveBeenCalledTimes(2);
+    expect((await client.reconnect(currentPreview.reconnectReview.id)).status).toBe(409);
+    expect(client.resume).not.toHaveBeenCalled();
+    expect(await (await client.inspect()).json()).toMatchObject({ resume: { turnId: f.context.frontier.turnId } });
+  } finally { await client.gateway.stop(); }
+});
+
 describe("paired inherited task file review", () => {
-  it.skipIf(!process.env.OMNI_BROWSER_TEST_CHROME)("asks before requesting the host review and leaves Resume as a separate browser action", async () => {
+  it.skipIf(!process.env.OMNI_BROWSER_TEST_CHROME)("asks before requesting Studio reviews and leaves Resume as a separate browser action", async () => {
     const f = await fixture();
     const studio = vi.fn(async () => true);
     const client = await pairedResume(f, studio);
@@ -165,6 +214,16 @@ describe("paired inherited task file review", () => {
       await resume.click();
       await browserExpect(status).toHaveText("Studio approved the retained files. Choose Resume saved reply to continue.", { timeout: 2000 });
       expect(studio).toHaveBeenCalledTimes(1);
+      client.lifecycle.inheritedExecutions!.entries[0]!.status = "suspended";
+      client.presentation.companionResuspensionSha256 = "b".repeat(64);
+      client.lifecycle.reconnect = [{ id: "mcp:connection:fixture", kind: "remote-session", permissionRequired: true,
+        label: "Private fixture app", reason: "https://example.invalid/setup" }];
+      client.gateway.attachCompanionSavedConnectionReview({ inspect: async () => ({ revision: "c".repeat(64), label: "Private fixture app",
+        endpoint: "https://example.invalid/setup" }), consent: async () => () => {}, reconnect: async (_id, _server, _revision, guard) => {
+        await guard.assertCurrent(); client.lifecycle.reconnect = []; return true;
+      } });
+      await resume.click();
+      await browserExpect(status).toHaveText("Studio restored the app connection. Choose Resume saved reply to check the checkpoint again.", { timeout: 2000 });
       expect(client.resume).not.toHaveBeenCalled();
     } finally { await browser.close(); await client.gateway.stop(); }
   }, 10_000);

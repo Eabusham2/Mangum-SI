@@ -25,7 +25,7 @@ import type { MiniConnectedRccMeasurement, SavedMiniConnectedRuntimePlan } from 
 import { hasInvalidMiniProjectionPreferences, matchesMiniCudaCatalogHost, planMiniCudaChatDevice } from "./miniConnectedCudaChat";
 import { planNativeIntelMiniMetalChatDevice } from "./miniConnectedMetalChat";
 import { planMiniOptionalProjection } from "./miniOptionalProjection";
-import { planMiniVulkanProjection } from "./miniVulkanProjection";
+import { isMiniVulkanProjectionDevice, planMiniVulkanProjection } from "./miniVulkanProjection";
 import { miniRegionalProjectionMatchesDevice, prepareMiniRegionalProjectionPreferences, reviewMiniRegionalCudaProjectionCohort } from "./miniRegionalProjection";
 import { readSavedMiniRuntimeShape, type SavedMiniRuntimeShape } from "./savedRuntimeShape";
 import {
@@ -68,6 +68,8 @@ import { planDeviceResources, validateDeviceResourceSettings } from "./deviceRes
 import { demandAllocationIncrease } from "./demandAllocation";
 import { applyNewBrainBuildHeadroom } from "./newBrainBuildHeadroom";
 import { connectedMiniRuntimeRamAdmission, runtimeRamAdmission } from "./runtimeRamAdmission";
+import { miniDescriptorPagingCensus, miniTrainingGraphBytes, miniTrainingSpillPlan,
+  type MiniTrainingSpillPlan } from "./miniTrainingSpillPlan";
 import { retainedContextPools, checkpointPackedOwnerMinimum, checkpointNonpackedControls, contextCapacity, contextSnapshotBytes, contextColdSpillBytes,
   type RetainedContextPool, type RetainedContextMinimum } from "./retainedContextCapacity";
 import type { AuthorizedSpillStorageSnapshot, DeviceResourceSettings, DeviceResourceTopology } from "../shared/deviceResources";
@@ -504,6 +506,8 @@ export interface PlanWorkingMemoryInput {
   allowStorageSpill?: boolean;
   /** Main-measured solo Mini primary volume, only for the KV/snapshot census. */
   miniPrimaryKvSpill?: boolean;
+  /** Exact Main-owned owner census, only with the user's existing storage permission. */
+  miniTrainingSpill?: MiniTrainingSpillPlan;
   request: WorkingMemoryPlanRequest;
   resources: ResourceSnapshot;
   benchmark: StorageBenchmark;
@@ -577,7 +581,8 @@ function preserveReviewedMiniColdCapacity(plan: WorkingMemoryResourcePlan, ceili
   if (needed === ceiling) return plan;
   const disk = plan.diskSpace, requiredStoragePoolBytes = plan.resources.requiredStoragePoolBytes + ceiling - needed;
   const primaryColdBytes = minimumPrimarySpillBytes(storage, { selectedPoolBytes: plan.resources.sharedStoragePoolBytes,
-    primaryRequiredBytes: disk.modelBytes + disk.checkpointBytes + disk.futureGrowthBytes + disk.operationWriteBytes }, ceiling);
+    primaryRequiredBytes: disk.modelBytes + disk.checkpointBytes + disk.futureGrowthBytes + disk.operationWriteBytes },
+  ceiling + plan.offload.modelOffloadScratchBytes);
   const diskSpace = calculateDiskSpaceReport({
     measuredAt: disk.measuredAt, diskTotalBytes: disk.diskTotalBytes, diskFreeBytes: disk.diskFreeBytes,
     mandatoryReserveBytes: disk.mandatoryReserveBytes, components: { selectedDatasetBytes: disk.selectedDatasetBytes,
@@ -653,6 +658,7 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   };
   const modelBytes = safeWhole(input.modelBytes);
   const savedMini = input.savedMini;
+  const miniSpill = input.miniTrainingSpill;
   const runtimeMetadataReserveBytes = safeWhole(input.runtimeMetadataReserveBytes ?? 0);
   const admissionScope = input.admissionScope ?? "capacity";
   const allowStorageSpill = input.allowStorageSpill !== false;
@@ -776,7 +782,14 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   const actualManualCoreMinimum = request.mode === "manual" && maximumPackedOwnerBytes !== undefined && nonpackedControlBytes !== undefined
     ? ultraProfile?.minimumReadTileResidencyBytes ?? Math.max(8 * MIB, maximumPackedOwnerBytes + nonpackedControlBytes + (architectureProfile?.pythonOwnerMetadataReserveBytes ?? runtimeMetadataReserveBytes))
     : undefined;
-  const minimumLayerResidencyBytes = savedMini ? estimatedResidentModelBytes
+  const miniShare = request.systemRamMode === "manual" && typeof request.systemRamSharePercent === "number"
+    ? Math.round(request.systemRamSharePercent) : automaticSystemRamSharePercent(resources.totalMemoryBytes, benchmark.storageBytesPerSecond);
+  const miniBudget = input.effectiveSystemRamBudgetBytes ?? Math.floor(safeRamPoolBytes * miniShare / 100);
+  const miniOverflow = miniSpill !== undefined &&
+    BASE_RUNTIME_MEMORY_BYTES + estimatedResidentModelBytes + workspaceResidentBytes + miniSpill.residentTrainingRamBytes + miniSpill.maximumOperatorRamBytes > miniBudget;
+  const minimumLayerResidencyBytes = miniOverflow
+    ? Math.max(8 * MIB, miniSpill.workingRamBytes + miniSpill.maximumOperatorRamBytes + miniSpill.residentControlBytes + (nonpackedControlBytes ?? 0) + runtimeMetadataReserveBytes)
+    : savedMini ? estimatedResidentModelBytes
     : ultraProfile?.minimumReadTileResidencyBytes ?? actualManualCoreMinimum ?? (legacyProfile
     ? Math.max(
         8 * MIB,
@@ -884,7 +897,8 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   const baseGrowthHeadroomBytes = Math.max(2 * GIB, Math.ceil(modelBytes * 1.2),
     Math.ceil(requestedItemReserve * DISK_BYTES_PER_MEMORY_ITEM * 0.5));
   const plannedModelSpillBytes = Math.max(0, estimatedResidentModelBytes - plannedResidentModelBytes);
-  const plannedCoreScratchBytes = plannedModelSpillBytes > 0
+  const miniScratchBytes = miniOverflow ? safeWhole(miniSpill.modelStorageBytes + miniSpill.privateStorageBytes + miniSpill.activationStorageBytes) : 0;
+  const plannedCoreScratchBytes = miniOverflow ? miniScratchBytes : plannedModelSpillBytes > 0
     ? Math.max(64 * MIB, Math.ceil(plannedModelSpillBytes * 1.25) + 8 * MIB) : 0;
   const primaryPoolCapacityBytes = Math.max(0, resources.diskFreeBytes - diskReserveBytes);
   // Only locally authorized, physically distinct groups add placement capacity.
@@ -1022,7 +1036,7 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
     0,
     estimatedResidentModelBytes - residentModelBytes
   );
-  const modelOffloadScratchBytes = modelSpillBytes > 0
+  const modelOffloadScratchBytes = miniOverflow ? miniScratchBytes : modelSpillBytes > 0
     ? architectureProfile
       ? Math.max(64 * MIB, Math.ceil(modelSpillBytes * 1.25) + 8 * MIB)
       : Math.max(
@@ -1100,11 +1114,11 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
       trainingScratchBytes +
       futureGrowthHeadroomBytes
   );
-  const primaryMiniColdBytes = retainedMiniKv ? minimumPrimarySpillBytes(selectedDrives, {
+  const primaryMiniColdBytes = retainedMiniKv || miniOverflow ? minimumPrimarySpillBytes(selectedDrives, {
     selectedPoolBytes: boundedStoragePoolCapacity,
     primaryRequiredBytes: safeWhole(initialModelWriteBytes + checkpointWriteBytes + contextCheckpointReserveBytes +
       (admissionScope === "existing-runtime" ? 0 : futureGrowthHeadroomBytes + trainingScratchBytes))
-  }, contextOffloadBudgetBytes) : 0;
+  }, contextOffloadBudgetBytes + miniScratchBytes) : 0;
   const diskSpace = calculateDiskSpaceReport({
     diskTotalBytes: resources.diskTotalBytes,
     diskFreeBytes: resources.diskFreeBytes,
@@ -1115,12 +1129,12 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
       checkpointBytes: checkpointWriteBytes + contextCheckpointReserveBytes,
       maximumWorkingMemorySpillBytes:
         admissionScope === "existing-runtime" ? primaryMiniColdBytes :
-          memorySpillBytes + (retainedMiniKv ? primaryMiniColdBytes : primaryEphemeralBytes > 0 ? contextOffloadBudgetBytes : 0),
+          memorySpillBytes + (retainedMiniKv || miniOverflow ? primaryMiniColdBytes : primaryEphemeralBytes > 0 ? contextOffloadBudgetBytes : 0),
       futureGrowthBytes:
         admissionScope === "existing-runtime" ? 0 : futureGrowthHeadroomBytes,
       operationWriteBytes: admissionScope === "existing-runtime"
         ? 0
-        : (primaryEphemeralBytes > 0 ? modelOffloadScratchBytes : 0) + trainingScratchBytes
+        : (primaryEphemeralBytes > 0 && !miniOverflow ? modelOffloadScratchBytes : 0) + trainingScratchBytes
     }
   });
   const minimumStoragePoolBytes = safeWhole(input.minimumStoragePoolBytes ?? 0);
@@ -1172,16 +1186,21 @@ function planWorkingMemoryCandidate(input: PlanWorkingMemoryInput | UltraPolicyP
   const enforceContextFloor = input.enforceContextFloor !== false;
   const blockers: string[] = [];
   const warnings: string[] = [];
+  if (miniOverflow && BigInt(diskSpace.modelBytes) + BigInt(diskSpace.checkpointBytes) +
+      BigInt(diskSpace.futureGrowthBytes) + BigInt(diskSpace.operationWriteBytes) +
+      BigInt(miniScratchBytes) + BigInt(contextOffloadBudgetBytes) > BigInt(sharedStoragePoolBytes))
+    blockers.push("The existing Mini storage pool cannot cover the complete checkpoint and actual model/QAT overflow caps together.");
   if (basicBirth && !basicArchitecturePublicReady()) blockers.push(BASIC_ARCHITECTURE_BLOCKER);
   if (!Number.isSafeInteger(resources.totalMemoryBytes) || resources.totalMemoryBytes <= 0) {
     blockers.push("Physical RAM capacity measurement is unavailable. Retry measurement before selecting the RAM allocation.");
   }
-  if (!allowStorageSpill && (modelSpillBytes > 0 || memorySpillItems > 0 || !retainedMiniKv && selectedContextSpillBytes > 0))
+  if (!allowStorageSpill && ((!miniOverflow && modelSpillBytes > 0) || memorySpillItems > 0 || !retainedMiniKv && selectedContextSpillBytes > 0))
     blockers.push("Storage spill is off. Increase the RAM allocation or enable storage spill before loading this selection.");
   if (selectedDriveCapacity) {
     const ephemeralBytes = modelOffloadScratchBytes + contextOffloadBudgetBytes;
     if (ephemeralBytes > selectedDriveCapacity.currentlyAvailableBytes) blockers.push("Selected spill drives are temporarily occupied or have pending writes. The selected context is retained; free space or wait for those operations to finish.");
-    const largestFile = Math.max(retainedContextPageBytes, modelSpillBytes > 0 ? input.maximumNativeBufferBytes ?? architectureProfile?.maximumProjectionBytes ?? 0 : 0);
+    const largestFile = Math.max(retainedContextPageBytes, miniOverflow ? Math.ceil(miniSpill.maximumOwnerBytes / miniSpill.allocationUnitBytes) * miniSpill.allocationUnitBytes
+      : modelSpillBytes > 0 ? input.maximumNativeBufferBytes ?? architectureProfile?.maximumProjectionBytes ?? 0 : 0);
     if (largestFile > selectedDriveCapacity.largestSingleAllocationBytes) blockers.push("No selected drive can hold the largest native page. Increase one drive's allocation; several drives cannot split one mapped page.");
   }
   if (!manualSystemShareValid) {
@@ -1891,6 +1910,7 @@ export interface SavedMiniPrimaryKvReview {
   readonly coldPageBudgetBytes: number;
   readonly primaryStoragePoolBytes: number;
   readonly selectedStoragePolicySha256?: string;
+  readonly trainingSpill?: MiniTrainingSpillPlan;
 }
 
 const selectedMiniStoragePolicySha256 = (settings: DeviceResourceSettings) => createHash("sha256").update(canonicalBasicData({
@@ -1902,14 +1922,14 @@ const selectedMiniStoragePolicySha256 = (settings: DeviceResourceSettings) => cr
 
 function miniSelectedDriveFits(snapshot: AuthorizedSpillStorageSnapshot, checkpoint: number, pool: number, cold: number) {
   const capacity = authorizedSpillCapacity(snapshot, { selectedPoolBytes: pool, primaryRequiredBytes: checkpoint });
-  return Number.isSafeInteger(cold) && cold > 0 && BigInt(checkpoint) + BigInt(cold) <= BigInt(pool) && capacity.currentlyAvailableBytes >= cold;
+  return Number.isSafeInteger(cold) && cold >= 0 && BigInt(checkpoint) + BigInt(cold) <= BigInt(pool) && capacity.currentlyAvailableBytes >= cold;
 }
 
 const miniSelectedVolumeIdentity = (snapshot: AuthorizedSpillStorageSnapshot) => JSON.stringify(snapshot.groups
   .map(group => [group.physicalGroup, group.primaryVolume, group.allocationUnitBytes] as const).sort(([left], [right]) => left.localeCompare(right)));
 
 function miniBuildSelectedDriveFits(plan: WorkingMemoryResourcePlan, storage: AuthorizedSpillStorageSnapshot) {
-  const cold = plan.context.evidence.contextOffloadBudgetBytes ?? 0;
+  const cold = (plan.context.evidence.contextOffloadBudgetBytes ?? 0) + plan.offload.modelOffloadScratchBytes;
   return miniSelectedDriveFits(storage, Math.max(0, plan.resources.requiredStoragePoolBytes - cold), plan.resources.sharedStoragePoolBytes, cold);
 }
 
@@ -1929,6 +1949,21 @@ export class ResourcePlanner {
   private readonly savedMiniPrimaryKvPlans = new WeakMap<WorkingMemoryResourcePlan, SavedMiniPrimaryKvReview>();
   private readonly savedMiniStoragePlans = new WeakMap<WorkingMemoryResourcePlan, { settings: DeviceResourceSettings;
     physicalGroups: string; checkpointBytes: number; primaryColdBytes: number }>();
+  private readonly miniTrainingSpillPlans = new WeakMap<WorkingMemoryResourcePlan, MiniTrainingSpillPlan>();
+
+  /** Main-process selection only; copied report JSON never acquires this grant. */
+  requireMiniTrainingSpillPlan(plan: WorkingMemoryResourcePlan): MiniTrainingSpillPlan | undefined {
+    if (!plan.allowed) throw new Error("A blocked Mini review cannot authorize training spill.");
+    return this.miniTrainingSpillPlans.get(plan);
+  }
+
+  private selectedMiniTrainingSpill(plan: WorkingMemoryResourcePlan, estimate?: MiniTrainingSpillPlan): MiniTrainingSpillPlan | undefined {
+    // This private caller owns both the census and calculator result. Carry
+    // its exact selected scratch law instead of re-deriving a second RAM fit
+    // predicate that can drift from planWorkingMemoryCandidate.
+    return estimate && plan.offload.modelOffloadScratchBytes ===
+      estimate.modelStorageBytes + estimate.privateStorageBytes + estimate.activationStorageBytes ? estimate : undefined;
+  }
 
   /** Only the exact plan measured in this main process can issue device grants. */
   runtimeDeviceDeclarations(plan: RuntimeDevicePlanIdentity): readonly RuntimeDeviceDeclaration[] {
@@ -1944,8 +1979,13 @@ export class ResourcePlanner {
   /** Mini's canonical CPU payer uses the same Main RAM admission as other
    * runtimes. A transient projection preference is not a device declaration. */
   private issueMiniRamPlan<T extends WorkingMemoryResourcePlan>(plan: T, resources: ResourceSnapshot,
-    ram: DeviceResourceSettings["allocations"][number] | undefined, storage?: AuthorizedSpillStorageSnapshot): T {
-    if (!storage && (ram?.enabled !== true || !ram.autoIncrease)) return plan;
+    ram: DeviceResourceSettings["allocations"][number] | undefined, storage?: AuthorizedSpillStorageSnapshot,
+    trainingSpill?: MiniTrainingSpillPlan): T {
+    const selectedTraining = this.selectedMiniTrainingSpill(plan, trainingSpill);
+    if (!storage && (ram?.enabled !== true || !ram.autoIncrease)) {
+      if (selectedTraining) this.miniTrainingSpillPlans.set(plan, selectedTraining);
+      return plan;
+    }
     const { systemRamBudgetBytes, systemRamBaselineBudgetBytes, safeRamPoolBytes, systemRamPlannedDemandBytes } = plan.resources;
     const selected = planDeviceResources({ format: "omni-device-resource-topology", version: 1,
       measuredAt: plan.offload.benchmark.measuredAt, platform: process.platform, architecture: process.arch,
@@ -1975,6 +2015,7 @@ export class ResourcePlanner {
     const issued = { ...plan, deviceResources: selected, allowed: selected.fits,
       blockers: [...plan.blockers, ...selected.executionBlockers] };
     this.runtimeDevicePlans.set(issued, { signature: JSON.stringify(selected), declarations: [] });
+    if (selectedTraining) this.miniTrainingSpillPlans.set(issued, selectedTraining);
     return issued;
   }
 
@@ -2029,9 +2070,8 @@ export class ResourcePlanner {
     if (!request.brainId || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.brainId) ||
         !brainDirectory || resolve(brainDirectory) !== join(this.root, request.brainId) ||
         options.admissionScope !== "existing-runtime" || config?.architectureChoice !== "mini" ||
-        config.nativeArchitecture?.formatVersion !== 8 ||
-        !(request.mode === "extended" || request.mode === "manual" && config.workingMemoryMode === "extended")) {
-      throw new Error("Primary Mini KV review needs the exact saved solo Mini and an Extended selection.");
+        config.nativeArchitecture?.formatVersion !== 8 || config.deviceResources?.allowStorageSpill !== true) {
+      throw new Error("Mini spill review needs the exact saved solo Mini and its existing storage permission.");
     }
     const directory = join(brainDirectory, "engine");
     const before = await lstat(directory, { bigint: true });
@@ -2046,6 +2086,8 @@ export class ResourcePlanner {
     const priced = await this.planSavedMini(exactLoad ? { ...request, storagePoolMode: "manual",
       storagePoolBytes: String(config.storagePoolBytes) } : request, options, placement, storage);
     const plan = exactLoad ? { ...priced, resources: { ...priced.resources, storagePoolMode: config.storagePoolMode } } : priced;
+    const trainingSpill = this.miniTrainingSpillPlans.get(priced);
+    if (trainingSpill) this.miniTrainingSpillPlans.set(plan, trainingSpill);
     const devices = this.runtimeDevicePlans.get(priced);
     if (exactLoad && devices) this.runtimeDevicePlans.set(plan, devices);
     const after = await lstat(directory, { bigint: true });
@@ -2053,11 +2095,12 @@ export class ResourcePlanner {
         await realpath(directory) !== join(await realpath(this.root), request.brainId, "engine"))
       throw new Error("Primary Mini KV review lost its original engine volume.");
     const coldPageBudgetBytes = plan.context.evidence.contextOffloadBudgetBytes ?? 0;
-    if (plan.allowed && coldPageBudgetBytes > 0 && plan.savedMini && plan.nativeArchitecture?.formatVersion === 8) {
+    if (plan.allowed && plan.savedMini && plan.nativeArchitecture?.formatVersion === 8) {
       this.savedMiniPrimaryKvPlans.set(plan, Object.freeze({
         brainId: request.brainId, brainDirectory, filesystemDeviceId: placement.filesystemDeviceId, engineDirectoryInode: String(after.ino),
         selectedRootSha256: plan.savedMini.metadataSha256, nativeArchitectureSha256: plan.nativeArchitecture.sha256,
         contextTokens: plan.context.selectedTokens, coldPageBudgetBytes, primaryStoragePoolBytes: plan.resources.sharedStoragePoolBytes,
+        ...(trainingSpill ? { trainingSpill } : {}),
         ...(storage ? { selectedStoragePolicySha256: selectedMiniStoragePolicySha256(settings!) } : {})
       }));
       if (storage) this.savedMiniStoragePlans.set(plan, { settings: settings!,
@@ -2072,9 +2115,10 @@ export class ResourcePlanner {
   async requireSavedMiniPrimaryKvReview(plan: WorkingMemoryResourcePlan): Promise<SavedMiniPrimaryKvReview> {
     const review = this.savedMiniPrimaryKvPlans.get(plan);
     const storage = this.savedMiniStoragePlans.get(plan);
-    if (!review || !plan.allowed || plan.mode !== "extended" || plan.nativeArchitecture?.sha256 !== review.nativeArchitectureSha256 ||
+    const trainingBytes = review?.trainingSpill ? review.trainingSpill.modelStorageBytes + review.trainingSpill.privateStorageBytes + review.trainingSpill.activationStorageBytes : 0;
+    if (!review || !plan.allowed || review.coldPageBudgetBytes > 0 && plan.mode !== "extended" || plan.nativeArchitecture?.sha256 !== review.nativeArchitectureSha256 ||
         plan.context.selectedTokens !== review.contextTokens || plan.context.evidence.contextOffloadBudgetBytes !== review.coldPageBudgetBytes ||
-        !storage && plan.diskSpace.maximumWorkingMemorySpillBytes !== review.coldPageBudgetBytes ||
+        !storage && plan.diskSpace.maximumWorkingMemorySpillBytes !== review.coldPageBudgetBytes + trainingBytes ||
         plan.resources.sharedStoragePoolBytes !== review.primaryStoragePoolBytes)
       throw new Error("Primary Mini KV needs the unchanged original Main review.");
     if (storage) {
@@ -2082,7 +2126,8 @@ export class ResourcePlanner {
         throw new Error("Mini configured KV needs the unchanged original checkpoint estimate.");
       const current = await this.miniSelectedStorage(storage.settings, { brainId: review.brainId });
       if (storage.physicalGroups !== miniSelectedVolumeIdentity(current) ||
-          !miniSelectedDriveFits(current, storage.checkpointBytes, review.primaryStoragePoolBytes, review.coldPageBudgetBytes))
+          (review.coldPageBudgetBytes + trainingBytes > 0 &&
+            !miniSelectedDriveFits(current, storage.checkpointBytes, review.primaryStoragePoolBytes, review.coldPageBudgetBytes + trainingBytes)))
         throw new Error("Mini's selected spill volumes or remaining capacity changed before Load.");
     }
     const directory = join(review.brainDirectory, "engine");
@@ -2128,6 +2173,17 @@ export class ResourcePlanner {
     const proof = await review(brainDirectory, brainId, { executionDevice: "cpu", deviceResources,
       systemRamMode, systemRamSharePercent, storagePoolMode, storagePoolBytes },
     async target => {
+      // The saved-region scope has been validated by this point. Start the
+      // existing no-transfer discovery during preflight, not on the Chat wire
+      // that would necessarily miss the first cold observation. Neither the
+      // CPU fit nor Load waits on or takes authority from this observation.
+      const regional = deviceResources?.regionalExecution;
+      const device = regional?.enabled ? regional.routes[0]?.deviceId : undefined;
+      if (!options?.coldResourcePreview && !options?.resumeCheckpointId &&
+          (device === "mps:0" && process.platform === "darwin" && ["arm64", "x64"].includes(process.arch) ||
+           isMiniVulkanProjectionDevice(device) && (process.platform === "linux" || process.platform === "win32"))) {
+        this.observedMiniProjectionTopology(options?.signal);
+      }
       const primary = await this.measureMiniPrimaryVolume(target.engineDirectory, target.filesystemDeviceId);
       if (!deviceResources?.allowStorageSpill || !deviceResources.storageDirectories.length) return primary;
       const requireCurrent = () => this.miniSelectedStorage(deviceResources, { brainId });
@@ -2140,8 +2196,11 @@ export class ResourcePlanner {
       throw new Error("Saved Connected Mini context and working-memory geometry must match its selected native state.");
     }
     const disk = proof.rcc.diskSpace;
-    const cold = proof.kvPlacement?.regions.reduce((total, region) => total + BigInt(region.scratchBytes), 0n) ??
-      BigInt(disk.maximumWorkingMemorySpillBytes);
+    const cold = proof.kvPlacement || proof.trainingSpill
+      ? (proof.kvPlacement?.regions.reduce((total, region) => total + BigInt(region.scratchBytes), 0n) ?? 0n) +
+        (proof.trainingSpill ? BigInt(proof.trainingSpill.modelStorageBytes) + BigInt(proof.trainingSpill.privateStorageBytes) +
+          BigInt(proof.trainingSpill.activationStorageBytes) : 0n)
+      : BigInt(disk.maximumWorkingMemorySpillBytes);
     const operationBytes = [disk.modelBytes, disk.checkpointBytes,
       disk.futureGrowthBytes, disk.operationWriteBytes].reduce((sum, bytes) => sum + BigInt(bytes), 0n);
     if (!options?.coldResourcePreview && operationBytes + cold > BigInt(storagePoolBytes)) {
@@ -3230,7 +3289,7 @@ export class ResourcePlanner {
     const chosen = request.deviceResources === undefined ? undefined : validateDeviceResourceSettings(request.deviceResources);
     const ram = chosen?.allocations.find(entry => entry.deviceId === "ram:system");
     const configured = Boolean(chosen?.storageDirectories.length), selectionId = request.spillPoolSelectionId;
-    const selectedStorage = configured && selectionId && request.mode === "extended" && chosen?.allowStorageSpill
+    const selectedStorage = configured && selectionId && chosen?.allowStorageSpill
       ? await this.miniSelectedStorage(chosen, { selectionId }) : undefined;
     const primaryKv = request.mode === "extended" && chosen?.allowStorageSpill === true &&
       (!chosen.autoIncreaseStorage && !configured || selectedStorage !== undefined);
@@ -3248,8 +3307,14 @@ export class ResourcePlanner {
       modalityChannels: 24, imageSize: 16, audioSamples: 1024,
       videoFrames: 4, workingMemoryItems: items, workspaceLatents: Math.max(8, Math.floor(items / 4)),
       vocabSize: 261, maxSequenceLength: tokens, liquidSteps: 3, liquidMode: "cfc" }, hardwareTier, 7, profile);
+    let trainingSpill: MiniTrainingSpillPlan | undefined;
     for (let round = 0; ; round++) {
       const shape = descriptor.shape, controls = descriptor.constructorPlan.counts;
+      trainingSpill = chosen?.allowStorageSpill && (!configured || selectedStorage) ? miniTrainingSpillPlan(miniDescriptorPagingCensus(descriptor), {
+        graphBytes: miniTrainingGraphBytes(shape.maxSequenceLength, [{ width: shape.dModel, feedForward: shape.feedForward,
+          vocabSize: shape.vocabSize, workspaceSlots: shape.workspaceLatents }]),
+        allocationUnitBytes: Math.max(resources.diskBlockSizeBytes ?? 4096, ...(selectedStorage?.groups.map(group => group.allocationUnitBytes) ?? [])),
+        operatorSamples: shape.maxSequenceLength }) : undefined;
       result = planWorkingMemory({ request: cpuRequest, resources, benchmark, hardwareTier,
         modelBytes: descriptor.sizing.artifactPayloadBytes + controls.rootNonweightTensorBytes + controls.externalLiquidStateBytes,
         miniTrainingMasterBytes: descriptor.sizing.trainingMasterBytes, acceleratorAvailable: false,
@@ -3257,7 +3322,7 @@ export class ResourcePlanner {
         modelHiddenSize: dModel, modelLayers: layers, modelWorkspaceSlots: shape.workspaceLatents,
         // Only the future retained KV owner may place cold pages. Build,
         // checkpoints, learned items and weight masters keep their local paths.
-        allowStorageSpill: false, miniPrimaryKvSpill: primaryKv, spillStorage: selectedStorage, enforceContextFloor: options.enforceContextFloor });
+        allowStorageSpill: false, miniPrimaryKvSpill: primaryKv, miniTrainingSpill: trainingSpill, spillStorage: selectedStorage, enforceContextFloor: options.enforceContextFloor });
       items = Math.max(1, result.selectedItems);
       tokens = Math.max(8, result.context.selectedTokens);
       if ((items === shape.workingMemoryItems && tokens === shape.maxSequenceLength) || round === 3) break;
@@ -3279,7 +3344,7 @@ export class ResourcePlanner {
     if (descriptor.shape.workingMemoryItems !== result.selectedItems || descriptor.shape.maxSequenceLength !== result.context.selectedTokens) {
       blockers.push("The current Mini allocation does not select a stable native working-memory and context geometry.");
     }
-    return this.issueMiniRamPlan({ ...result, nativeArchitecture: descriptor, allowed: result.allowed && !blockers.length, blockers }, resources, ram, selectedStorage);
+    return this.issueMiniRamPlan({ ...result, nativeArchitecture: descriptor, allowed: result.allowed && !blockers.length, blockers }, resources, ram, selectedStorage, trainingSpill);
   }
 
   /** Recheck the frozen selection of a Main-owned Build before its first commit.
@@ -3298,17 +3363,22 @@ export class ResourcePlanner {
     const settings = config.deviceResources === undefined ? undefined : validateDeviceResourceSettings(config.deviceResources);
     const ram = settings?.allocations.find(entry => entry.deviceId === "ram:system"), declared = config.contextOffloadBudgetBytes ?? 0,
       logical = config.memoryOffloadBytes;
-    const primaryKv = declared > 0 || logical > 0;
+    const primaryKv = declared > 0;
     const configured = Boolean(settings?.storageDirectories.length);
     if (ram?.enabled === false || settings?.regionalExecution?.enabled ||
         hasInvalidMiniProjectionPreferences(settings) ||
-        configured && (!brainId || !primaryKv) || !Number.isSafeInteger(declared) || !Number.isSafeInteger(logical) || declared < 0 || logical < 0 ||
+        configured && (!brainId || settings?.allowStorageSpill !== true) || !Number.isSafeInteger(declared) || !Number.isSafeInteger(logical) || declared < 0 || logical < 0 ||
         (primaryKv && (config.workingMemoryMode !== "extended" || settings?.allowStorageSpill !== true || !configured && settings.autoIncreaseStorage ||
-          declared < 4096 || declared % 4096 !== 0 || logical < 1 || logical > declared)))
-      throw new Error("Pending Mini Build requires its reviewed CPU and retained-KV selection; no other spill is supported.");
+          declared < 4096 || declared % 4096 !== 0 || logical < 1)))
+      throw new Error("Pending Mini Build requires its reviewed CPU, independent model/training storage, and retained-KV selection.");
     const selectedStorage = configured ? await this.miniSelectedStorage(settings!, { brainId: brainId! }) : undefined;
     const systemRamMode = ram?.mode ?? config.systemRamMode;
     const resources = await this.resources(), benchmark = await this.benchmark();
+    const trainingSpill = settings?.allowStorageSpill ? miniTrainingSpillPlan(miniDescriptorPagingCensus(descriptor), {
+      graphBytes: miniTrainingGraphBytes(shape.maxSequenceLength, [{ width: shape.dModel, feedForward: shape.feedForward,
+        vocabSize: shape.vocabSize, workspaceSlots: shape.workspaceLatents }]),
+      allocationUnitBytes: Math.max(resources.diskBlockSizeBytes ?? 4096, ...(selectedStorage?.groups.map(group => group.allocationUnitBytes) ?? [])),
+      operatorSamples: shape.maxSequenceLength }) : undefined;
     const priced = planWorkingMemory({ request: {
       // Recheck the same chosen numbers, not today's Auto shape.
       mode: "manual", requestedItems: String(shape.workingMemoryItems), requestedContextTokens: String(shape.maxSequenceLength),
@@ -3321,14 +3391,14 @@ export class ResourcePlanner {
       autoIncreaseSystemRam: ram?.enabled === true && ram.autoIncrease,
       modelHiddenSize: shape.dModel, modelLayers: shape.layers, modelWorkspaceSlots: shape.workspaceLatents,
       fixedWorkingMemoryItems: shape.workingMemoryItems, modelContextLimitTokens: shape.maxSequenceLength,
-      allowStorageSpill: false, miniPrimaryKvSpill: primaryKv, spillStorage: selectedStorage, enforceContextFloor: true });
+      allowStorageSpill: false, miniPrimaryKvSpill: primaryKv, miniTrainingSpill: trainingSpill, spillStorage: selectedStorage, enforceContextFloor: true });
     const plan = primaryKv ? preserveReviewedMiniColdCapacity(priced, declared, selectedStorage) : priced;
     const storageFits = !selectedStorage || miniBuildSelectedDriveFits(plan, selectedStorage);
     const exact = plan.selectedItems === shape.workingMemoryItems && plan.context.selectedTokens === shape.maxSequenceLength &&
       plan.resources.sharedStoragePoolBytes === config.storagePoolBytes;
     const reviewed = applyNewBrainBuildHeadroom({ ...plan, nativeArchitecture: descriptor, allowed: plan.allowed && exact && storageFits,
       blockers: [...plan.blockers, ...(!exact || !storageFits ? ["Live resources do not admit the original Mini Build selection without resizing."] : [])] });
-    return this.issueMiniRamPlan(reviewed, resources, ram, selectedStorage);
+    return this.issueMiniRamPlan(reviewed, resources, ram, selectedStorage, trainingSpill);
   }
 
   private async planSavedMini(request: WorkingMemoryPlanRequest, options: ResourcePlannerOptions,
@@ -3369,13 +3439,19 @@ export class ResourcePlanner {
     if (ram?.enabled === false || settings?.regionalExecution?.enabled || hasInvalidMiniProjectionPreferences(settings) ||
         options.nativeComputeDevice !== undefined && !["cpu", "cpu:0"].includes(options.nativeComputeDevice))
       throw new Error("Saved Mini needs its CPU RAM allocation and at most one fixed compatible accelerator preference for Chat, without regional placement.");
-    const primaryMiniKv = primaryPlacement !== undefined && settings?.allowStorageSpill === true;
+    if (settings?.allowStorageSpill && !primaryPlacement) {
+      const directory = join(brainDirectory, "engine"), before = await lstat(directory, { bigint: true });
+      primaryPlacement = await this.measureMiniPrimaryVolume(directory, String(before.dev));
+      selectedStorage = settings.storageDirectories.length ? await this.miniSelectedStorage(settings, { brainId: request.brainId }) : undefined;
+    }
+    const modelStorageEnabled = primaryPlacement !== undefined && settings?.allowStorageSpill === true;
+    const primaryMiniKv = modelStorageEnabled && (request.mode === "extended" || request.mode === "manual" && config.workingMemoryMode === "extended");
     const declaredKvBytes = config.contextOffloadBudgetBytes ?? 0, declaredSpill = config.memoryOffloadBytes;
     if (request.spillPoolSelectionId !== undefined || options.spillStorage !== undefined || !!options.retainedContextPools?.length ||
-        !!settings?.storageDirectories.length && !selectedStorage || (declaredKvBytes > 0 || declaredSpill > 0) && !primaryMiniKv)
+        !!settings?.storageDirectories.length && !selectedStorage || declaredKvBytes > 0 && !primaryMiniKv || declaredSpill > 0 && !modelStorageEnabled)
       throw new Error("Saved Mini does not admit configured spill or external storage-backed runtime capacity.");
-    if (primaryPlacement && (!primaryMiniKv || !Number.isSafeInteger(declaredKvBytes) || declaredKvBytes < 0 ||
-        !Number.isSafeInteger(declaredSpill) || declaredSpill < 0 || declaredSpill > declaredKvBytes ||
+    if (primaryPlacement && (!modelStorageEnabled || !Number.isSafeInteger(declaredKvBytes) || declaredKvBytes < 0 ||
+        !Number.isSafeInteger(declaredSpill) || declaredSpill < 0 ||
         (declaredKvBytes > 0 && (config.workingMemoryMode !== "extended" || declaredKvBytes % 4096 !== 0 || declaredSpill === 0))))
       throw new Error("Primary Mini KV review requires its checked local storage preference and exact declared cold-page capacity.");
 
@@ -3409,16 +3485,26 @@ export class ResourcePlanner {
     const desktopFloor = Math.min(CONTEXT_FLOOR_TOKENS_BY_TIER[persisted.hardwareTier], shape.maxSequenceLength);
     const contextFloorFor = (tokens: number) =>
       tokens === facts.currentContextTokens ? Math.min(desktopFloor, tokens) : desktopFloor;
-    const priceContext = (tokens: number) => planWorkingMemory({ request: { mode: "auto", systemRamMode, systemRamSharePercent, storagePoolMode, storagePoolBytes },
+    let trainingEstimate: MiniTrainingSpillPlan | undefined;
+    const estimateForContext = (tokens: number) => modelStorageEnabled ? miniTrainingSpillPlan(facts.pagingCensus, {
+      graphBytes: miniTrainingGraphBytes(tokens, [{ width: shape.dModel, feedForward: shape.feedForward,
+        vocabSize: shape.vocabSize, workspaceSlots: shape.workspaceLatents }]),
+      allocationUnitBytes: Math.max(resources.diskBlockSizeBytes ?? 4096, ...(selectedStorage?.groups.map(group => group.allocationUnitBytes) ?? [])),
+      operatorSamples: tokens }) : undefined;
+    const priceContext = (tokens: number) => {
+      trainingEstimate = estimateForContext(tokens);
+      return planWorkingMemory({ request: { mode: "auto", systemRamMode, systemRamSharePercent, storagePoolMode, storagePoolBytes },
       resources, benchmark, hardwareTier: persisted.hardwareTier,
       modelBytes: facts.packedLearnedStateBytes + facts.hostNonweightPayloadBytes,
       savedMini: { contextTokens: tokens, contextFloorTokens: contextFloorFor(tokens), selectedRoleBytes: facts.selectedRoleBytes,
         trainingMasterBytes: facts.trainingMasterBytes },
-      allowStorageSpill: false, acceleratorAvailable: false, miniPrimaryKvSpill: primaryMiniKv, spillStorage: selectedStorage,
+      allowStorageSpill: false, acceleratorAvailable: false, miniPrimaryKvSpill: primaryMiniKv, miniTrainingSpill: trainingEstimate, spillStorage: selectedStorage,
+      maximumNativeBufferBytes: facts.pagingCensus.maximumOwnerBytes,
       autoIncreaseSystemRam: ram?.enabled === true && ram.autoIncrease,
       modelHiddenSize: shape.dModel, modelLayers: shape.layers, modelWorkspaceSlots: shape.workspaceLatents,
       fixedWorkingMemoryItems: shape.workingMemoryItems, nonpackedControlBytes: facts.hostNonweightPayloadBytes,
       minimumStoragePoolBytes: options.minimumStoragePoolBytes ?? config.storagePoolBytes, admissionScope: "existing-runtime" });
+    };
 
     const ramLimits = (plan: WorkingMemoryResourcePlan) => {
       const evidence = plan.context.evidence;
@@ -3459,8 +3545,8 @@ export class ResourcePlanner {
     if (primaryMiniKv) {
       if (selectedResidentBytes > plan.resources.systemRamBudgetBytes || resizing && selectedResidentBytes > plan.resources.currentOmniAvailableBytes)
         blockers.push("Mini needs RAM for its resident context, complete learned workspace, and training transfer reserve.");
-      if (plan.offload.modelSpillBytes !== 0 || plan.offload.pagedMemoryItems !== 0)
-        blockers.push("Primary Mini disk-backed context cannot page weights or learned working-memory items.");
+      if (plan.offload.pagedMemoryItems !== 0)
+        blockers.push("Mini disk-backed context cannot page learned working-memory items.");
       if (request.mode === "manual") {
         const required = plan.context.evidence.contextOffloadBudgetBytes ?? 0;
         if (required > declaredKvBytes) {
@@ -3471,18 +3557,20 @@ export class ResourcePlanner {
           // secretly changing the policy recorded by the user.
           const disk = plan.diskSpace;
           const primaryColdBytes = minimumPrimarySpillBytes(selectedStorage, { selectedPoolBytes: plan.resources.sharedStoragePoolBytes,
-            primaryRequiredBytes: disk.modelBytes + disk.checkpointBytes + disk.futureGrowthBytes + disk.operationWriteBytes }, declaredKvBytes);
+            primaryRequiredBytes: disk.modelBytes + disk.checkpointBytes + disk.futureGrowthBytes + disk.operationWriteBytes },
+          declaredKvBytes + plan.offload.modelOffloadScratchBytes);
           selectedDiskSpace = calculateDiskSpaceReport({ diskTotalBytes: disk.diskTotalBytes, diskFreeBytes: disk.diskFreeBytes,
             mandatoryReserveBytes: disk.mandatoryReserveBytes, components: { selectedDatasetBytes: disk.selectedDatasetBytes,
               modelBytes: disk.modelBytes, checkpointBytes: disk.checkpointBytes, maximumWorkingMemorySpillBytes: primaryColdBytes,
               futureGrowthBytes: disk.futureGrowthBytes, operationWriteBytes: disk.operationWriteBytes } });
-          if (selectedDiskSpace.paused || BigInt(disk.checkpointBytes) + BigInt(declaredKvBytes) > BigInt(plan.resources.sharedStoragePoolBytes))
+          if (selectedDiskSpace.paused || BigInt(disk.checkpointBytes) + BigInt(declaredKvBytes) +
+              BigInt(plan.offload.modelOffloadScratchBytes) > BigInt(plan.resources.sharedStoragePoolBytes))
             blockers.push("The reviewed Mini KV ceiling and complete snapshot no longer fit the selected primary storage pool.");
           selectedContext = { ...plan.context, evidence: { ...plan.context.evidence, contextOffloadBudgetBytes: declaredKvBytes } };
         }
       }
       if (selectedStorage && !miniSelectedDriveFits(selectedStorage, selectedDiskSpace.checkpointBytes, plan.resources.sharedStoragePoolBytes,
-          selectedContext.evidence.contextOffloadBudgetBytes ?? 0))
+          (selectedContext.evidence.contextOffloadBudgetBytes ?? 0) + plan.offload.modelOffloadScratchBytes))
         blockers.push("Mini needs a nonzero reviewed retained-KV budget that fits its current selected drives alongside the primary checkpoint.");
     }
     const resizeFloor = Math.max(desktopFloor, facts.minimumContextTokens);
@@ -3508,11 +3596,11 @@ export class ResourcePlanner {
       savedMini: { ...facts, payloadChecksumsVerified: true, neuralEngineVerified: false, contextResizable },
       warnings: [...plan.warnings,
         "Saved Mini context is an operational CPU selection; its born descriptor and learned working-memory geometry do not change.",
-        primaryMiniKv ? selectedStorage
-          ? "Only retained cold KV pages may use the selected spill drives. The complete checkpoint stays on the original primary volume; this review does not grant a disk lease."
-          : "This review prices only cold KV pages beside the full snapshot on the original primary volume; it does not grant a disk lease."
+        modelStorageEnabled ? selectedStorage
+          ? "Only overflowing native owner, QAT and selected cold-KV pages may use the selected spill drives. Complete checkpoints stay on the original primary volume; this review does not grant a disk lease."
+          : "This review prices overflowing native owner and QAT scratch beside the full snapshot on the original primary volume; it does not grant a disk lease."
           : "No runtime storage spill is granted.",
-        "Journal checksums and role bytes are verified; RAM/disk fit is a planning estimate, not a neural worker load, inference, or speed check."] }, resources, ram, selectedStorage);
+        "Journal checksums and role bytes are verified; RAM/disk fit is a planning estimate, not a neural worker load, inference, or speed check."] }, resources, ram, selectedStorage, trainingEstimate);
     if (admitted.allowed && !primaryMiniKv && !resizing && contextTokens === config.contextWindowTokens)
       this.savedSoloMiniProjectionPlans.set(admitted, persisted.sha256);
     return admitted;

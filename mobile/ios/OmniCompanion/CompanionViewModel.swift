@@ -67,8 +67,8 @@ final class CompanionViewModel: ObservableObject {
     @Published private(set) var status = "Pair this device to the same persistent brain in Studio."
     @Published private(set) var isChatting = false
     @Published private(set) var isCheckingResume = false
-    @Published private(set) var resumeFileReview: SavedTurnFileReview?
-    @Published private(set) var resumeFileReviewNotice: String?
+    @Published private(set) var resumeStudioReview: SavedTurnStudioReview?
+    @Published private(set) var resumeReviewNotice: String?
     private var resumeReviewTask: Task<Void, Never>?
     @Published private(set) var bestWork: BestWorkProgress?
     @Published var bestWorkTarget = -1
@@ -426,8 +426,8 @@ final class CompanionViewModel: ObservableObject {
         guard !isChatting, !isLearning, !isCheckingResume, let client, let brain = selectedBrain,
               brain.readiness == "ready" else { return }
         voiceConversation.stop()
-        resumeFileReview = nil
-        resumeFileReviewNotice = nil
+        resumeStudioReview = nil
+        resumeReviewNotice = nil
         let revision = sessionRevision
         isCheckingResume = true
         resumeReviewTask = Task {
@@ -438,40 +438,45 @@ final class CompanionViewModel: ObservableObject {
                 switch saved {
                 case .none: showResumeReviewNotice("No detached saved reply is ready to resume.")
                 case .ready(let turn): startChat("", resuming: turn)
-                case .fileReview(let review): resumeFileReview = review
+                case .studioReview(let review): resumeStudioReview = review
                 }
             } catch {
                 if !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id {
                     handle(error)
-                    if isPaired { resumeFileReviewNotice = status }
+                    if isPaired { resumeReviewNotice = status }
                 }
             }
         }
     }
 
-    func dismissResumeFileReview() {
-        resumeFileReview = nil
+    func dismissResumeStudioReview() {
+        resumeStudioReview = nil
         showResumeReviewNotice("The saved reply is still paused.")
     }
 
-    func requestResumeFileReview(_ review: SavedTurnFileReview) {
-        guard resumeFileReview == review, !isCheckingResume, !isChatting, !isLearning,
+    func requestResumeStudioReview(_ review: SavedTurnStudioReview) {
+        guard resumeStudioReview == review, !isCheckingResume, !isChatting, !isLearning,
               let client, let brain = selectedBrain else { return }
-        resumeFileReview = nil
+        resumeStudioReview = nil
         isCheckingResume = true
-        showResumeReviewNotice("Waiting for the retained-file review in Studio…")
+        showResumeReviewNotice(review.isConnection ? "Waiting for the app reconnection review in Studio…" : "Waiting for the retained-file review in Studio…")
         let revision = sessionRevision
         resumeReviewTask = Task {
             defer { if revision == sessionRevision && !Task.isCancelled { isCheckingResume = false; resumeReviewTask = nil } }
             do {
-                let approved = try await client.requestSavedTurnFileReview(brainID: brain.id, reviewID: review.id)
+                let approved = try await client.requestSavedTurnStudioReview(brainID: brain.id, review: review)
                 guard !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id else { return }
-                showResumeReviewNotice(approved ? "Studio approved the retained files. Choose Resume saved reply to continue."
-                    : "Studio did not approve the retained files. The saved reply is still paused.")
+                if review.isConnection {
+                    showResumeReviewNotice(approved ? "Studio restored the app connection. Choose Resume saved reply to check the checkpoint again."
+                        : "Studio did not reconnect the app. The saved reply is still paused.")
+                } else {
+                    showResumeReviewNotice(approved ? "Studio approved the retained files. Choose Resume saved reply to continue."
+                        : "Studio did not approve the retained files. The saved reply is still paused.")
+                }
             } catch {
                 if !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id {
                     handle(error)
-                    if isPaired { resumeFileReviewNotice = status }
+                    if isPaired { resumeReviewNotice = status }
                 }
             }
         }
@@ -480,13 +485,13 @@ final class CompanionViewModel: ObservableObject {
     private func resetResumeReview() {
         resumeReviewTask?.cancel()
         resumeReviewTask = nil
-        resumeFileReview = nil
-        resumeFileReviewNotice = nil
+        resumeStudioReview = nil
+        resumeReviewNotice = nil
         isCheckingResume = false
     }
 
     private func showResumeReviewNotice(_ message: String) {
-        resumeFileReviewNotice = message
+        resumeReviewNotice = message
         status = message
     }
 
@@ -1525,8 +1530,8 @@ final class CompanionViewModel: ObservableObject {
             status = "This brain is still completing its initial learning."
             return
         }
-        resumeFileReview = nil
-        resumeFileReviewNotice = nil
+        resumeStudioReview = nil
+        resumeReviewNotice = nil
         let turnID = resuming?.turnId ?? UUID().uuidString
         let attachmentIDs = resuming == nil && voiceTicket == nil ? draftTaskFiles.map(\.id) : []
         if voiceTicket == nil { voiceConversation.stop() }

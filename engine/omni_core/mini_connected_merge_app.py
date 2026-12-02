@@ -173,7 +173,7 @@ def stage_nested_mini_app_observations(destination, plan, parents, *, policy, ca
                 require_snapshot_source_fence(parent.brain_id, root, engine, policy=policy)
                 epoch = _epoch(root)
                 if parent.solo is not None:
-                    value = _require_quiet_controller(engine, root)
+                    value = _require_quiet_controller(engine, root, policy=policy, cancelled=cancelled)
                     if value is not None:
                         with _controller_image(engine, parent.brain_id, receipt, policy, cancelled) as source:
                             excluded |= _has_exclusion(source)

@@ -3,13 +3,15 @@ import { pathToFileURL } from "node:url";
 
 const windowsX64 = Object.freeze({ arch: "x64", runner: "windows-2022", node_arch: "x64",
   python_arch: "x64", worker_arch: "x64", package_script: "package:win" });
-const windowsEmulated = Object.freeze({ arch: "arm64", runner: "windows-11-arm", node_arch: "arm64",
-  python_arch: "x64", worker_arch: "x64", package_script: "package:win:arm64" });
+const windowsArm64 = Object.freeze({ arch: "arm64", runner: "windows-11-arm", node_arch: "arm64",
+  python_arch: "arm64", worker_arch: "arm64", package_script: "package:win:arm64" });
 
 const exactly = (pattern, value) => typeof value === "string" && pattern.exec(value)?.[0] === value;
 const validRun = value => exactly(/^[1-9][0-9]{0,15}$/u, value) && Number.isSafeInteger(Number(value));
 const validPin = value => exactly(/^[a-f0-9]{64}$/u, value);
-const emulated = () => ({ useNative: false, runId: "", pin: "", windowsMatrix: { include: [windowsX64, windowsEmulated] } });
+// useNative selects the optional reviewed-artifact intake, not the worker ABI.
+// With no registered bundle, both packages are built natively from this source.
+const sourceBuild = () => ({ useNative: false, runId: "", pin: "", windowsMatrix: { include: [windowsX64, windowsArm64] } });
 const native = (runId, pin) => ({ useNative: true, runId, pin, windowsMatrix: { include: [windowsX64] } });
 
 export function stableWindowsReleaseMode(event, runId, pin, { tag, commit, registration = "" } = {}) {
@@ -18,7 +20,7 @@ export function stableWindowsReleaseMode(event, runId, pin, { tag, commit, regis
       throw new Error("Native ARM64 release requires a manual dispatch with a same-repository numeric run ID and independent lowercase approval SHA-256.");
     return native(runId, pin);
   }
-  if (registration === "") return emulated();
+  if (registration === "") return sourceBuild();
   const match = typeof registration === "string" &&
     /^(v[0-9]+\.[0-9]+\.[0-9]+):([a-f0-9]{40}):([1-9][0-9]{0,15}):([a-f0-9]{64})$/u.exec(registration);
   if (!match || match[0] !== registration || !validRun(match[3]))
@@ -26,7 +28,7 @@ export function stableWindowsReleaseMode(event, runId, pin, { tag, commit, regis
   if ((event !== "push" && event !== "workflow_dispatch") || !exactly(/^v[0-9]+\.[0-9]+\.[0-9]+$/u, tag) ||
       !exactly(/^[a-f0-9]{40}$/u, commit))
     throw new Error("Native ARM64 registration requires a verified stable tag and source commit.");
-  if (tag !== match[1]) return emulated();
+  if (tag !== match[1]) return sourceBuild();
   if (commit !== match[2]) throw new Error("Native ARM64 registration is not bound to this tag's exact verified commit.");
   return native(match[3], match[4]);
 }

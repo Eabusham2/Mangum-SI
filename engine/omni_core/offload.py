@@ -695,7 +695,13 @@ class ResourcePolicy:
         return self._allocate_spill_file(byte_count, operation, suffix, cancelled=cancelled, prefer_external=True)
 
     def allocate_spill_file(self, byte_count, operation, suffix, *, cancelled=None):
-        if self._retained_kv_drive_placement:
+        training = getattr(self, "_mini_training_spill_budget", None)
+        if training is not None:
+            current = getattr(self, "_mini_training_spill_require_current", None)
+            if not callable(current):
+                raise ValueError("Mini owner spill requires its original live Main allocation")
+            current()
+        if self._retained_kv_drive_placement and training is None:
             return None
         return self._allocate_spill_file(byte_count, operation, suffix, cancelled=cancelled)
 

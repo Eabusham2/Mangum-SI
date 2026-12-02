@@ -6,7 +6,7 @@ reviewed read-only graph and exact suspension contracts.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, ExitStack
 from threading import Lock
 
 import torch
@@ -48,6 +48,13 @@ class NativeForwardRequest:
         self.result = self.error = None
         self.running = self.done = self.taken = self.closed = False
         self._lock = Lock()
+        if hasattr(decoder, "_ultra_native_cortical_registry"):
+            from .ultra_best_work_source import retain_working_trial_source
+            # A ready frontier already owns this reader before the wave can
+            # fork/compare it. It survives run/take until actual consumption
+            # or explicit request retirement, without a native compute lease.
+            self._ultra_working_pin = retain_working_trial_source(decoder,
+                self.invocation.state_for(decoder).get("last_generation_ultra_activity"))
 
     @property
     def layer_loop(self):
@@ -69,14 +76,38 @@ class NativeForwardRequest:
                 raise RuntimeError("private forward cannot execute twice")
             self.running = True
         token = PRIVATE_OPERATION.set(True)
+        owned_recall_stack = None
         try:
             pager = self.decoder._working_pager()
             scope = pager.activate(stopped) if pager is not None else nullcontext()
+            recall_owner = nullcontext()
+            from .acceleration import acceleration_enabled
+            if (recall_wave is None and self.window.device.type == "mps" and acceleration_enabled()
+                    and hasattr(self.decoder, "_ultra_native_cortical_registry")):
+                from .connected_regions import ConnectedOmniDecoder
+                if type(self.decoder) is ConnectedOmniDecoder:
+                    from .connected_recall_wave import PreparedConnectedRecallWave
+                    owned_recall_stack = ExitStack()
+                    recall_wave = PreparedConnectedRecallWave(self.decoder, pager.resource_policy, cancelled=stopped)
+                    def close_owned_recall(wave=recall_wave):
+                        try: wave.close()
+                        except BaseException as error:
+                            error.recall_retirement_owner = wave
+                            raise
+                    # Publish retirement before native scope construction or
+                    # entry can fail. Close is metadata-only after its worker
+                    # has joined and retired its real source/readout owners.
+                    owned_recall_stack.callback(close_owned_recall)
+                    recall_owner = owned_recall_stack
             recall = recall_wave.worker(stopped) if recall_wave is not None else nullcontext()
             completion = _forward_completion(drain_before_release) if drain_before_release is not None else nullcontext()
+            native_activity = nullcontext()
+            if hasattr(self.decoder, "_ultra_native_cortical_registry"):
+                from .ultra_app_activity import native_module_activity_scope
+                native_activity = native_module_activity_scope(self.decoder)
             # A side stream must retire before leaving its actual private
             # recall, activity, and working-pager resource scopes.
-            with self.invocation.activate(), torch.no_grad(), native_parameter_read_only(), suppress_native_activity_observation(), scope, recall, layer_loop_scope(self.layer_loop), completion:
+            with self.invocation.activate(), torch.no_grad(), native_parameter_read_only(), suppress_native_activity_observation(), recall_owner, native_activity, scope, recall, layer_loop_scope(self.layer_loop), completion:
                 capture = self.__dict__.get("_native_staged_readout_capture")
                 if capture is not None:
                     from .staged_readout import bind_running_readout
@@ -89,8 +120,10 @@ class NativeForwardRequest:
                     raise RuntimeError("native decoder owner changed before its private forward")
                 from .standard_connected_runtime import connected_standard_routes
                 connected_standard = bool(connected_standard_routes(self.decoder))
+                direct = not (hasattr(self.decoder, "_ultra_native_cortical_registry")
+                    or "standard_regional" in self.decoder._modules or connected_standard)
                 if self.use_cache:
-                    if hasattr(self.decoder, "_ultra_native_cortical_registry") or "standard_regional" in self.decoder._modules or connected_standard:
+                    if not direct:
                         logits, cache = self.decoder._generation_step(self.window, self.cue, self.cache)
                     else:
                         logits, cache = self.decoder._generation_step_bounded(self.window, self.cue, self.cache)
@@ -99,7 +132,7 @@ class NativeForwardRequest:
                     # Keep the ordinary full-window admission wrapper. The
                     # private-operation scope suppresses Auto qualification,
                     # not the real forward's resource/capacity checks.
-                    if hasattr(self.decoder, "_ultra_native_cortical_registry") or "standard_regional" in self.decoder._modules or connected_standard:
+                    if not direct:
                         logits, state = self.decoder._isolated_generation_logits(self.window, self.cue)
                         cache = None
                     else:
@@ -107,6 +140,16 @@ class NativeForwardRequest:
                         logits, cache = output["logits"][:, -1], None
                         state = output["hidden"][:, -1].detach().clone()
                 self.result = (logits, cache, state)
+                if direct:
+                    # The direct bodies skip Auto wrappers, not Basic's
+                    # genuine foreground fast-weight readouts. Match the
+                    # ordinary shared-then-byte order exactly once on this
+                    # branch's state/window. Own the cache above first so a
+                    # failed epilogue still retires it in request.close().
+                    from .basic_shared_ttt import read_logits as shared_logits
+                    from .basic_ttt_memory import read_logits as memory_logits
+                    logits = memory_logits(self.decoder, self.window, shared_logits(self.decoder, state, logits))
+                    self.result = (logits, cache, state)
                 if stopped(): raise InterruptedError("private decoder wave stopped before delivery")
                 if self.decoder._generation_signature(self.cue) != self.signature:
                     raise RuntimeError("native decoder owner changed during its private forward")
@@ -116,6 +159,11 @@ class NativeForwardRequest:
         except BaseException as error:
             self.error = error
         finally:
+            if owned_recall_stack is not None:
+                try: owned_recall_stack.close()
+                except BaseException as cleanup:
+                    if self.error is None: self.error = cleanup
+                    else: self.error.cleanup_error = cleanup
             PRIVATE_OPERATION.reset(token)
             with self._lock:
                 self.running, self.done = False, True
@@ -138,21 +186,30 @@ class NativeForwardRequest:
             if vars(self).get("_pure_delta_preparation") is not None:
                 raise RuntimeError("pure preparation must join before closing its request")
             if self.closed: return
-            shared_lookup = vars(self).get("_native_standard_lookup_plan")
-            if shared_lookup is not None:
-                shared_lookup.close()
-                del self._native_standard_lookup_plan
-            if self.result is not None:
-                cache = self.result[1]
-                if cache is not None and cache is not self.cache: cache.close()
-                if hasattr(self.decoder, "_ultra_native_cortical_registry"):
-                    trial = getattr(self.result[2], "_ultra_cortical_trial", None)
-                    if trial is not None: trial.close()
-                if "standard_regional" in self.decoder._modules:
-                    trial = getattr(self.result[2], "_standard_regional_trial", None)
-                    if trial is not None: trial.close()
-            self.result = None
-            self.closed = True
+            try:
+                shared_lookup = vars(self).get("_native_standard_lookup_plan")
+                if shared_lookup is not None:
+                    shared_lookup.close()
+                    del self._native_standard_lookup_plan
+                if self.result is not None:
+                    cache = self.result[1]
+                    if cache is not None and cache is not self.cache: cache.close()
+                    if hasattr(self.decoder, "_ultra_native_cortical_registry"):
+                        trial = getattr(self.result[2], "_ultra_cortical_trial", None)
+                        if trial is not None: trial.close()
+                    if "standard_regional" in self.decoder._modules:
+                        trial = getattr(self.result[2], "_standard_regional_trial", None)
+                        if trial is not None: trial.close()
+                self.result = None
+                pin = vars(self).get("_ultra_working_pin")
+                if pin is not None:
+                    pin.close()
+                    self._ultra_working_pin = None
+                self.closed = True
+            except BaseException as error:
+                if vars(self).get("_ultra_working_pin") is not None:
+                    error.ultra_request_retirement_owner = self
+                raise
 
 
 _NATIVE_FORWARD_RUN = NativeForwardRequest.run

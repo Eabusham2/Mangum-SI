@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { DEFAULT_ACCELERATION_ENABLED } from "../shared/appSettings";
+import { APP_APPEARANCE_LAYOUTS, APP_APPEARANCE_MODES, APP_APPEARANCE_PALETTES, DEFAULT_ACCELERATION_ENABLED,
+  DEFAULT_BUSY_COMPOSER_ACTION, WORKSPACE_ARRANGEMENTS, type AppSettingsSnapshot } from "../shared/appSettings";
 import { newPluginAuthoringPackage, pluginToolId, type PluginCatalogEntry } from "../shared/plugins";
 import type { MobileGatewayDevice, ToolPermissionLevel } from "../shared/types";
 import type { BrainService } from "./brainService";
 import type { BrainSettingsBridge } from "./brainSettingsBridge";
 import type { AppSettingsStore } from "./appSettingsStore";
+import type { UserQuestionService } from "./userQuestions";
 import type { McpClientService } from "./mcpClient";
+import { isCompanionMcpLabel } from "./mcpRegistry";
 import { reviewedAgentFamilySettings, type MobileAgentFamilyChange, type MobileAgentFamilySource } from "./mobileBrainSettings";
 import { validateExternalAdviceConfiguration, type ExternalAdviceService } from "./externalAdviceService";
 import { MODEL_PROVIDERS, modelProvider } from "../shared/modelProviders";
@@ -36,7 +39,10 @@ export interface CompanionAccessHost {
   modelCredentials?: Pick<ExternalAdviceService, "credentialStatus" | "saveCredential" | "removeCredential">;
   modelConnections?: Pick<ExternalAdviceService, "globalSettings" | "configureGlobal">;
   googleWorkspace?: Pick<McpClientService, "inspectCompanionGoogleWorkspace" | "beginCompanionGoogleWorkspace">;
+  mcpConnectionNames?: Pick<McpClientService, "inspectCompanionConnectionNames" | "renameCompanionConnection" |
+    "inspectCompanionSavedConnection" | "reconnectCompanionSavedConnection">;
   interfaceSettings?: Pick<AppSettingsStore, "get" | "update">;
+  questionSettings?: Pick<UserQuestionService, "inspectCompanionPreferences" | "setPreferences">;
   agentFamily?: Pick<BrainSettingsBridge, "inspectCompanionAgentFamily" | "applyCompanionAgentFamily">;
   /** Main's trusted local Studio window. A pairing token is never an approval. */
   approve(review: { device: Pick<MobileGatewayDevice, "id" | "name">; detail: string }, signal: AbortSignal): Promise<boolean>;
@@ -50,6 +56,13 @@ export class CompanionAccessError extends Error {
 const invalid = () => new CompanionAccessError(400, "Send only the exact reviewed access selection.");
 const stale = () => new CompanionAccessError(409, "Studio access changed. Refresh and review the current settings.");
 const positiveRevision = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+const oneOf = <T extends string>(value: unknown, values: readonly T[]): value is T => values.some(choice => choice === value);
+const studioInterface = (saved: AppSettingsSnapshot) => ({ revision: saved.revision,
+  mode: saved.appearance.mode, palette: saved.appearance.palette, layout: saved.appearance.layout,
+  arrangement: saved.workspace.arrangement, notificationsEnabled: saved.workspace.notificationsEnabled,
+  busyComposerAction: saved.workspace.busyComposerAction ?? DEFAULT_BUSY_COMPOSER_ACTION });
+const studioInterfaceFields = { mode: "Color mode", palette: "Palette", layout: "Visual style", arrangement: "Workspace layout",
+  notificationsEnabled: "In-app notifications", busyComposerAction: "Composer button during replies" } as const;
 const object = (value: unknown, keys: string[]) => {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== keys.length ||
       keys.some(key => !Object.hasOwn(value, key))) throw invalid();
@@ -75,21 +88,26 @@ export class CompanionAccess {
   constructor(private readonly host: CompanionAccessHost) {}
 
   async inspect(brainId: string, selected?: MobileAgentFamilySource) {
-    const [policy, plugins, keys, connections, interfaceSettings] = await Promise.all([
+    const [policy, plugins, keys, connections, interfaceSettings, questionTimeout] = await Promise.all([
       this.host.brain.toolPermissionPresentation(brainId), this.host.plugins.list(),
       this.host.modelCredentials?.credentialStatus(true).catch(() => undefined),
       this.host.modelConnections?.globalSettings().catch(() => undefined),
-      this.host.interfaceSettings?.get().catch(() => undefined)
+      this.host.interfaceSettings?.get().catch(() => undefined),
+      this.host.questionSettings?.inspectCompanionPreferences(brainId).catch(() => undefined)
     ]);
     const agentFamily = selected?.id === brainId ? this.host.agentFamily?.inspectCompanionAgentFamily(selected) : undefined;
     const googleWorkspaceSignIn = this.host.googleWorkspace?.inspectCompanionGoogleWorkspace(brainId);
+    const mcpConnectionNames = this.host.mcpConnectionNames?.inspectCompanionConnectionNames(brainId);
     return { schemaVersion: 1, brainId, policyRevision: policy.revision, pluginDraftTemplate: draftTemplate(),
       permissions: policy.records.map(row => ({ toolId: row.toolId, label: shortText(row.label), level: row.level })),
       plugins: plugins.map(publicPlugin),
       ...(agentFamily ? { agentFamily: { ...agentFamily, canConfigure: true } } : {}),
       ...(googleWorkspaceSignIn ? { googleWorkspaceSignIn } : {}),
-      ...(interfaceSettings?.initialized ? { acceleration: { revision: interfaceSettings.revision,
-        enabled: interfaceSettings.accelerationEnabled ?? DEFAULT_ACCELERATION_ENABLED } } : {}),
+      ...(mcpConnectionNames?.servers.length ? { mcpConnectionNames } : {}),
+      ...(questionTimeout && positiveRevision(questionTimeout.timeoutSeconds) &&
+        questionTimeout.timeoutSeconds <= 8_640_000_000_000 && id.test(questionTimeout.revision) ? { questionTimeout } : {}),
+      ...(interfaceSettings?.initialized ? { studioInterface: studioInterface(interfaceSettings),
+        acceleration: { revision: interfaceSettings.revision, enabled: interfaceSettings.accelerationEnabled ?? DEFAULT_ACCELERATION_ENABLED } } : {}),
       ...(keys ? { modelCredentials: fixedKeyProviders.flatMap(provider => {
         const key = keys.find(row => row.provider === provider.id && row.endpoint === undefined);
         return key ? [{ provider: provider.id, label: provider.label, configured: key.configured, revision: key.revision,
@@ -153,7 +171,7 @@ export class CompanionAccess {
         : value.kind === "google-workspace-sign-in" ? this.prepareGoogleWorkspace(brain, value, assertCurrent, pairing)
         : value.kind === "model-credential" || value.kind === "model-credential-remove"
         ? await this.prepareModelCredential(value, assertCurrent, trustedCredentialTransport)
-        : await this.prepareChange(brainId, value, assertCurrent);
+        : await this.prepareChange(brainId, value, assertCurrent, signal);
       const detail = `Device: ${shortText(device.name)} (${device.id})\n${staged.scope === "installation" ? "Scope: entire Studio installation" : `Brain: ${shortText(brain.name)} (${brainId})`}\n\n${staged.detail}`;
       if (detail.length > MAX_DIALOG_DETAIL) {
         if (value.kind === "plugin-draft") throw draftNotReviewable();
@@ -285,8 +303,92 @@ export class CompanionAccess {
     } };
   }
 
-  private async prepareChange(brainId: string, value: Record<string, unknown>, assertCurrent: () => void): Promise<StagedChange> {
+  private async prepareChange(brainId: string, value: Record<string, unknown>, assertCurrent: () => void, signal: AbortSignal): Promise<StagedChange> {
     if (value.kind === "plugin-draft") return this.prepareDraft(value, assertCurrent);
+    if (value.kind === "studio-interface") {
+      const store = this.host.interfaceSettings;
+      if (!store) throw new CompanionAccessError(404, "Studio appearance and workspace settings are unavailable.");
+      const fields = Object.keys(studioInterfaceFields) as Array<keyof typeof studioInterfaceFields>;
+      const { revision, mode, palette, layout, arrangement, notificationsEnabled, busyComposerAction } =
+        object(value, ["kind", "revision", ...fields]);
+      if (!positiveRevision(revision) || !oneOf(mode, APP_APPEARANCE_MODES) || !oneOf(palette, APP_APPEARANCE_PALETTES) ||
+          !oneOf(layout, APP_APPEARANCE_LAYOUTS) || !oneOf(arrangement, WORKSPACE_ARRANGEMENTS) ||
+          typeof notificationsEnabled !== "boolean" || !oneOf(busyComposerAction, ["steer", "queue"] as const)) throw invalid();
+      const saved = await store.get(), before = studioInterface(saved);
+      const after = { mode, palette, layout, arrangement, notificationsEnabled, busyComposerAction };
+      const changed = fields.filter(key => before[key] !== after[key]);
+      if (!saved.initialized || saved.revision !== revision || !changed.length) throw stale();
+      const display = (setting: string | boolean) => typeof setting === "boolean" ? (setting ? "On" : "Off")
+        : setting.charAt(0).toUpperCase() + setting.slice(1);
+      return { scope: "installation", detail: "Update saved Studio appearance and workspace preferences:\n" +
+        changed.map(key => studioInterfaceFields[key] + ": " + display(before[key]) + " → " + display(after[key])).join("\n") +
+        "\nThese settings affect the Studio interface, not the companion or tool permissions.",
+        apply: async () => {
+          const result = studioInterface(await store.update({ requestId: randomUUID(), expectedRevision: revision, patch: {
+            appearance: { mode, palette, layout }, workspace: { arrangement, notificationsEnabled,
+              ...(before.busyComposerAction === busyComposerAction ? {} : { busyComposerAction }) }
+          } }, assertCurrent));
+          if (fields.some(key => result[key] !== after[key])) throw stale();
+        } };
+    }
+    if (value.kind === "question-timeout") {
+      const service = this.host.questionSettings;
+      if (!service) throw new CompanionAccessError(404, "Question timeout controls are unavailable.");
+      const { revision, timeoutEnabled, timeoutSeconds } = object(value, ["kind", "revision", "timeoutEnabled", "timeoutSeconds"]);
+      if (typeof revision !== "string" || !id.test(revision) || typeof timeoutEnabled !== "boolean" ||
+          !positiveRevision(timeoutSeconds) || Date.now() + timeoutSeconds * 1_000 > 8_640_000_000_000_000) throw invalid();
+      const before = await service.inspectCompanionPreferences(brainId);
+      if (before.revision !== revision || (before.timeoutEnabled === timeoutEnabled && before.timeoutSeconds === timeoutSeconds)) throw stale();
+      const onOff = (value: boolean) => value ? "On" : "Off";
+      return { scope: "brain", detail: "Update the timeout policy for ordinary questions:\n" +
+        "Timeout: " + onOff(before.timeoutEnabled) + " → " + onOff(timeoutEnabled) + "\n" +
+        "Wait: " + before.timeoutSeconds + " seconds → " + timeoutSeconds + " seconds\n" +
+        "Eligible pending questions may use the new policy. Explicit confirmations still require a response in Studio.",
+        apply: async () => {
+          const saved = await service.setPreferences({ brainId, timeoutEnabled, timeoutSeconds },
+            { expected: before, expectedRevision: revision, assertCurrent: async () => assertCurrent() });
+          if (saved.timeoutEnabled !== timeoutEnabled || saved.timeoutSeconds !== timeoutSeconds) throw stale();
+        } };
+    }
+    if (value.kind === "mcp-connection-rename") {
+      const service = this.host.mcpConnectionNames;
+      if (!service) throw new CompanionAccessError(404, "MCP display names are unavailable on this Studio host.");
+      const { serverId, revision, label } = object(value, ["kind", "serverId", "revision", "label"]);
+      if (typeof serverId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(serverId) ||
+          typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 || !isCompanionMcpLabel(label)) throw invalid();
+      const snapshot = service.inspectCompanionConnectionNames(brainId);
+      const target = snapshot.servers.find(server => server.id === serverId);
+      if (snapshot.revision !== revision || !target || target.label === label)
+        throw new CompanionAccessError(409, "MCP display names changed. Refresh and review the current connection.");
+      return { scope: target.scope === "all" ? "installation" : "brain",
+        detail: "Rename this configured MCP connection (display only):\n" +
+          reviewableJson({ id: target.id, currentName: target.label, newName: label }) +
+          "\nDoes not reconnect, change credentials, or grant tool access.",
+        apply: () => service.renameCompanionConnection(brainId, serverId, label, revision, assertCurrent) };
+    }
+    if (value.kind === "mcp-connection-reconnect") {
+      const service = this.host.mcpConnectionNames;
+      if (!service) throw new CompanionAccessError(404, "MCP reconnections are unavailable on this Studio host.");
+      const { serverId, revision } = object(value, ["kind", "serverId", "revision"]);
+      if (typeof serverId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/u.test(serverId) ||
+          typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) throw invalid();
+      const snapshot = service.inspectCompanionConnectionNames(brainId);
+      const target = snapshot.servers.find(server => server.id === serverId && server.canRequestReconnect);
+      const unavailable = () => new CompanionAccessError(409, "Reconnect this app in Studio if its connection changed or requires sign-in.");
+      if (!target || snapshot.revision !== revision) throw unavailable();
+      const review = await service.inspectCompanionSavedConnection(brainId, serverId).catch(() => undefined);
+      if (!review || review.label !== target.label || service.inspectCompanionConnectionNames(brainId).revision !== revision) throw unavailable();
+      return { scope: "brain", detail: "Reconnect this existing MCP app for the selected brain:\n" +
+        reviewableJson({ id: serverId, name: target.label, endpoint: review.endpoint }) +
+        "\nThis only opens the existing connection. It does not sign in, discover or run tools, restore subscriptions, or grant access.",
+        apply: async () => {
+          // The saved connection receipt already binds the full registry
+          // revision, credential identity, and runtime at every dispatch gate.
+          const reconnectSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+          if (!await service.reconnectCompanionSavedConnection(brainId, serverId, review.revision,
+            { signal: reconnectSignal, assertCurrent: async () => assertCurrent() })) throw unavailable();
+        } };
+    }
     if (value.kind === "acceleration") {
       const settings = this.host.interfaceSettings;
       if (!settings) throw new CompanionAccessError(404, "The Studio Acceleration setting is unavailable.");

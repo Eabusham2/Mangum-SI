@@ -118,19 +118,127 @@ def _source_job(ledger, book, descriptor, job, owner, root_sha, target, architec
         "sourcePayloadSha256": payload, "sourceRowSha256": chain}
 
 
+def _require_local_completion_witnesses(book, target, architecture, keys):
+    """Prove local negative receipts before minting inherited tombstones."""
+    from .mini_connected_replay_rekey import _job_id, _passive, _sha, _turn
+
+    if not keys:
+        return
+    if target.connection.execute("SELECT type FROM sqlite_schema WHERE name='mini_connected_conversation_sources'").fetchone() != ("table",):
+        raise ValueError("Connected Mini replay completion has no exact adopted conversation evidence")
+    found = set()
+    with closing(target.connection.execute("""SELECT original_id FROM mini_connected_conversation_sources
+            WHERE architecture_sha256=? AND parent_id=? AND kind='message' ORDER BY source_sequence""",
+            (architecture, book.owner))) as candidates:
+        for (identifier,) in candidates:
+            _check(book.cancelled)
+            with book.payload("message", identifier) as message:
+                if message is None or _passive(message):
+                    continue
+                role, turn, text = (message.get(field) for field in ("role", "turn_id", "content"))
+                if role not in ("human", "brain") or not _turn(turn) or type(text) is not str or not text:
+                    continue
+                digest = _sha(text)
+                key = _job_id(book.owner, turn if role == "human" else turn + ":self", digest)
+                if key not in keys:
+                    continue
+                if any(field in message for field in ("native_audio_input", "nativeAudioInput", "inputProvenance")):
+                    raise ValueError("Connected Mini replay completion needs its original local text evidence")
+                if not (book.was_accepted(message, turn, digest) if role == "human" else book.was_completed(message, turn)):
+                    continue
+                if key in found:
+                    raise ValueError("Connected Mini replay completion has ambiguous original local evidence")
+                found.add(key)
+    if found != keys:
+        raise ValueError("Connected Mini replay completion lost its exact adopted local evidence")
+
+
 def _replay_proof(value, training_steps):
     from .mini_connected_replay_rekey import _canonical
+    from .mini_connected_inherited_replay import checked_mini_replay_app_source
 
-    return {"trainingSteps": training_steps, "pending": len(value["pending"]) if value else 0,
-            "sha256": sha256(_canonical(value).encode()).hexdigest()}
+    pending = value["pending"] if value else ()
+    app_owners = sorted({source["sourceBrainId"] for job in pending
+                         if (source := checked_mini_replay_app_source(job)) is not None})
+    return {"trainingSteps": training_steps, "pending": len(pending),
+            "sha256": sha256(_canonical(value).encode()).hexdigest(),
+            **({"appSourceOwners": app_owners} if app_owners else {})}
 
 
-def stage_nested_mini_replay_queue(destination, plan, parents, expected_training_steps, *, policy, cancelled=None):
+def checked_solo_pending_replay(root):
+    """Retain the committed text cursor and pass count with the solo leaf."""
+    from .mini_connected_replay_afterimage import require_solo_replay_afterimage
+    from .mini_connected_replay_rekey import _request_jobs
+    from .online_replay import initial_replay_cursor, validate_replay_cursor
+
+    pending = root.get("pending_chat_slow_learning")
+    if type(pending) is not list:
+        raise ValueError("Mixed Mini Merge needs its original saved solo replay queue")
+    if not pending:
+        return None
+    owner = root["brain_id"]
+    queue = {**_idle_queue(owner, root["counters"]["training_steps"]), "pending": pending,
+             "completed": root.get("completed_chat_slow_learning", [])}
+    _request_jobs(owner, queue)
+    streak, patience = root.get("novelty_streak", 0), root["config"].get("growth_patience")
+    if type(streak) is not int or type(patience) is not int or not 0 <= streak < patience:
+        raise ValueError("Mixed Mini Merge solo replay lost its original growth frontier")
+    for job in pending:
+        cursor = validate_replay_cursor(job["replayCursor"])
+        progressed = cursor != initial_replay_cursor() or job["completedReplayPasses"] > 0
+        # Both consumers use replay_window with a one-token overlap. This
+        # position carries no hidden state, and the selected leaf already
+        # includes earlier committed windows. Never restart a started pass.
+        if (job["evidenceRole"] not in {"human", "brain", "mcp-app"}
+                or job["replayCursor"] != cursor or cursor["phase"] == "done"
+                or progressed and "lastProgressAt" not in job
+                or job["candidateCheckpoint"] != "last-atomic-neural-generation"):
+            raise ValueError("Mixed Mini Merge needs solo replay with an exact saved text frontier")
+        require_solo_replay_afterimage(root, job)
+    return queue
+
+
+def _require_replay_pinned_dialogue(ledger, descriptor, jobs, extent, policy, lifecycle_episodes, *, allow_new_inactive=False):
+    from .mini_connected_controller_state import capture_mini_connected_controller_state
+    from .mini_connected_replay_afterimage import PIN_STATE, inherited_replay_afterimage_reference
+    from .mini_connected_sources import _unique_json
+    from .recent_token_activity import RecentTokenActivity
+    from .tokenizer import ByteTokenizer
+
+    pins = [(job, ref) for job in jobs if (ref := inherited_replay_afterimage_reference(job, descriptor)) is not None]
+    if not pins:
+        return
+    selected = capture_mini_connected_controller_state(ledger.connection, ledger.brain_id, policy, extent)
+    if selected is None or type(lifecycle_episodes) is not dict:
+        raise ValueError("Connected Mini replay lost its complete selected lifecycle or afterimage dialogue")
+    data, activity = selected.row[3:5]
+    with policy.reserve_ram(_WINDOW + 12 * (len(data) + len(activity)), "Connected Mini replay pin dialogue proof"):
+        tokens = list(struct.unpack(f"<{len(data) // 2}H", data))
+        raw = json.loads(activity, object_pairs_hook=_unique_json)
+        fitted = RecentTokenActivity.from_state(raw, tokens, human_id=ByteTokenizer.human_id)
+        if fitted.metadata(tokens) != raw:
+            raise ValueError("Connected Mini replay pin needs exact selected dialogue metadata")
+        retained = {(span.get("lifecycleScope"), span["afterimageId"]) for span in fitted.spans}
+        for job, (scope, episode) in pins:
+            in_ring = (scope, episode) in retained
+            in_lifecycle = episode in lifecycle_episodes.get(scope, ())
+            if (in_ring and not in_lifecycle
+                    or in_lifecycle and not in_ring and job["evidenceRole"] != "brain"):
+                raise ValueError("Connected Mini replay pin has only one of its selected dialogue or lifecycle bindings")
+            if not in_ring and allow_new_inactive:
+                job[PIN_STATE] = "inactive"
+            if (job.get(PIN_STATE) == "inactive") == in_ring:
+                raise ValueError("Connected Mini replay pin activity differs from its exact selected lifecycle and dialogue")
+
+
+def stage_nested_mini_replay_queue(destination, plan, parents, expected_training_steps, *, policy, cancelled=None,
+                                  lifecycle_episodes=None):
     """Transfer only exact selected text work, with separate old group authority."""
     from .mini_connected_application import _STAGE
     from .mini_connected_application_state import _open_completed_turn_image
     from .mini_connected_inherited_replay import FIELD, checked_inherited_queue, inherited_job_id, require_inherited_replay_message, require_inherited_text_job
     from .mini_connected_layout import validate_mini_connected_architecture
+    from .mini_connected_replay_afterimage import PIN_STATE, require_solo_replay_afterimage
     from .mini_connected_replay_rekey import _Book, _canonical, _queue, _request_jobs
     from .mini_connected_sources import _MANIFEST
 
@@ -142,6 +250,7 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
     architecture = plan.architecture["sha256"]
     value = _idle_queue(target, expected_training_steps)
     streaks, completed = {}, {}
+    witnessed_local = False
     allowed = _allow_live_payload(plan, policy)
     next_db = Path(destination.connection.execute("PRAGMA database_list").fetchone()[2]).resolve(strict=True)
     if destination.path.resolve(strict=True) != next_db or destination.path.is_symlink() or destination.connection.in_transaction:
@@ -159,6 +268,58 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
             with super().payload(kind, identifier) as value:
                 yield value
 
+    class _SoloAdoptedBook(_AdoptedBook):
+        def set_selected_root(self, root):
+            from .brain import AdaptiveBrain
+
+            self.receipts = AdaptiveBrain._validated_completed_chat_turns(root["completed_chat_turns"])
+            self.accepted = root["accepted_chat_inputs"]
+            self.inferences = root["counters"]["inference_count"]
+
+        def _proves_turn(self, turn, message_id, role, digest=None):
+            from .chat_self_wait import validate_self_wait_turn
+            from .chat_steering import validate_no_reply_turn
+            from .native_audio_chat import observed_input_sha256
+            from .mini_connected_replay_rekey import _passive
+
+            field = "humanMessageId" if role == "human" else "brainMessageId"
+            receipts = [receipt for receipt in self.receipts if receipt["turnId"] == turn and receipt[field] == message_id
+                        and (digest is None or receipt["inputSha256"] == digest)]
+            if len(receipts) != 1:
+                return False
+            receipt, = receipts
+            provenance = receipt.get("inputProvenance")
+            has_audio = "nativeAudioInput" in receipt
+            audio = receipt.get("nativeAudioInput")
+            # Audio input itself is not a portable text replay. Its already
+            # committed text reply is a separate self job with its own hash.
+            if (has_audio and (role != "brain" or audio is None or provenance is not None)
+                    or receipt["inferenceCount"] > self.inferences
+                    or not any(all(item.get(key) == receipt[key] for key in ("turnId", "inputSha256", "humanMessageId"))
+                        and item.get("committed") is True and type(item.get("afterimageId")) is str
+                        and ("nativeAudioInput" in item) == has_audio and item.get("nativeAudioInput") == audio
+                        and item.get("inputProvenance") == provenance
+                        for item in self.accepted)):
+                return False
+            with self.payload("message", receipt["humanMessageId"]) as human, \
+                    self.payload("message", receipt["brainMessageId"]) as reply, self.payload("trace", receipt["traceId"]) as trace:
+                if any(value is None or _passive(value) or value.get("turn_id") != turn for value in (human, reply, trace)):
+                    return False
+                validate_no_reply_turn(human, reply, trace, receipt)
+                validate_self_wait_turn(reply, trace, receipt)
+                return (human.get("role") == "human" and reply.get("role") == "brain"
+                        and human.get("input_accepted_before_reply") is True
+                        and ("native_audio_input" in human) == has_audio and human.get("native_audio_input") == audio
+                        and human.get("input_provenance") == provenance
+                        and observed_input_sha256(human) == trace.get("input_sha256") == receipt["inputSha256"]
+                        and trace.get("parameter_checksum_after") == receipt["parameterChecksumAfter"])
+
+        def was_accepted(self, message, turn, digest):
+            return self._proves_turn(turn, message["id"], "human", digest)
+
+        def was_completed(self, message, turn):
+            return self._proves_turn(turn, message["id"], "brain")
+
     with ExitStack() as held:
         for parent in plan.parents:
             _check(cancelled)
@@ -168,10 +329,54 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
                 raise ValueError("Connected Mini inherited replay source is not its exact frozen parent")
             if parent.solo is not None:
                 with _record(source, "brain.json", policy) as (root, stamp):
-                    if stamp != parent.root_sha256 or root != parent.selected_root or root.get("pending_chat_slow_learning") != []:
+                    if stamp != parent.root_sha256 or root != parent.selected_root:
                         raise ValueError("Mixed Mini Merge changed its quiet solo replay owner")
                     require_snapshot_source_fence(parent.brain_id, root, source, policy=policy)
                     count += root["counters"]["training_steps"]
+                    queue = checked_solo_pending_replay(root)
+                    if queue is not None:
+                        if not allowed or _has_source_exclusions(destination.connection):
+                            raise ValueError("Mixed Mini solo replay requires grouped source exclusions")
+                        owner = parent.brain_id
+                        held.enter_context(policy.reserve_ram(_WINDOW + 8 * len(_canonical(queue).encode()),
+                            "Connected Mini retained solo replay candidate"))
+                        with _held_image(source, parent.application_state["conversation"]) as image:
+                            _stream(image, policy, cancelled)
+                            _role(image, "conversation", owner, policy, cancelled)
+                            with policy.reserve_ram(2 * 1024 * 1024, "Connected Mini original solo replay evidence"), \
+                                    closing(sqlite3.connect(image.path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                                db.executescript("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-256; PRAGMA mmap_size=0;")
+                                ledger = NeuralConversationLedger.__new__(NeuralConversationLedger)
+                                ledger.brain_id, ledger.path, ledger.connection = owner, image.path, db
+                                if ledger.summary() != root["conversation"]:
+                                    raise ValueError("Mixed Mini original solo replay ledger differs from its selected head")
+                                book = _SoloAdoptedBook(ledger, image.bytes, policy, cancelled, 1)
+                                book.set_selected_root(root)
+                                if queue["completed"]:
+                                    _require_local_completion_witnesses(book, destination, architecture, set(queue["completed"]))
+                                streaks[owner] = root.get("novelty_streak", 0)
+                                for old_key in queue["completed"]:
+                                    original = {"sourceGraphId": owner, "sourceRootSha256": stamp, "sourceJobId": old_key}
+                                    key = inherited_job_id(target, original)
+                                    if key in completed:
+                                        raise ValueError("Mixed Mini inherited replay has duplicate original tombstones")
+                                    completed[key] = original
+                                pin_states = {job["jobId"]: require_solo_replay_afterimage(root, job) for job in queue["pending"]}
+                                if "inactive" in pin_states.values():
+                                    from .mini_connected_lifecycle_source import read_mini_connected_lifecycle_source
+
+                                    # Absence is authoritative only after the entire native
+                                    # F32 role and full original ring are authenticated.
+                                    with read_mini_connected_lifecycle_source(source, owner, stamp, root["config"]["d_model"],
+                                            policy=policy, cancelled=cancelled):
+                                        pass
+                                for job in queue["pending"]:
+                                    _check(cancelled)
+                                    mapped, origin = _source_job(ledger, book, None, job, owner, stamp, destination, architecture, policy)
+                                    inactive = {PIN_STATE: "inactive"} if pin_states[job["jobId"]] == "inactive" else {}
+                                    value["pending"].append({**job, **inactive, "jobId": inherited_job_id(target, origin),
+                                        "humanMessageId": mapped, FIELD: origin})
+                        require_snapshot_source_fence(owner, root, source, policy=policy)
                 continue
             with _record(source, "brain.json", policy) as (root, stamp), _record(source / _STAGE, _MANIFEST, policy) as (saved, _):
                 if stamp != parent.root_sha256 or root != parent.selected_root or "connectedExecution" in root:
@@ -191,19 +396,29 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
                         if streaks.keys() & prior["streaks"].keys():
                             raise ValueError("Connected Mini inherited replay groups share an original novelty scope")
                         streaks.update(prior["streaks"])
+                        book = _AdoptedBook(ledger, extent, policy, cancelled, parent.region_count)
+                        local_completions = set(queue["completed"]) - prior["completed"].keys()
+                        if local_completions:
+                            if not allowed or _has_source_exclusions(destination.connection):
+                                raise ValueError("Connected Mini replay completion requires grouped source exclusions")
+                            _require_local_completion_witnesses(book, destination, architecture, local_completions)
+                            witnessed_local = True
                         # The list, not the canonically key-sorted map, owns FIFO order.
                         for old_key in queue["completed"]:
                             original = prior["completed"].get(old_key)
                             if original is None:
-                                continue
+                                original = {"sourceGraphId": parent.brain_id, "sourceRootSha256": stamp, "sourceJobId": old_key}
+                                streaks.setdefault(parent.brain_id, (root.get("expertGrowth") or {}).get("noveltyStreak", 0))
                             key = inherited_job_id(target, original)
                             if key in completed:
                                 raise ValueError("Connected Mini inherited replay has duplicate original tombstones")
                             completed[key] = original
                         if queue["pending"] and not allowed:
                             raise ValueError("Connected Mini inherited replay requires grouped source exclusions before continuing pending work")
-                        book = _AdoptedBook(ledger, extent, policy, cancelled, parent.region_count)
-                        for job in queue["pending"]:
+                        pending = [dict(job) for job in queue["pending"]]
+                        _require_replay_pinned_dialogue(ledger, descriptor, pending, extent, policy, lifecycle_episodes,
+                            allow_new_inactive=True)
+                        for job in pending:
                             _check(cancelled)
                             mapped, origin = _source_job(ledger, book, descriptor, job, parent.brain_id, stamp, destination, architecture, policy)
                             if FIELD not in job:
@@ -212,14 +427,20 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
                 require_snapshot_source_fence(parent.brain_id, root, source, policy=policy)
         if count != expected_training_steps:
             raise ValueError("Connected Mini inherited replay changed its original training count")
-        if value["pending"] and (not _allow_live_payload(plan, policy) or _has_source_exclusions(destination.connection)):
-            raise ValueError("Connected Mini inherited replay requires grouped source exclusions before continuing pending work")
+        if (value["pending"] or witnessed_local) and (not _allow_live_payload(plan, policy) or _has_source_exclusions(destination.connection)):
+            raise ValueError("Connected Mini inherited replay requires grouped source exclusions before selecting witnessed work")
         if streaks:
             value.update(version=2, completed=list(completed), **{FIELD: {"streaks": streaks, "completed": completed}})
         _request_jobs(target, value, plan.architecture)
         for job in value["pending"]:
             message = require_inherited_replay_message(destination, plan.architecture, job, job[FIELD], policy=policy)
             require_inherited_text_job(message, job)
+        if any(job["afterimageId"] for job in value["pending"]):
+            db = destination.connection
+            # The private SQLite writer may not have checkpointed its pages
+            # to the main file yet. Bound by its current main schema extent.
+            extent = db.execute("PRAGMA main.page_count").fetchone()[0] * db.execute("PRAGMA main.page_size").fetchone()[0]
+            _require_replay_pinned_dialogue(destination, plan.architecture, value["pending"], extent, policy, lifecycle_episodes)
         if not streaks and not count:
             value = None
         _check(cancelled)
@@ -227,9 +448,10 @@ def stage_nested_mini_replay_queue(destination, plan, parents, expected_training
         return _replay_proof(value, count)
 
 
-def verify_nested_mini_replay_queue(engine, descriptor, receipt, expected, *, policy, cancelled=None):
+def verify_nested_mini_replay_queue(engine, descriptor, receipt, expected, *, policy, cancelled=None,
+                                   lifecycle_episodes=None):
     from .mini_connected_application_state import _process_image
-    from .mini_connected_inherited_replay import FIELD, require_inherited_replay_message, require_inherited_text_job
+    from .mini_connected_inherited_replay import FIELD, checked_inherited_queue, require_inherited_replay_message, require_inherited_text_job
     from .mini_connected_replay_rekey import _queue, _request_jobs
 
     owner = descriptor["graphId"]
@@ -249,6 +471,10 @@ def verify_nested_mini_replay_queue(engine, descriptor, receipt, expected, *, po
                     for job in value["pending"]:
                         message = require_inherited_replay_message(ledger, descriptor, job, job[FIELD], policy=policy)
                         require_inherited_text_job(message, job)
+                    _require_replay_pinned_dialogue(ledger, descriptor, value["pending"], receipt["bytes"], policy, lifecycle_episodes)
+                    completed = checked_inherited_queue(value, descriptor, owner)["completed"]
+                    return frozenset(origin["sourceGraphId"] for origin in completed.values())
+                return frozenset()
 
 
 def _seal(width, payload):

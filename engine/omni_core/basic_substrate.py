@@ -401,7 +401,7 @@ class BasicMemoryReadSource:
     def retry_cleanup(self): self.close()
 
 
-def _levels(owner, start, count):
+def _levels(owner, start, count, *, memory=None):
     """Decode only actual requested scalar activity, never a learned master."""
     _integer(start, "read start"); _integer(count, "read count")
     if start + count > owner.layout.weights.count:
@@ -416,7 +416,7 @@ def _levels(owner, start, count):
     step = owner.__dict__.get("_basic_learning_step")
     if step is None: owner.retry_cleanup()
     else: owner._cleanup_learning_outputs(step)
-    memory = basic_substrate_for_domain(domain)
+    memory = basic_substrate_for_domain(domain) if memory is None else require_basic_substrate(memory, domain)
     if memory is None: raise TypeError("Basic memory activity owner has no actual substrate binding")
     source = BasicMemoryReadSource(_KEY, memory, owner, start, count)
     try: return source.read()
@@ -449,7 +449,7 @@ class BasicVectorMap(MutableMapping):
         return self._tiles[tile], row * self.dimensions
     def levels(self, key):
         owner, start = self._address(key)
-        return _levels(owner, start, self.dimensions)
+        return _levels(owner, start, self.dimensions, memory=self.memory)
     weighted_levels = levels
     def __getitem__(self, key):
         activity = self.levels(key)
@@ -514,7 +514,7 @@ class BasicSynapseRecord(MutableMapping):
     def __getitem__(self, key):
         if key == "effective_weight":
             owner, offset = self.memory.synapses._address(self.lane)
-            return int(_levels(owner, offset, 1)[0])
+            return int(_levels(owner, offset, 1, memory=self.memory)[0])
         return self.metadata[key]
     def __setitem__(self, key, value):
         self.memory._batch()
@@ -827,7 +827,7 @@ class BasicNeuralSubstrate(NeuralSubstrate):
         adjacency, incoming = defaultdict(list), defaultdict(int)
         records, eligible, inhibitory = tuple(self.synapses._records.values()), 0, 0
         for tile, owner in enumerate(self.synapses._tiles):
-            activity = _levels(owner, 0, EDGE_TILE_TRITS)
+            activity = _levels(owner, 0, EDGE_TILE_TRITS, memory=self)
             for lane, record in enumerate(records[tile * EDGE_TILE_TRITS:(tile + 1) * EDGE_TILE_TRITS]):
                 effective = int(activity[lane])
                 source, target = record["source_id"], record["target_id"]
@@ -1977,6 +1977,9 @@ __all__ = ["BasicNeuralSubstrate", "BasicSubstrateBatch", "BasicSubstrateBirth",
     "basic_substrate_lifecycle", "plain_basic_memory"]
 
 
+_BASIC_BEST_WORK_RECALL_METHODS = tuple((field, getattr(BasicNeuralSubstrate, field), getattr(BasicNeuralSubstrate, field).__code__)
+    for field in ("recall_vector", "_recall_vector_impl", "_effective_recall_graph", "_metadata_data",
+                  "_require_sealed_metadata", "_ordered_owners", "_require_maps"))
 from .exact_prefix_reuse import register_native_pure_helpers as _register_pure_helpers
 _register_pure_helpers(globals())
 

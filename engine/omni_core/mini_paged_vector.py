@@ -89,13 +89,16 @@ class _MiniVectorUpdate:
             raise RuntimeError("Mini vector update already staged a publication")
         if self._base.revision == _MAX_REVISION:
             raise RuntimeError("Mini vector revision exhausted")
-        state = self._training_state
-        _require_master(state, self._owner.length)
-        values = state.detach().numpy().astype("<f4", copy=False)
-        # Snapshot masters first; never encode halves from a different state.
-        master = values.tobytes()
-        half = _rounded(np.frombuffer(master, dtype="<f4"))
-        self._candidate = {_VALUES: half.tobytes(), _MASTER: master}
+        spill = getattr(self, "_spill", None)
+        with spill.owner_working() if spill is not None else nullcontext():
+            state = self._training_state
+            _require_master(state, self._owner.length)
+            values = state.detach().numpy().astype("<f4", copy=False)
+            # Snapshot masters first; never encode halves from a different state.
+            master = values.tobytes()
+            half = _rounded(np.frombuffer(master, dtype="<f4"))
+            candidate = {_VALUES: half.tobytes(), _MASTER: master}
+            self._candidate = candidate if spill is None else spill.stage_candidate(self._owner, candidate)
 
 
 class MiniPagedVector(NativePackedModuleMixin, nn.Module):

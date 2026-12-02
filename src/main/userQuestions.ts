@@ -286,7 +286,7 @@ export async function readUserQuestionJson(path: string): Promise<unknown | unde
   } finally { await handle.close(); }
 }
 
-export async function writeUserQuestionJson(directory: string, name: string, value: unknown): Promise<void> {
+export async function writeUserQuestionJson(directory: string, name: string, value: unknown, assertCurrent?: () => Promise<void>): Promise<void> {
   if (name !== "preferences.json" && !/^[a-f0-9]{64}\.json$/.test(name)) throw new Error("Invalid question state filename.");
   const parentInfo = await lstat(directory);
   if (!parentInfo.isDirectory() || parentInfo.isSymbolicLink()) throw new Error("Question state parent must be a real directory.");
@@ -301,6 +301,7 @@ export async function writeUserQuestionJson(directory: string, name: string, val
   catch (error) { await handle.close(); await unlink(temporary).catch(() => undefined); throw error; }
   await handle.close();
   try {
+    await assertCurrent?.();
     await rename(temporary, destination);
     if (process.platform !== "win32") {
       const parent = await open(directory, "r");
@@ -549,22 +550,35 @@ export class UserQuestionService {
     });
   }
 
+  async inspectCompanionPreferences(brainId: string): Promise<UserQuestionPreferences & { revision: string }> {
+    return this.serial(brainId, async () => {
+      const { revision, timeoutEnabled, timeoutSeconds } = await this.policy((await this.directories(brainId)).root);
+      return { revision, timeoutEnabled, timeoutSeconds };
+    });
+  }
+
   async setPreferences(input: UserQuestionPreferences & { brainId: string }, authority?: {
-    expected: UserQuestionPreferences; assertCurrent(): Promise<void>;
+    expected: UserQuestionPreferences; expectedRevision?: string; assertCurrent(): Promise<void>;
   }): Promise<UserQuestionPreferences> {
     const value = preferences(input);
     if (this.now() + value.timeoutSeconds * 1_000 > 8_640_000_000_000_000) throw new Error("Question timeout exceeds the supported date range.");
     return this.serial(input.brainId, async () => {
       const paths = await this.directories(input.brainId);
       const current = await this.policy(paths.root);
-      if (authority && (current.timeoutEnabled !== authority.expected.timeoutEnabled || current.timeoutSeconds !== authority.expected.timeoutSeconds))
+      if (authority && (current.timeoutEnabled !== authority.expected.timeoutEnabled || current.timeoutSeconds !== authority.expected.timeoutSeconds ||
+          authority.expectedRevision !== undefined && current.revision !== authority.expectedRevision))
         throw new Error("Question timeout changed; inspect its current setting before saving.");
       await authority?.assertCurrent();
       if (current.timeoutEnabled === value.timeoutEnabled && current.timeoutSeconds === value.timeoutSeconds) return value;
       const saved: SavedUserQuestionPreferences = { format: "omni-user-question-preferences", version: 1, ...value,
         revision: randomUUID(), updatedAt: new Date(this.now()).toISOString() };
       // Publish policy first; interrupted per-question changes are reconciled on next access/restart.
-      await writeUserQuestionJson(paths.root, "preferences.json", saved);
+      await writeUserQuestionJson(paths.root, "preferences.json", saved, authority && (async () => {
+        const latest = await this.policy(paths.root);
+        if (latest.revision !== current.revision || latest.timeoutEnabled !== current.timeoutEnabled || latest.timeoutSeconds !== current.timeoutSeconds)
+          throw new Error("Question timeout changed; inspect its current setting before saving.");
+        await authority.assertCurrent();
+      }));
       await this.load(input.brainId, paths);
       this.emit({ type: "preferences", brainId: input.brainId, preferences: value });
       return value;

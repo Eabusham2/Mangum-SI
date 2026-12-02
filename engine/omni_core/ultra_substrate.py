@@ -208,6 +208,38 @@ class UltraNeuralSubstrate(NeuralSubstrate):
     def _new_synapse_mapping(self):
         return UltraPackedSynapses(resources=self._internal_resources, pool=self.pool)
 
+    def decay(self, amount=0.002, *, synapses=None):
+        """Retire transient activity without age-based learned weakening.
+
+        The inherited native16 maintenance rule spends eligibility against a
+        contact's sign and eventually reduces its strength even without an
+        observed error. Ultra reserves those learned changes for actual local
+        credit, explicit forgetting, or retention-approved refinement. Timing
+        traces and firing activity can still cool between observations.
+        """
+        amount = float(amount)
+        if not math.isfinite(amount):
+            raise ValueError("Ultra activity decay must be finite")
+        amount = max(0.0, min(amount, 1.0))
+        if not amount:
+            return
+        from .paged_neuron_metadata import PagedNeuronMetadata
+        if isinstance(self.neurons, PagedNeuronMetadata):
+            self.neurons.decay(amount, activity_only=True)
+        else:
+            for neuron in self.neurons.values():
+                neuron["activation"] *= 1.0 - amount
+        selected = self.synapses.values() if synapses is None else synapses
+        changed_traces = False
+        for synapse in selected:
+            timing = float(synapse.get("eligibility", 0.0) or 0.0)
+            cooled = max(-1.0, min(1.0, timing * (1.0 - amount * 0.1)))
+            if cooled != timing:
+                synapse["eligibility"] = cooled
+                changed_traces = True
+        if self.neurons or changed_traces:
+            self._mark_state_changed()
+
     def _check_growth(self, estimated_bytes):
         if self._closed: raise RuntimeError("Ultra substrate is closed")
         from .ultra_private_recall import private_recall_admission
@@ -943,3 +975,7 @@ for _method_name in ("learn", "learn_vector", "learn_statistical", "recall_vecto
                      "mark_attention_neuron", "mark_attention_assembly", "mark_attention_synapse",
                      "_strengthen_synapse", "_adapt_assembly_vector"):
     setattr(UltraNeuralSubstrate, _method_name, _native_activity(UltraNeuralSubstrate.__dict__.get(_method_name, getattr(NeuralSubstrate, _method_name))))
+
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_wave_substrate_helpers
+_register_wave_substrate_helpers(globals())

@@ -18,6 +18,9 @@ from .ultra_native_runtime import ultra_native_owners
 
 ULTRA_EXECUTION_SOURCES = (
     "ultra_execution_compatibility.py", "native_projection_construction.py",
+    "ultra_best_work_wave.py",
+    "ultra_best_work_recall.py", "ultra_best_work_source.py",
+    "ultra_activity_lifecycle.py", "ultra_best_work_cohort.py",
     "ultra_native_brain_host.py", "ultra_source_initialization.py", "ultra_native_budget.py",
     "ultra_native_construction.py", "ultra_native_factory.py", "ultra_native_execution.py",
     "ultra_native_auxiliary.py", "ultra_native_checkpoint.py", "ultra_native_neural_state.py",

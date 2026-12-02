@@ -374,9 +374,16 @@ class PagedNeuronMetadata(MutableMapping[str, Mapping[str, Any]]):
             )
         return value
 
-    def decay(self, amount: float) -> int:
-        """Advance one durable global decay epoch without touching row pages."""
+    def decay(self, amount: float, *, activity_only: bool = False) -> int:
+        """Advance one durable decay epoch without touching row pages.
 
+        Ultra uses an activity-only epoch: cooling an activation is not new
+        evidence that a learned representation has become less reliable.
+        Existing callers retain the native uncertainty-aging behavior.
+        """
+
+        if type(activity_only) is not bool:
+            raise ValueError("paged neuron activity-only decay must be boolean")
         if (
             isinstance(amount, (bool, str, bytes))
             or not isinstance(amount, (int, float))
@@ -392,7 +399,7 @@ class PagedNeuronMetadata(MutableMapping[str, Mapping[str, Any]]):
             epoch, log_factor, uncertainty_sum, zero_generation = (
                 self._decay_state(connection)
             )
-            next_sum = uncertainty_sum + float(amount)
+            next_sum = uncertainty_sum + (0.0 if activity_only else float(amount))
             if not math.isfinite(next_sum):
                 raise NeuronMetadataResourcePause("paged neuron decay epoch exhausted")
             if float(amount) == 1.0:

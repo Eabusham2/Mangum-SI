@@ -309,7 +309,7 @@ class MiniConnectedMemory:
     @torch.no_grad()
     @owned_memory_effect("mini-connected-chat-audio-memory")
     def _learn_admitted_chat_audio(self, cue, input_sha256, *, cancelled=None):
-        from .mini_connected_chat_audio import AUDIO_KIND, AUDIO_SOURCE, audio_assembly_id, audio_fingerprint
+        from .mini_connected_chat_audio import AUDIO_IMPORTANCE, AUDIO_KIND, AUDIO_SOURCE, audio_assembly_id, audio_fingerprint
 
         self._require()
         if not _finite_vector(cue, self.dimensions):
@@ -324,12 +324,13 @@ class MiniConnectedMemory:
                     if local in memory.assembly_by_id:
                         raise ValueError("Connected Mini audio already has a regional association outside this receipt")
                     learned = memory.learn_vector(part, fingerprint=audio_fingerprint(input_sha256), kind=AUDIO_KIND,
-                        source=AUDIO_SOURCE, source_label="microphone", importance=.7)
+                        source=AUDIO_SOURCE, source_label="microphone", importance=AUDIO_IMPORTANCE)
                     if learned["assembly_id"] != local or learned["assemblies_created"] != 1:
                         raise RuntimeError("Connected Mini audio did not create the original source-bound assembly")
-                rows.append({"regionId": scope, "assemblyId": _qualified_id(scope, local)})
+                rows.append({"regionId": scope, "sourceParentId": member.identity.parent_id,
+                    "assembly_id": _qualified_id(scope, local), "novelty": learned["novelty"]})
             _check_cancelled(cancelled)
-        return rows
+        return tuple(rows)
 
     @torch.no_grad()
     def _accepted_chat_audio_cue(self, admissions, input_sha256):

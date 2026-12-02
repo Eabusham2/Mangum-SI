@@ -10,7 +10,48 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.ScrollView
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+/** The Studio perspective projection uses display IDs only, never measurements. */
+internal class SavedBrainMapOrbit {
+    data class Point(val x: Double, val y: Double, val depth: Double)
+    var enabled = false
+    var selectedId: String? = null
+    private var yaw = 0.0
+    private var pitch = 0.0
+
+    fun rotate(deltaYaw: Double, deltaPitch: Double) {
+        yaw = (yaw + deltaYaw) % (2 * Math.PI)
+        pitch = (pitch + deltaPitch).coerceIn(-Math.PI / 2, Math.PI / 2)
+    }
+
+    fun resetRotation() { yaw = 0.0; pitch = 0.0 }
+
+    fun point(id: String): Point {
+        fun hash(seed: UInt): Double {
+            var value = id.fold(seed) { sum, code -> (sum xor code.code.toUInt()) * 16_777_619u }
+            value = (value xor (value shr 16)) * 0x85ebca6bu
+            value = (value xor (value shr 13)) * 0xc2b2ae35u
+            return (value xor (value shr 16)).toDouble() / 4_294_967_296.0
+        }
+        val longitude = hash(2_166_136_261u) * 2 * Math.PI
+        val vertical = hash(2_246_822_519u) * 2 - 1
+        val radius = 0.3 + hash(3_266_489_917u) * 0.7
+        val ring = sqrt(1 - vertical * vertical) * radius
+        val x = cos(longitude) * ring
+        val y = vertical * radius
+        val z = sin(longitude) * ring
+        val projectedX = x * cos(yaw) + z * sin(yaw)
+        val rotatedZ = -x * sin(yaw) + z * cos(yaw)
+        val projectedY = y * cos(pitch) - rotatedZ * sin(pitch)
+        val depth = y * sin(pitch) + rotatedZ * cos(pitch)
+        val scale = 1 / (1.8 - depth * 0.5)
+        return Point(0.5 + projectedX * 0.62 * scale, 0.5 + projectedY * (400.0 / 650) * scale, depth)
+    }
+}
 
 internal class BrainMapViewportState(initialZoom: Int = DEFAULT_ZOOM) {
     var zoomPercent: Int = initialZoom.coerceIn(MIN_ZOOM, MAX_ZOOM)

@@ -40,6 +40,7 @@ _PAGER = {"cpuHotBytes", "residentBytes", "tileBytes", "pageTokens", "scratchByt
 _RESUME = {"checkpointId", "manifestSha256"}
 _RAM = {"mode", "startPercent", "automaticIncrease"}
 _KV = {"storageSettings", "regions"}
+_TRAINING = {"workingRamBytes", "privateStorageBytes", "activationStorageBytes", "allocationUnitBytes"}
 _HANDOFF_LIMIT = 16 * 1024
 _NO_HANDOFF = "Connected Mini Load needs its exact one-shot Main handoff"
 _WHERE = "owner=? AND main_pid=? AND main_session=? AND request_id=? AND worker_pid=?"
@@ -111,7 +112,7 @@ def _open_ledger(path, identity, mode):
 
 def _descriptor(raw, epoch, launch, storage, filesystem):
     value = _json(raw)
-    if (type(value) is not dict or set(value).difference({"resume", "ramPreference", "kvPlacement", "regionalProjection", "cudaProjectionCohort"}) != _FIELDS
+    if (type(value) is not dict or set(value).difference({"resume", "ramPreference", "kvPlacement", "regionalProjection", "cudaProjectionCohort", "trainingSpill", "trainingStorage"}) != _FIELDS
             or value["format"] != "omni-main-mini-connected-load-handoff"
             or type(value["version"]) is not int or value["version"] != 1 or value["operation"] != "load"
             or value["executionDevice"] != "cpu" or value["hardwareTier"] not in ("micro", "personal", "gpu", "workstation")
@@ -123,6 +124,23 @@ def _descriptor(raw, epoch, launch, storage, filesystem):
             or not _int(epoch) or value["ramEpoch"] != epoch or value["requiredRamBytes"] > value["ramBudgetBytes"]
             or value["requiredStorageBytes"] > value["storagePoolBytes"]):
         raise ValueError("Connected Mini Load handoff does not match its exact Main request, CPU owner or primary volume")
+    if "trainingSpill" in value:
+        training = value["trainingSpill"]
+        if (type(training) is not dict or set(training) != _TRAINING or any(not _int(n) for n in training.values())
+                or training["allocationUnitBytes"] < 65536 or training["allocationUnitBytes"] % 4096
+                or any(training[key] % training["allocationUnitBytes"] for key in ("privateStorageBytes", "activationStorageBytes"))
+                or training["workingRamBytes"] > value["requiredRamBytes"]
+                or training["privateStorageBytes"] + training["activationStorageBytes"] >= value["requiredStorageBytes"]):
+            raise ValueError("Connected Mini training spill exceeds its exact reviewed allocation")
+    if "trainingStorage" in value:
+        from .device_resources import validate_device_resource_settings
+
+        settings = validate_device_resource_settings(value["trainingStorage"])
+        if ("trainingSpill" not in value or "regionalExecution" in settings or not settings["allowStorageSpill"]
+                or not settings["storageDirectories"] or any(not Path(path).is_absolute() for path in settings["storageDirectories"])
+                or any(not row["deviceId"].startswith("storage:") for row in settings["allocations"])
+                or "kvPlacement" in value and settings != value["kvPlacement"]["storageSettings"]):
+            raise ValueError("Connected Mini training storage cannot authorize another device domain")
     if "resume" in value:
         resume = value["resume"]
         if (type(resume) is not dict or set(resume) != _RESUME or not _text(resume["checkpointId"], _CHECKPOINT)
@@ -158,11 +176,26 @@ def _descriptor(raw, epoch, launch, storage, filesystem):
             raise ValueError("Connected Mini cannot use a single projection scope with a CUDA cohort")
         checked_mini_regional_cuda_projection_cohort(value["cudaProjectionCohort"])
     pager = value["pager"]
-    if (type(pager) is not dict or set(pager) != _PAGER
+    if (type(pager) is not dict or set(pager) - {"regionCpuHotBytes", "regionResidentBytes"} != _PAGER
             or any(not _int(pager[key]) for key in _PAGER - {"scratchBytes"})
             or type(pager["scratchBytes"]) is not int or pager["scratchBytes"] != 0 or pager["pageTokens"] > 256
             or 2 * (pager["cpuHotBytes"] + pager["residentBytes"]) + pager["tileBytes"] > value["requiredRamBytes"]):
         raise ValueError("Connected Mini Load needs its exact bounded CPU pager without scratch or accelerator")
+    if "regionCpuHotBytes" in pager:
+        hot = pager["regionCpuHotBytes"]
+        if type(hot) is not list or not 2 <= len(hot) <= 256 or any(not _int(n) for n in hot) or sum(hot) > pager["cpuHotBytes"]:
+            raise ValueError("Connected Mini regional weight budgets exceed the admitted CPU pager")
+    if "regionResidentBytes" in pager:
+        resident = pager["regionResidentBytes"]
+        if (type(resident) is not list or not 2 <= len(resident) <= 256
+                or any(not _int(n) for n in resident) or sum(resident) > pager["residentBytes"]
+                or "kvPlacement" in value and len(resident) != len(value["kvPlacement"]["regions"])):
+            raise ValueError("Connected Mini regional context budgets exceed the admitted resident pager")
+        if "regionCpuHotBytes" in pager and len(resident) != len(pager["regionCpuHotBytes"]):
+            raise ValueError("Connected Mini regional weight and context maps must name the same ordered owners")
+    if ("kvPlacement" in value and "regionCpuHotBytes" in pager
+            and len(pager["regionCpuHotBytes"]) != len(value["kvPlacement"]["regions"])):
+        raise ValueError("Connected Mini regional weight and retained KV maps must name the same ordered owners")
     return value
 
 
@@ -183,9 +216,12 @@ def _load_resource_policy(engine, owner, value):
     ram = value.get("ramPreference")
     kv = value.get("kvPlacement")
     settings = None
-    if ram is not None or kv is not None:
-        settings = ({"version": 1, "allowStorageSpill": False, "autoIncreaseStorage": False, "storageDirectories": [], "allocations": []}
-                    if kv is None else {**kv["storageSettings"], "allocations": list(kv["storageSettings"]["allocations"])})
+    training_storage = value.get("trainingStorage")
+    if ram is not None or kv is not None or training_storage is not None:
+        settings = ({"version": 1, "allowStorageSpill": "trainingSpill" in value, "autoIncreaseStorage": False, "storageDirectories": [], "allocations": []}
+                    if kv is None and training_storage is None else
+                    {**(kv["storageSettings"] if kv is not None else training_storage),
+                     "allocations": list((kv["storageSettings"] if kv is not None else training_storage)["allocations"])})
         if ram is not None:
             settings["allocations"].append({"deviceId": "ram:system", "enabled": True, "mode": ram["mode"],
                 "percent": ram["startPercent"] if ram["mode"] == "manual" else 90, "autoIncrease": True})
@@ -255,6 +291,10 @@ def _selected_storage(engine, owner, value, payer):
             checked_mini_regional_cuda_projection_cohort(value["cudaProjectionCohort"], regions)
         if pager["cpuHotBytes"] < regions or pager["residentBytes"] < regions:
             raise ValueError("Connected Mini Load CPU pager cannot cover every original region")
+        if "regionCpuHotBytes" in pager and len(pager["regionCpuHotBytes"]) != regions:
+            raise ValueError("Connected Mini Load lost its original regional CPU weight budget map")
+        if "regionResidentBytes" in pager and len(pager["regionResidentBytes"]) != regions:
+            raise ValueError("Connected Mini Load lost its original regional CPU context budget map")
     return restore_bytes
 
 
@@ -308,11 +348,25 @@ def admit_main_mini_connected_load(worker, storage, request_id, lease):
     # No retry/replay, even if the original bounded mount now pauses.
     if restore_bytes:
         payer.require_disk(restore_bytes, "Connected Mini selected mutable application restore")
+    if "trainingSpill" in value:
+        def require_training_current():
+            if worker._brain_leases.get(storage.name) is not lease or os.getpid() != launch[4]:
+                raise ValueError("Connected Mini training lost its original Worker lease")
+            lease.assert_exclusive()
+            current_engine = engine.lstat()
+            if (current_engine.st_dev, current_engine.st_ino) != (info.st_dev, info.st_ino):
+                raise ValueError("Connected Mini training lost its original primary volume")
+            with _open_ledger(ledger, identity, "ro") as db:
+                _require_current_grant(db, launch, value)
+        require_training_current()
+        payer._mini_training_spill_budget = dict(value["trainingSpill"])
+        payer._mini_training_spill_require_current = require_training_current
     pager = value["pager"]
     resume = value.get("resume")
     kv = tuple(row["scratchBytes"] for row in value["kvPlacement"]["regions"]) if "kvPlacement" in value else ()
     plan = MiniConnectedLoadPlan(payer, value["selectedRootSha256"], pager["cpuHotBytes"], pager["residentBytes"],
         pager["scratchBytes"], pager["tileBytes"], pager["pageTokens"],
-        (resume["checkpointId"], resume["manifestSha256"]) if resume is not None else None, kv)
+        (resume["checkpointId"], resume["manifestSha256"]) if resume is not None else None, kv,
+        tuple(pager.get("regionCpuHotBytes", ())), tuple(pager.get("regionResidentBytes", ())))
     with admit_mini_connected_load(worker, storage, plan):
         yield plan

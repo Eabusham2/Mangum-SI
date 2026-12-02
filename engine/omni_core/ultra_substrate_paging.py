@@ -245,6 +245,10 @@ class UltraMetadataCache:
         self._sql_removed = False
         self._retired, self._pending_disk, self._ram, self._readers = deque(), [], [], set()
         self._files, self._disk_roots, self._connection, self._metadata = {}, {}, None, None
+        self._execution_io_read_bytes, self._execution_io_active = 0, False
+        self._execution_io_retiring = False
+        self._execution_io_start_changes, self._execution_io_connections = None, OrderedDict()
+        self._execution_io_factory = self._measure_sql_row
         self._deferred_graph = deque()
         self._scratch_owners = {}
         self.cache_id = uuid.uuid4().hex
@@ -311,6 +315,86 @@ class UltraMetadataCache:
         self._admitting = True
         try: return call(*args, **kwargs)
         finally: self._admitting = False
+
+    def _measure_sql_row(self, _cursor, row):
+        # Installed ONLY for an explicit complete-wave observation. Return
+        # the original tuple, without copying a row/payload or issuing SQL.
+        # These are logical materialized source bytes, never disk traffic.
+        amount = 0
+        for value in row:
+            if type(value) is bytes: amount += len(value)
+            elif type(value) is str:
+                amount += len(value) if value.isascii() else sum(
+                    1 if ord(char) < 128 else 2 if ord(char) < 2048 else 3 if ord(char) < 65536 else 4
+                    for char in value)
+            elif type(value) in (int, float): amount += 8
+            elif value is not None:
+                raise TypeError("Ultra logical SQL observation requires original closed SQLite scalar rows")
+        with self._lock:
+            self._execution_io_read_bytes += amount
+        return row
+
+    def _observe_sql_connection(self, connection):
+        with self._lock:
+            if not self._execution_io_active: return
+            key = id(connection)
+            if key in self._execution_io_connections: return
+            original = connection.row_factory
+            if original is not None:
+                raise ValueError("Ultra wave cannot replace an existing SQLite row callback")
+            self._execution_io_connections[key] = (connection, original)
+            connection.row_factory = self._execution_io_factory
+
+    def _unobserve_sql_connection(self, connection):
+        with self._lock:
+            entry = self._execution_io_connections.get(id(connection))
+            if entry is None: return
+            if entry[0] is not connection:
+                raise ValueError("Ultra source SQL observation lost its original connection/callback")
+            current = connection.row_factory
+            if current is self._execution_io_factory:
+                connection.row_factory = entry[1]
+            elif current is not entry[1]:
+                raise ValueError("Ultra source SQL observation cannot overwrite a foreign row callback")
+            del self._execution_io_connections[id(connection)]
+
+    def _retire_execution_io(self):
+        with self._lock:
+            for connection, _original in tuple(reversed(self._execution_io_connections.values())):
+                self._unobserve_sql_connection(connection)
+            self._execution_io_active, self._execution_io_retiring = False, False
+            self._execution_io_start_changes = None
+
+    @contextmanager
+    def observe_execution_io(self):
+        # No row wrappers or string accounting run in Acceleration Off or
+        # outside this optional wave's actual measurement lifetime.
+        with self._lock:
+            if self._closed or self._retiring or self._depth or self._execution_io_active:
+                raise RuntimeError("Ultra source SQL observation requires its real quiescent connection owner")
+            self._execution_io_active = True
+            self._execution_io_start_changes = self._connection.total_changes
+        try:
+            self._observe_sql_connection(self._connection)
+            for reader in tuple(self._readers):
+                if reader._connection is not None: self._observe_sql_connection(reader._connection)
+            yield
+        finally:
+            with self._lock:
+                self._execution_io_retiring = True
+                try:
+                    self._retire_execution_io()
+                except BaseException as error:
+                    raise UltraCacheCleanupError(self, committed=False, cause=error) from error
+
+    def execution_io_counters(self):
+        with self._lock:
+            if not self._execution_io_active or self._connection is None:
+                raise RuntimeError("Ultra SQL counters require their actual active whole-wave observation")
+            # A pure source wave may read, but never change this authority.
+            # An unexpected write is UNKNOWN traffic, not invented zeroes.
+            return {"coreReadBytes": self._execution_io_read_bytes,
+                "coreWriteBytes": 0 if self._connection.total_changes == self._execution_io_start_changes else None}
     def _source_admitting(self):
         source = getattr(getattr(self, "attention", None), "source", None)
         return source is not None and source._admitting
@@ -417,6 +501,10 @@ class UltraMetadataCache:
         with self._lock:
             if self._closed: return
             if self._depth or self._admitting or self._source_admitting(): raise RuntimeError("cannot retry an active Ultra cache")
+            if self._execution_io_retiring:
+                self._retire_execution_io()
+            elif self._execution_io_active:
+                raise RuntimeError("cannot retire another live Ultra source SQL observation")
             retiring = self._retiring
         if retiring: return self.close()
         with self._lock:
@@ -467,7 +555,8 @@ class UltraMetadataCache:
         # Last-reader retirement takes the opposite (scratch -> cache) order.
         with self._lock:
             if self._closed: return True
-            if self._depth or self._admitting or self._source_admitting(): raise RuntimeError("cannot close active Ultra cache")
+            if self._depth or self._admitting or self._source_admitting() or self._execution_io_active:
+                raise RuntimeError("cannot close active Ultra cache")
             self._retiring = True
             scratch = tuple(self._scratch_owners.values())
         for owner in scratch: owner.close()
@@ -532,6 +621,7 @@ class UltraMetadataReader:
         try:
             self._lease = cache._callback(cache.resources.acquire, 320 * 1024, "Ultra held metadata/vector reader cache")
             self._connection = sqlite3.connect(cache.path.as_uri() + "?mode=ro", uri=True, isolation_level=None)
+            cache._observe_sql_connection(self._connection)
             self._connection.execute("PRAGMA query_only=ON")
             self._connection.execute("PRAGMA cache_size=-256")
             self._connection.execute("PRAGMA mmap_size=0")
@@ -540,7 +630,9 @@ class UltraMetadataReader:
             self.binding = json.loads(_json(cache.binding))
             cache._readers.add(self)
         except BaseException:
-            if self._connection is not None: self._connection.close()
+            if self._connection is not None:
+                cache._unobserve_sql_connection(self._connection)
+                self._connection.close()
             if self._lease is not None:
                 cache._retired.append(_Retirement(self._lease)); cache._cleanup(committed=False)
             raise
@@ -639,7 +731,9 @@ class UltraMetadataReader:
             self._closing = True
             try:
                 with self.cache._lock:
-                    if self._connection is not None: self._connection.close(); self._connection = None
+                    if self._connection is not None:
+                        self.cache._unobserve_sql_connection(self._connection)
+                        self._connection.close(); self._connection = None
                     if self._lease is not None:
                         self.cache._callback(self._lease.release); self._lease = None
                         self.cache._readers.discard(self)
@@ -1128,3 +1222,7 @@ def ensure_ultra_paged_ingestion(host, source_bytes, *, force=False):
         return
     migrate_ultra_substrate_to_paged(source, host._live_paging_cache_directory, reserve_spill=binding.reserve_spill)
     host._paged_substrate_required = True
+
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_wave_sql_helpers
+_register_wave_sql_helpers(globals())

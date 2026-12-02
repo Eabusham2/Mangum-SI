@@ -19,6 +19,7 @@ from uuid import uuid4
 
 import torch
 
+from .basic_best_work_reads import host_read
 from .basic_packed_owner import (BasicPackedOwner, BasicOwnerCleanupPending, BasicSourceIntegrityError,
     _OWNERS, _Fence, _tensor_binding, _BasicOutputStorage, _safe_bytes)
 from .basic_table_layout import BasicTableDeclaration, validate_table_declaration
@@ -281,6 +282,8 @@ def basic_table_range_rows(view,start,end,device):
     pinned before quota; the saved graph may keep ONLY admitted I64 activity.
     """
     if type(view)is not BasicPackedEmbedding:return NotImplemented
+    borrowed = host_read("range", view, start, end, device)
+    if borrowed is not NotImplemented: return borrowed
     origin=require_basic_table(view,kind="embedding");owner=origin[1]
     if(type(start)is not int or type(end)is not int or not 0<=start<=end<=origin[0].entries
             or torch.device(device).type!="cpu"):
@@ -477,6 +480,8 @@ class BasicPackedEmbedding(_TableView):
     def padding_idx(self): return require_basic_table(self, kind="embedding")[0].padding_index
 
     def forward(self, indices):
+        borrowed = host_read("embedding", self, indices)
+        if borrowed is not NotImplemented: return borrowed
         from .basic_learning import current_basic_learning_step
         step = current_basic_learning_step(self.table_owner)
         if step is not None:

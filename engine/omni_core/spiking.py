@@ -967,3 +967,7 @@ class AssociativeSpikingRouter(nn.Module):
                 self.synapses.plasticity_events.item()
             ),
         }
+
+
+from .exact_prefix_reuse import register_native_pure_module as _register_wave_spiking_module
+_register_wave_spiking_module(globals())

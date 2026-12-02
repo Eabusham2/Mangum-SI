@@ -193,6 +193,9 @@ class _NestedMergeBirth:
     latent_replay_proof: dict
     working_page_proof: dict
     saved_afterimage_proof: dict
+    lifecycle_proof: dict
+    resident_archive_proof: dict
+    resident_sources: dict
     app_observation_proof: dict
     working_slots: int
     dialogue_proof: dict
@@ -265,8 +268,11 @@ def stage_private_mini_connected_nested_birth(request, lease, *, cancelled=None)
     from .mini_connected_merge_afterimages import stage_nested_mini_saved_afterimages
     from .mini_connected_merge_app import stage_nested_mini_app_observations
     from .mini_connected_merge_dialogue import adopt_nested_mini_dialogue, nested_mini_dialogue_capacities, nested_mini_dialogue_proof
+    from .mini_connected_merge_lifecycles import mini_merge_lifecycle_proof, stage_mini_merge_lifecycles
     from .mini_connected_merge_replay import (_idle_queue, adopt_nested_mini_latent_replay, require_nested_mini_latent_replay_inputs,
         stage_nested_mini_replay_queue)
+    from .mini_connected_merge_resident import (nested_mini_active_resident_count, nested_mini_resident_archive_proof,
+        stage_nested_mini_active_residents, stage_nested_mini_resident_archive)
     from .mini_connected_merge_solo import stage_frozen_solo_mini_leaf
     from .mini_connected_merge_working import adopt_nested_mini_cold_working, nested_mini_working_slots, require_nested_mini_working_inputs
     from .mini_connected_merge_sources import (FrozenMiniConnectedMergeInput, _held_flatten_input, combine_mini_connected_nested_router_growth,
@@ -308,11 +314,15 @@ def stage_private_mini_connected_nested_birth(request, lease, *, cancelled=None)
         training_steps = sum(require_nested_mini_parent_application(source, parents[source.brain_id], policy=payer, cancelled=cancelled)
             for source in plan.parents)
         _idle_queue(storage.name, training_steps)  # Check the joint count before staging any output.
+        lifecycle_proof = mini_merge_lifecycle_proof(plan, parents, policy=payer, cancelled=cancelled)
+        resident_proof, resident_sources = nested_mini_resident_archive_proof(plan, parents, policy=payer, cancelled=cancelled)
         dialogue_caps = nested_mini_dialogue_capacities(plan, parents, policy=payer, cancelled=cancelled)
-        dialogue_proof = nested_mini_dialogue_proof(plan, parents, dialogue_caps, policy=payer, cancelled=cancelled)
+        dialogue_proof = nested_mini_dialogue_proof(plan, parents, dialogue_caps, policy=payer, cancelled=cancelled,
+            resident_sources=resident_sources, activate_residents=True, lifecycle_proof=lifecycle_proof)
         require_nested_mini_latent_replay_inputs(plan, parents, policy=payer, cancelled=cancelled)
         working_slots = nested_mini_working_slots(plan, parents, policy=payer, cancelled=cancelled)
-        require_nested_mini_working_inputs(plan, parents, working_slots, policy=payer, cancelled=cancelled)
+        cold_slots = working_slots - nested_mini_active_resident_count(plan, resident_sources)
+        require_nested_mini_working_inputs(plan, parents, cold_slots, policy=payer, cancelled=cancelled, resident_sources=resident_sources)
         stage = outputs.track(stage_mini_connected_nested_retained_regions(engine, plan, parents, policy=payer, cancelled=cancelled))
         expert_growth, depth_growth = prepare_mini_connected_nested_growth(stage, plan, policy=payer, cancelled=cancelled)
         router_growth = combine_mini_connected_nested_router_growth(plan)
@@ -342,23 +352,34 @@ def stage_private_mini_connected_nested_birth(request, lease, *, cancelled=None)
             # proven pending text replay may continue in its original group.
             with _open_mini_connected_genesis_stores(storage, scratch / "application", payer, cancelled=cancelled) as stores:
                 adopt_nested_mini_connected_conversation(stores.conversation_ledger, plan, parents, payer=payer, cancelled=cancelled)
-                if adopt_nested_mini_dialogue(stores.conversation_ledger, plan, parents, dialogue_caps, policy=payer, cancelled=cancelled) != dialogue_proof:
+                if stage_nested_mini_resident_archive(stores.paged_working_memory, plan, parents, policy=payer,
+                        cancelled=cancelled) != (resident_proof, resident_sources):
+                    raise ValueError("Connected Mini nested resident archive changed its exact original selected payload")
+                stage_nested_mini_active_residents(stores.paged_working_memory, plan, parents, resident_sources,
+                    policy=payer, cancelled=cancelled)
+                if stage_mini_merge_lifecycles(stores.paged_working_memory, plan, parents, policy=payer,
+                        cancelled=cancelled) != lifecycle_proof:
+                    raise ValueError("Connected Mini nested lifecycle changed its exact selected source state")
+                if adopt_nested_mini_dialogue(stores.conversation_ledger, plan, parents, dialogue_caps, policy=payer,
+                        cancelled=cancelled, resident_sources=resident_sources, activate_residents=True,
+                        lifecycle_proof=lifecycle_proof) != dialogue_proof:
                     raise ValueError("Connected Mini nested dialogue changed from its exact reviewed windows")
                 app_proof = stage_nested_mini_app_observations(stores.conversation_ledger, plan, parents, policy=payer, cancelled=cancelled)
                 queue_proof = stage_nested_mini_replay_queue(stores.conversation_ledger, plan, parents, training_steps,
-                    policy=payer, cancelled=cancelled)
+                    policy=payer, cancelled=cancelled, lifecycle_episodes=lifecycle_proof["content"]["episodes"])
                 replay_proof = adopt_nested_mini_latent_replay(stores.replay, plan, parents, policy=payer, cancelled=cancelled)
-                working_proof = adopt_nested_mini_cold_working(stores.paged_working_memory, plan, parents, working_slots,
-                    policy=payer, cancelled=cancelled)
+                working_proof = adopt_nested_mini_cold_working(stores.paged_working_memory, plan, parents, cold_slots,
+                    policy=payer, cancelled=cancelled, resident_sources=resident_sources)
                 afterimage_proof = stage_nested_mini_saved_afterimages(stores.paged_working_memory, plan, parents,
-                    policy=payer, cancelled=cancelled)
+                    policy=payer, cancelled=cancelled, lifecycle_proof=lifecycle_proof)
                 outputs.mkdir(engine / "mini-connected-state")
                 application_state = save_application_state(engine, stores, payer, cancelled)
         _require_lease(request, lease)
         if _current(engine, payer)[0] is not None:
             raise ValueError("Connected Mini nested birth cannot overwrite an installed or selected Root")
     return _NestedMergeBirth(request, plan, linked, overlays, application_state, application_inputs, expert_growth, depth_growth, router_growth,
-        replay_proof, working_proof, afterimage_proof, app_proof, working_slots, dialogue_proof, dialogue_caps, training_steps, queue_proof, outputs)
+        replay_proof, working_proof, afterimage_proof, lifecycle_proof, resident_proof, resident_sources, app_proof, working_slots,
+        dialogue_proof, dialogue_caps, training_steps, queue_proof, outputs)
 
 
 def _publish_private_nested_birth(request, lease, birth, *, cancelled=None):
@@ -367,8 +388,11 @@ def _publish_private_nested_birth(request, lease, birth, *, cancelled=None):
     from .mini_connected_merge_afterimages import verify_nested_mini_saved_afterimages
     from .mini_connected_merge_app import verify_nested_mini_app_observations
     from .mini_connected_merge_dialogue import nested_mini_dialogue_capacities, nested_mini_dialogue_proof, verify_nested_mini_dialogue
+    from .mini_connected_merge_lifecycles import mini_merge_lifecycle_proof, verify_mini_merge_lifecycles
     from .mini_connected_merge_replay import (_allow_live_payload, require_nested_mini_latent_replay_inputs, verify_nested_mini_latent_replay,
         verify_nested_mini_replay_queue)
+    from .mini_connected_merge_resident import (nested_mini_active_resident_count, nested_mini_active_resident_sensory_slots,
+        nested_mini_resident_archive_proof, verify_nested_mini_active_residents, verify_nested_mini_resident_archive)
     from .mini_connected_merge_working import nested_mini_working_slots, require_nested_mini_working_inputs, verify_nested_mini_cold_working
     from .mini_connected_merge_sources import require_nested_mini_parent_application
     from .persistence import atomic_write_json
@@ -394,28 +418,44 @@ def _publish_private_nested_birth(request, lease, birth, *, cancelled=None):
             training_steps += require_nested_mini_parent_application(original, parent, policy=payer, cancelled=cancelled)
     if training_steps != birth.training_steps:
         raise ValueError("Connected Mini nested birth changed its exact completed training count")
+    lifecycle_proof = mini_merge_lifecycle_proof(birth.plan, parent_paths, policy=payer, cancelled=cancelled)
+    if lifecycle_proof != birth.lifecycle_proof:
+        raise ValueError("Connected Mini nested birth changed its exact selected lifecycle clocks or bytes")
+    resident_proof, resident_sources = nested_mini_resident_archive_proof(birth.plan, parent_paths, policy=payer, cancelled=cancelled)
+    if (resident_proof, resident_sources) != (birth.resident_archive_proof, birth.resident_sources):
+        raise ValueError("Connected Mini nested birth changed its exact selected parent resident workspaces")
     dialogue_caps = nested_mini_dialogue_capacities(birth.plan, parent_paths, policy=payer, cancelled=cancelled)
     if (dialogue_caps != birth.dialogue_capacities or nested_mini_dialogue_proof(birth.plan, parent_paths, dialogue_caps,
-            policy=payer, cancelled=cancelled) != birth.dialogue_proof):
+            policy=payer, cancelled=cancelled, resident_sources=resident_sources, activate_residents=True,
+            lifecycle_proof=lifecycle_proof) != birth.dialogue_proof):
         raise ValueError("Connected Mini nested birth changed its exact selected parent dialogue")
     require_nested_mini_latent_replay_inputs(birth.plan, parent_paths, policy=payer, cancelled=cancelled)
     if nested_mini_working_slots(birth.plan, parent_paths, policy=payer, cancelled=cancelled) != birth.working_slots:
         raise ValueError("Connected Mini nested birth changed its exact workspace capacity")
-    require_nested_mini_working_inputs(birth.plan, parent_paths, birth.working_slots, policy=payer, cancelled=cancelled)
+    cold_slots = birth.working_slots - nested_mini_active_resident_count(birth.plan, resident_sources)
+    require_nested_mini_working_inputs(birth.plan, parent_paths, cold_slots,
+        policy=payer, cancelled=cancelled, resident_sources=resident_sources)
     verify_application_state(engine, birth.application_state, payer, cancelled)
     verify_nested_mini_dialogue(engine, request.storage.name, birth.application_state["conversation"],
-        min(capacity for _, capacity in dialogue_caps), birth.dialogue_proof, policy=payer, cancelled=cancelled)
+        min(capacity for _, capacity in dialogue_caps), birth.dialogue_proof, policy=payer, cancelled=cancelled,
+        sensory_slots=nested_mini_active_resident_sensory_slots(birth.plan, resident_sources), lifecycle_proof=lifecycle_proof)
+    verify_mini_merge_lifecycles(engine, descriptor, birth.application_state["working"], lifecycle_proof, policy=payer, cancelled=cancelled)
     if (birth.app_observation_proof["rows"] or birth.replay_queue_proof["pending"] or birth.saved_afterimage_proof["owners"]) and not _allow_live_payload(birth.plan, payer):
         raise ValueError("Connected Mini inherited App, replay, or afterimage source policy changed before selected publication")
     verify_nested_mini_app_observations(engine, descriptor, birth.application_state["conversation"],
         birth.app_observation_proof, policy=payer, cancelled=cancelled)
-    verify_nested_mini_replay_queue(engine, descriptor, birth.application_state["conversation"],
-        birth.replay_queue_proof, policy=payer, cancelled=cancelled)
+    completed_replay_sources = verify_nested_mini_replay_queue(engine, descriptor, birth.application_state["conversation"],
+        birth.replay_queue_proof, policy=payer, cancelled=cancelled, lifecycle_episodes=lifecycle_proof["content"]["episodes"])
+    witnessed_completions = any(parent.brain_id in completed_replay_sources for parent in birth.plan.parents)
     verify_nested_mini_latent_replay(engine, request.storage.name, birth.application_state["replay"],
         descriptor["shape"]["dModel"], birth.latent_replay_proof, policy=payer, cancelled=cancelled)
+    verify_nested_mini_active_residents(engine, birth.application_state["working"], birth.plan, parent_paths, resident_sources,
+        policy=payer, cancelled=cancelled)
     verify_nested_mini_cold_working(engine, request.storage.name, birth.application_state["working"], descriptor["shape"]["dModel"],
-        len(descriptor["regions"]), birth.working_page_proof, policy=payer, cancelled=cancelled)
+        len(descriptor["regions"]), birth.working_page_proof, policy=payer, cancelled=cancelled, proved_resident=bool(resident_sources))
     verify_nested_mini_saved_afterimages(engine, descriptor, birth.application_state["working"], birth.saved_afterimage_proof,
+        policy=payer, cancelled=cancelled)
+    verify_nested_mini_resident_archive(engine, descriptor, birth.application_state["working"], resident_proof,
         policy=payer, cancelled=cancelled)
     _verify_regional_overlays(engine, descriptor, birth.selected_overlays, payer, cancelled)
     bank = birth.selected_link_bank
@@ -438,6 +478,14 @@ def _publish_private_nested_birth(request, lease, birth, *, cancelled=None):
     _check(cancelled)
     if _current(engine, payer)[0] is not None:
         raise ValueError("Connected Mini nested birth cannot overwrite a selected Root")
+    if (resident_proof["owners"] or lifecycle_proof["content"]["owners"] or witnessed_completions
+            or birth.replay_queue_proof["pending"]) and not _allow_live_payload(birth.plan, payer):
+        raise ValueError("Connected Mini resident, lifecycle, or replay source exclusions changed during Root selection")
+    from .unlearning_fence import read_source_fence
+
+    if any(read_source_fence(owner, policy=payer) is not None
+           for owner in birth.replay_queue_proof.get("appSourceOwners", ())):
+        raise ValueError("Connected Mini replay's original App source was excluded before Root selection")
     try:
         atomic_write_json(engine / "brain.json", selected)
     except BaseException:
@@ -495,7 +543,7 @@ def assemble_private_mini_connected(request, lease, *, cancelled=None, progress=
             if descriptor.get("inheritedModalitySelectors"):
                 raise ValueError("Connected Mini nested state is staged; ordinary assembly cannot overwrite inherited selector or application state")
             from .full_merge import _inside
-            from .mini_connected_merge_replay import verify_nested_mini_latent_replay
+            from .mini_connected_merge_replay import verify_nested_mini_latent_replay, verify_nested_mini_replay_queue
             from .mini_connected_merge_solo import stage_initial_mini_cold_state
             from .mini_connected_merge_working import verify_nested_mini_cold_working
             from .unlearning_fence import read_source_fence
@@ -519,12 +567,49 @@ def assemble_private_mini_connected(request, lease, *, cancelled=None, progress=
 
                     def verify_genesis(selected):
                         width = descriptor["shape"]["dModel"]
+                        resident = proof.get("resident")
+                        lifecycle = proof.get("lifecycle")
                         verify_nested_mini_latent_replay(engine, storage.name, selected["replay"], width, proof["replay"],
                                                         policy=payer, cancelled=cancelled)
+                        if "queue" in proof:
+                            verify_nested_mini_replay_queue(engine, descriptor, selected["conversation"], proof["queue"],
+                                policy=payer, cancelled=cancelled,
+                                lifecycle_episodes=None if lifecycle is None else lifecycle["proof"]["content"]["episodes"])
                         verify_nested_mini_cold_working(engine, storage.name, selected["working"], width,
-                            len(descriptor["regions"]), proof["working"], policy=payer, cancelled=cancelled)
-                        if (proof["replay"]["rows"] or proof["working"]["rows"]) and any(
-                                read_source_fence(owner, policy=payer) is not None for owner in parent_paths):
+                            len(descriptor["regions"]), proof["working"], policy=payer, cancelled=cancelled,
+                            proved_resident=resident is not None)
+                        if resident is not None:
+                            from .mini_connected_merge_dialogue import verify_nested_mini_dialogue
+                            from .mini_connected_merge_resident import (nested_mini_active_resident_sensory_slots,
+                                nested_mini_resident_archive_proof, verify_nested_mini_active_residents, verify_nested_mini_resident_archive)
+
+                            plan, sources = resident["plan"], resident["sources"]
+                            if nested_mini_resident_archive_proof(plan, parent_paths, policy=payer,
+                                    cancelled=cancelled) != (resident["archive"], sources):
+                                raise ValueError("Initial Mini resident source changed before publication")
+                            verify_nested_mini_resident_archive(engine, descriptor, selected["working"], resident["archive"],
+                                policy=payer, cancelled=cancelled)
+                            verify_nested_mini_active_residents(engine, selected["working"], plan, parent_paths, sources,
+                                policy=payer, cancelled=cancelled)
+                            verify_nested_mini_dialogue(engine, storage.name, selected["conversation"], min(item[1] for item in resident["caps"]),
+                                resident["dialogue"], policy=payer, cancelled=cancelled,
+                                sensory_slots=nested_mini_active_resident_sensory_slots(plan, sources),
+                                lifecycle_proof=None if lifecycle is None else lifecycle["proof"])
+                        if lifecycle is not None:
+                            from .mini_connected_merge_dialogue import verify_nested_mini_dialogue
+                            from .mini_connected_merge_lifecycles import mini_merge_lifecycle_proof, verify_mini_merge_lifecycles
+
+                            expected = lifecycle["proof"]
+                            if mini_merge_lifecycle_proof(lifecycle["plan"], parent_paths, policy=payer, cancelled=cancelled) != expected:
+                                raise ValueError("Initial Mini lifecycle source changed before publication")
+                            verify_mini_merge_lifecycles(engine, descriptor, selected["working"], expected, policy=payer, cancelled=cancelled)
+                            if resident is None:
+                                verify_nested_mini_dialogue(engine, storage.name, selected["conversation"],
+                                    min(item[1] for item in lifecycle["caps"]), lifecycle["dialogue"], policy=payer,
+                                    cancelled=cancelled, lifecycle_proof=expected)
+                        source_owners = set(parent_paths) | set(proof.get("queue", {}).get("appSourceOwners", ()))
+                        if (proof["replay"]["rows"] or proof["working"]["rows"] or "queue" in proof) and any(
+                                read_source_fence(owner, policy=payer) is not None for owner in source_owners):
                             raise ValueError("Initial Mini cold source exclusions changed before publication")
                         _require_lease(request, lease)
 

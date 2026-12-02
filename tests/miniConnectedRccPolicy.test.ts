@@ -287,10 +287,10 @@ describe("Connected Mini cold Load resource policy", () => {
       regionalExecution: { ...settings.regionalExecution!, routes: [settings.regionalExecution!.routes[0]!] } }, 3)).toThrow(/each.*region/i);
   });
 
-  it("rounds the wider original region's shortfall as separate K/V files", () => {
+  it("sizes each original region's resident context and rounds separate K/V files", () => {
     expect(priceMiniConnectedRegionalKv([{ width: 32, layers: 1, workspaceSlots: 8 }, { width: 64, layers: 1, workspaceSlots: 8 }],
-      16, 8, 4096, 32000)).toEqual({ residentBytes: 32000, scratchBytes: 16384,
-      largestColdPageBytes: 4096, regions: [{ regionId: "mini-region-0", scratchBytes: 0 }, { regionId: "mini-region-1", scratchBytes: 16384 }] });
+      16, 8, 4096, 32000)).toEqual({ residentBytes: 32000, regionResidentBytes: [13920, 18080], scratchBytes: 16384,
+      largestColdPageBytes: 4096, regions: [{ regionId: "mini-region-0", scratchBytes: 8192 }, { regionId: "mini-region-1", scratchBytes: 8192 }] });
   });
 
   it("does not charge every cold page against the primary disk when the selected external drive can hold it", () => {

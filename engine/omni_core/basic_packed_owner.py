@@ -29,6 +29,7 @@ import weakref
 
 import torch
 
+from .basic_best_work_reads import host_read
 from .basic_native_kernel import (BASIC_SCRATCH_BYTES, basic_library_name,
     BASIC_EXPORTS, load_basic_native_kernel, require_basic_kernel_success)
 from .basic_kernel_bindings import capture_basic_kernel_bindings, require_basic_kernel_bindings
@@ -730,6 +731,8 @@ class BasicPackedOwner(NativePackedModuleMixin, torch.nn.Module):
             raise
 
     def forward(self, activity):
+        borrowed = host_read("matrix", self, activity)
+        if borrowed is not NotImplemented: return borrowed
         from .basic_learning import current_basic_learning_step
         step = current_basic_learning_step(self)
         if step is not None:

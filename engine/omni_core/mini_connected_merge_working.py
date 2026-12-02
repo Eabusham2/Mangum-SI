@@ -65,10 +65,10 @@ def _working_image(engine, owner, receipt, policy, cancelled):
             yield db
 
 
-def _checked_pages(db, width, regions, policy, cancelled, *, allow_payload=None, solo_root=None):
+def _checked_pages(db, width, regions, policy, cancelled, *, allow_payload=None, solo_root=None, proved_resident=False):
     from .mini_connected_resident_working import _schema as _resident_working_schema
 
-    if _resident_working_schema(db):
+    if _resident_working_schema(db) and not proved_resident:
         raise ValueError("Connected Mini nested Merge cannot yet adopt its selected resident working activity")
     shape, extent = json.dumps([width]), width * 4
     baseline, elapsed = read_mini_connected_working_clock(db)
@@ -117,12 +117,15 @@ def _windows(plan):
         yield group, sum(widths[:start]), sum(widths[start:stop]), sum(widths[stop:])
 
 
-def require_nested_mini_working_inputs(plan, parents, maximum_pages, *, policy, cancelled=None):
+def require_nested_mini_working_inputs(plan, parents, maximum_pages, *, policy, cancelled=None, resident_sources=None):
+    from .mini_connected_merge_resident import proved_mini_resident_slots
+
     allowed, count = nested_mini_opaque_payload_guard(plan, parents, policy, cancelled), 0
     for group, _left, width, _right in _windows(plan):
         with _working_image(parents[group.brain_id], group.brain_id, group.application_state["working"], policy, cancelled) as db:
             for _ in _checked_pages(db, width, group.region_count, policy, cancelled, allow_payload=allowed,
-                    solo_root=None if group.solo is None else group.selected_root):
+                    solo_root=None if group.solo is None else group.selected_root,
+                    proved_resident=proved_mini_resident_slots(group, resident_sources) is not None):
                 count += 1
                 if count > maximum_pages:
                     raise ValueError("Connected Mini nested Merge cannot preserve all working pages in the selected fixed workspace")
@@ -148,10 +151,12 @@ def _append_proof(digest, sequence, page, updated, checksum, raw):
     digest.update((json.dumps(header, separators=(",", ":")) + "\n").encode("ascii"))
 
 
-def adopt_nested_mini_cold_working(destination, plan, parents, maximum_pages, *, policy, cancelled=None):
+def adopt_nested_mini_cold_working(destination, plan, parents, maximum_pages, *, policy, cancelled=None, resident_sources=None):
+    from .mini_connected_merge_resident import proved_mini_resident_slots
+
     if (type(destination) is not PagedWorkingMemory or destination.policy is not policy or destination.activity_clock_bound
             or type(policy) is not ResourcePolicy or type(plan) is not MiniConnectedFlattenedPlan or type(maximum_pages) is not int
-            or maximum_pages < 1 or type(parents) is not dict or set(parents) != {group.brain_id for group in plan.parents}):
+            or maximum_pages < 0 or type(parents) is not dict or set(parents) != {group.brain_id for group in plan.parents}):
         raise ValueError("Connected Mini nested working pages need their exact private grouped workspace and original sources")
     closure, count, census, clocked = destination.path.resolve(strict=True), 0, sha256(), False
     allowed = nested_mini_opaque_payload_guard(plan, parents, policy, cancelled)
@@ -172,7 +177,8 @@ def adopt_nested_mini_cold_working(destination, plan, parents, maximum_pages, *,
                     require_snapshot_source_fence(group.brain_id, root, source, policy=policy)
                     with _working_image(source, group.brain_id, group.application_state["working"], policy, cancelled) as db:
                         for _, old_page, updated, data, _, _, metadata, region, source_now, source_at in _checked_pages(
-                                db, width, group.region_count, policy, cancelled, allow_payload=allowed, solo_root=None if group.solo is None else root):
+                                db, width, group.region_count, policy, cancelled, allow_payload=allowed, solo_root=None if group.solo is None else root,
+                                proved_resident=proved_mini_resident_slots(group, resident_sources) is not None):
                             count += 1
                             if count > maximum_pages:
                                 raise ValueError("Connected Mini nested Merge cannot preserve all working pages in the selected fixed workspace")
@@ -209,13 +215,14 @@ def adopt_nested_mini_cold_working(destination, plan, parents, maximum_pages, *,
     return {"rows": count, "sha256": census.hexdigest(), "clockBound": clocked}
 
 
-def verify_nested_mini_cold_working(engine, owner, receipt, width, regions, expected, *, policy, cancelled=None):
+def verify_nested_mini_cold_working(engine, owner, receipt, width, regions, expected, *, policy, cancelled=None, proved_resident=False):
     count, census = 0, sha256()
     with _working_image(engine, owner, receipt, policy, cancelled) as db:
         baseline, elapsed = read_mini_connected_working_clock(db)
         if baseline is not None and (baseline != {"activityAt": 0.0, "wallAt": None} or elapsed != 0.0):
             raise ValueError("Connected Mini selected nested working state changed its private clock genesis")
-        for sequence, page, updated, _payload, checksum, raw, *_details in _checked_pages(db, width, regions, policy, cancelled):
+        for sequence, page, updated, _payload, checksum, raw, *_details in _checked_pages(db, width, regions, policy, cancelled,
+                proved_resident=proved_resident):
             count += 1
             if sequence != count:
                 raise ValueError("Connected Mini selected nested working state changed its private sequence")

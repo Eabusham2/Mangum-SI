@@ -72,8 +72,8 @@ class EngineSchemaLockContractFixtures(unittest.TestCase):
                 patch.object(sysconfig, "get_platform", return_value="win-amd64"):
             self.assertEqual(INSTALLER.current_target(), "windows-x86_64")
 
-    def test_unlocked_windows_python_abis_are_rejected_by_automatic_selection(self):
-        for abi, error in (("win-arm64", "Native Windows ARM64 is not a locked worker target"),
+    def test_native_arm64_uses_source_recipe_and_unsupported_windows_abis_are_rejected(self):
+        for abi, error in (("win-arm64", "Native Windows ARM64 uses scripts/prepare-windows-arm64-runtime"),
                            ("win32", "Unsupported engine lock target")):
             with self.subTest(abi=abi), patch.object(INSTALLER.sys, "platform", "win32"), \
                     patch.object(INSTALLER.platform, "machine", return_value="AMD64"), \

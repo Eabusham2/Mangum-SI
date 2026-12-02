@@ -4,6 +4,8 @@ import pytest
 
 from omni_core.mini_connected_adoption import MiniConnectedLoadPlan
 from omni_core.mini_connected_load_authority import _descriptor
+from omni_core.mini_connected_merge import MiniConnectedAssemblyPlan, MiniConnectedParentSource
+from omni_core.offload import ResourcePolicy
 
 
 def _wire(storage):
@@ -18,6 +20,17 @@ def _wire(storage):
         "storagePoolBytes": 65536, "requiredStorageBytes": 4096,
         "pager": {"cpuHotBytes": 320, "residentBytes": 512, "tileBytes": 128, "pageTokens": 8, "scratchBytes": 0}
     }
+
+
+def test_connected_merge_validates_the_primary_cpu_plan_without_load_only_region_scratch(tmp_path):
+    storage = tmp_path.resolve() / "merged-mini"
+    engine = storage / "engine"
+    engine.mkdir(parents=True)
+    payer = ResourcePolicy(engine, shared_resource_owner_id=storage.name, shared_storage_pool_bytes=65536,
+        hardware_tier="micro", execution_device="cpu", include_accelerator_memory=False)
+    parents = tuple(MiniConnectedParentSource(name, f"merge/parents/{name}/engine", "a" * 64, "b" * 64)
+        for name in ("first-mini", "second-mini"))
+    MiniConnectedAssemblyPlan(payer, parents, 320, 512, 0, 128, 8).require(storage)
 
 
 def test_connected_load_constructs_an_owned_cpu_payer_with_reviewed_ram_preference(tmp_path):

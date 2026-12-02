@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { stableWindowsReleaseMode } from "../scripts/windows-arm64-release-mode.mjs";
 
-it("keeps the unregistered x64 worker default and validates both manual native inputs", () => {
+it("builds the unregistered ARM64 worker natively and validates both manual bundle inputs", () => {
   expect(stableWindowsReleaseMode("push", "", "")).toMatchObject({ useNative: false, windowsMatrix: { include: [
-    { arch: "x64", worker_arch: "x64" }, { arch: "arm64", worker_arch: "x64" }
+    { arch: "x64", python_arch: "x64", worker_arch: "x64" }, { arch: "arm64", python_arch: "arm64", worker_arch: "arm64" }
   ] } });
   const pin = "a".repeat(64);
   expect(stableWindowsReleaseMode("workflow_dispatch", "256", pin)).toMatchObject({ useNative: true, runId: "256", pin,
@@ -27,7 +27,8 @@ it("prefers a registered native package only for the exact verified stable tag a
       useNative: true, runId: "54321", pin, windowsMatrix: { include: [{ arch: "x64" }] }
     });
   }
-  expect(stableWindowsReleaseMode("push", "", "", { ...selection, tag: "v2.2.0" })).toMatchObject({ useNative: false });
+  expect(stableWindowsReleaseMode("push", "", "", { ...selection, tag: "v2.2.0" })).toMatchObject({ useNative: false,
+    windowsMatrix: { include: [{ arch: "x64", worker_arch: "x64" }, { arch: "arm64", worker_arch: "arm64" }] } });
   expect(() => stableWindowsReleaseMode("push", "", "", { ...selection, commit: "d".repeat(40) })).toThrow(/exact verified commit/);
   expect(() => stableWindowsReleaseMode("push", "", "", { ...selection, registration: selection.registration + "\n" }))
     .toThrow(/registration/);

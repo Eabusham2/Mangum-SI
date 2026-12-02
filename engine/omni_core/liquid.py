@@ -147,3 +147,7 @@ class LiquidController(nn.Module):
             "ponder_scale": 0.5 + raw[:, 3] * 2.5,
         }
         return hidden, controls
+
+
+from .exact_prefix_reuse import register_native_pure_module as _register_wave_liquid_module
+_register_wave_liquid_module(globals())

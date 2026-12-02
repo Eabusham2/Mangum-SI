@@ -22,6 +22,7 @@ from .basic_native_kernel import require_basic_kernel_success
 from .basic_packed_owner import (_BasicOutputStorage, _Fence, _tensor_binding, _safe_bytes,
     BasicOwnerCleanupPending, BasicSourceIntegrityError)
 from . import basic_tables as T
+from .basic_best_work_reads import host_read
 
 
 _KEY = object()
@@ -102,6 +103,8 @@ class BasicRMSNorm(_GainView):
     @property
     def eps(self): return require_basic_gain(self)[0].eps
     def forward(self, inputs):
+        borrowed = host_read("rms", self, inputs)
+        if borrowed is not NotImplemented: return borrowed
         from .basic_learning import current_basic_learning_step
         step = current_basic_learning_step(self.gain_owner)
         if step is not None:
@@ -120,6 +123,8 @@ class BasicPackedScalar(_GainView):
     @property
     def base(self): return require_basic_gain(self)[0].base
     def forward(self):
+        borrowed = host_read("scalar", self)
+        if borrowed is not NotImplemented: return borrowed
         from .basic_learning import current_basic_learning_step
         step = current_basic_learning_step(self.gain_owner)
         if step is not None:

@@ -1,4 +1,4 @@
-"""Host-owned, verifiable file tasks for autonomous same-brain practice.
+"""Host-owned, verifiable file and answer tasks for autonomous same-brain practice.
 
 The actor has a tiny *data* interface, not Python, a shell, or a host file tool.
 Fixtures are generated independently of the actor; expected results never enter
@@ -12,6 +12,7 @@ caller's responsibility. This module neither constructs nor trains a brain.
 """
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 import csv
 from dataclasses import dataclass
@@ -43,8 +44,12 @@ _FOLDER = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 _RESERVED_FOLDER = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\Z")
 _OWNER_FAMILY = re.compile(r"owner-[a-z][a-z0-9-]{0,35}\Z")
 _XML_DECLARED_ENCODING = re.compile(r"""\ufeff?<\?xml[ \t\r\n]+[^?]*\bencoding[ \t\r\n]*=[ \t\r\n]*(['"])([^'"]+)\1""")
-_RULE_COMPARISONS = frozenset(("json-checks", "text-checks"))
-_OWNER_COMPARISONS = _RULE_COMPARISONS | {"json-value", "toml-value", "csv-row-multiset", "text-line-multiset", "xml-tree"}
+_RULE_COMPARISONS = frozenset(("json-checks", "jsonl-checks", "text-checks"))
+_OWNER_COMPARISONS = _RULE_COMPARISONS | {
+    "json-value", "jsonl-record-multiset", "toml-value", "csv-row-multiset", "text-line-multiset", "xml-tree"}
+_JSONL_SUFFIXES = (".jsonl", ".ndjson")
+_JSON_STRING_MARK = re.compile(r'["\\\r\n]')
+_SURROGATE_RUN = re.compile(r"[\ud800-\udfff]+")
 _TEXT_CHECK_FIELDS = {"contains": ("text",), "not-contains": ("text",), "contains-input": ("source",),
     "ordered": ("texts",), "occurrences": ("text", "min", "max")}
 _JSON_TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "number": Decimal, "null": type(None)}
@@ -55,10 +60,11 @@ _NOT_FOUND = object()
 _BLOCK = 65536
 _CHUNKED_OUTPUT_BYTES = 4096
 _OUTPUT_ARGUMENT_BYTES = 512
+_ANSWER_RECORD = "practice-answer.txt"
 _ACTION_KEYS = {"inspect": {"action"}, "list": {"action"}, "plan": {"action", "content"},
     "read": {"action", "path"}, "write": {"action", "path", "content"},
     "append": {"action", "path", "content"}, "copy": {"action", "path", "source"},
-    "remove": {"action", "path"}, "finish": {"action"}}
+    "remove": {"action", "path"}, "submit": {"action", "content"}, "finish": {"action"}}
 _ISSUER = object()
 _ISSUED = weakref.WeakKeyDictionary()
 
@@ -146,6 +152,18 @@ def _precise_json(text):
                       parse_float=Decimal, parse_constant=reject_constant)
 
 
+def _jsonl_lines(text):
+    # A record terminator isn't an extra record; a blank line is invalid.
+    return text.removesuffix("\n").split("\n") if text else []
+
+
+def _jsonl_records(text):
+    lines = _jsonl_lines(text)
+    if len(lines) > 512:
+        raise ValueError("JSON Lines exceeds its bounded record count")
+    return [_precise_json(line) for line in lines]
+
+
 def _bounded_json_index(value):
     return type(value) is Decimal and 0 <= value <= 4096 and value == value.to_integral_value()
 
@@ -194,7 +212,7 @@ def _json_input_reduction(rows, reduction, item_path):
     return (min if reduction == "min" else max)(values)
 
 
-def _json_check_spec(text, inputs):
+def _json_check_spec(text, inputs, *, allow_jsonl_inputs=False):
     value = _precise_json(text)
     if type(value) is not dict or set(value) != {"checks"} or type(value["checks"]) is not list or not 1 <= len(value["checks"]) <= 32:
         raise ValueError("Expected one bounded JSON check list")
@@ -215,7 +233,8 @@ def _json_check_spec(text, inputs):
             if type(name) is not str or name not in inputs:
                 raise ValueError("JSON check may reference only an immutable declared input")
             if name not in frozen_inputs:
-                frozen_inputs[name] = _precise_json(inputs[name].decode("utf-8"))
+                parse = _jsonl_records if allow_jsonl_inputs and name.endswith(_JSONL_SUFFIXES) else _precise_json
+                frozen_inputs[name] = parse(inputs[name].decode("utf-8"))
             frozen_value = _json_at_path(frozen_inputs[name], _json_path(input_path))
             if frozen_value is _NOT_FOUND:
                 raise ValueError("JSON check's declared input path does not exist")
@@ -338,6 +357,8 @@ def _owner_output_value(mode, raw, inputs=None):
     text = raw.decode("utf-8")
     if mode == "json-value":
         return _json_value(_precise_json(text))
+    if mode == "jsonl-record-multiset":
+        return Counter(map(_json_value, _jsonl_records(text)))
     if mode == "toml-value":
         return _toml_value(tomllib.loads(text, parse_float=Decimal))
     if mode == "xml-tree":
@@ -346,8 +367,8 @@ def _owner_output_value(mode, raw, inputs=None):
         # recursion. XML text and tail whitespace are part of the result.
         return tuple((node.tag, tuple(sorted(node.attrib.items())), node.text or "", node.tail or "", len(node))
                      for node in root.iter())
-    if mode == "json-checks":
-        return _json_check_spec(text, inputs or {})
+    if mode in ("json-checks", "jsonl-checks"):
+        return _json_check_spec(text, inputs or {}, allow_jsonl_inputs=mode == "jsonl-checks")
     if mode == "csv-row-multiset":
         rows = list(csv.reader(io.StringIO(text, newline=""), strict=True))
         if not rows or not rows[0] or not all(rows[0]) or len(set(rows[0])) != len(rows[0]) or any(
@@ -370,9 +391,15 @@ def _required_value_bytes(value):
     while values:
         item = values.pop()
         if type(item) is str:
-            # A JSON escape may decode to an unpaired surrogate. Do not let
-            # that field prevent fencing the other, valid decoded strings.
-            yield item.encode("utf-8", errors="surrogatepass")
+            try:
+                raw = item.encode("utf-8")
+            except UnicodeEncodeError:
+                # Keep the exact decoded byte identity, but also inspect the
+                # valid text on either side of invalid escaped code points.
+                yield item.encode("utf-8", errors="surrogatepass")
+                yield from (part.encode("utf-8") for part in _SURROGATE_RUN.split(item) if part)
+            else:
+                yield raw
         elif type(item) in (int, Decimal):
             yield str(item).encode("ascii")
             if type(item) is Decimal and item.is_finite():
@@ -391,10 +418,45 @@ def _required_value_bytes(value):
             values.extend(item.values())
 
 
+def _json_source_bytes(text):
+    try:
+        value = _precise_json(text)
+    except (ValueError, InvalidOperation, RecursionError):
+        # An intermediate write is journaled even when malformed and can
+        # be replayed after a later repair. Decode complete string tokens
+        # for source inspection without relaxing the outcome verifier.
+        start, escaped = None, -1
+        for match in _JSON_STRING_MARK.finditer(text):
+            mark, index = match[0], match.start()
+            if mark in "\r\n":
+                start = None  # Literal newlines cannot be inside JSON strings.
+            elif index == escaped:
+                continue
+            elif mark == '"':
+                if start is None:
+                    start = index
+                else:
+                    token, start = text[start:index + 1], None
+                    try:
+                        decoded = json.loads(token)
+                    except ValueError:
+                        continue
+                    yield from _required_value_bytes(decoded)
+            elif start is not None:
+                escaped = index + 1
+    else:
+        yield from _required_value_bytes(value)
+
+
 def _structured_source_bytes(name, raw, mode=None):
     """Check decoded values as well as the original bytes. Never execute a fixture."""
     if mode == "json-checks":
         mode = "json-value"
+    if mode in ("jsonl-record-multiset", "jsonl-checks") or (
+            name.endswith(_JSONL_SUFFIXES) and mode not in ("json-value", "toml-value", "csv-row-multiset", "xml-tree")):
+        for line in _jsonl_lines(raw.decode("utf-8")):
+            yield from _json_source_bytes(line)
+        return
     if mode not in ("json-value", "toml-value", "csv-row-multiset", "xml-tree"):
         extension = name.rsplit(".", 1)[-1]
         mode = {"json": "json-value", "toml": "toml-value", "csv": "csv-row-multiset", "xml": "xml-tree"}.get(extension)
@@ -427,11 +489,12 @@ def _structured_source_bytes(name, raw, mode=None):
                     comment = line[match.end():].strip(" \t\r")
                     if comment:
                         yield comment.encode("utf-8")
-        if mode == "csv-row-multiset":
+        if mode == "json-value":
+            yield from _json_source_bytes(text)
+        elif mode == "csv-row-multiset":
             yield from _required_value_bytes(list(csv.reader(io.StringIO(text, newline=""), strict=True)))
         else:
-            data = _precise_json(text) if mode == "json-value" else tomllib.loads(text, parse_float=Decimal)
-            yield from _required_value_bytes(data)
+            yield from _required_value_bytes(tomllib.loads(text, parse_float=Decimal))
     except _OWNER_PARSE_ERRORS:
         # Malformed files still get the raw check and cannot pass their
         # structured verifier. No partial parse can make an output successful.
@@ -448,8 +511,9 @@ def _owner_output_matches(mode, actual, expected, inputs=None):
     if actual is None:
         return False
     try:
-        if mode == "json-checks":
-            return _json_checks_match(_precise_json(actual.decode("utf-8")), _owner_output_value(mode, expected, inputs))
+        if mode in ("json-checks", "jsonl-checks"):
+            parse = _jsonl_records if mode == "jsonl-checks" else _precise_json
+            return _json_checks_match(parse(actual.decode("utf-8")), _owner_output_value(mode, expected, inputs))
         if mode == "text-checks":
             return _text_checks_match(actual, _owner_output_value(mode, expected, inputs))
         return _owner_output_value(mode, actual) == _owner_output_value(mode, expected)
@@ -554,6 +618,7 @@ class PracticeTaskContract:
     chunked_outputs: tuple = ()
     absent_outputs: tuple = ()
     copy_outputs: tuple = ()
+    answer_required: bool = False
 
     @property
     def input_files(self):
@@ -570,6 +635,10 @@ class PracticeTaskContract:
     @property
     def workspace_files(self):
         return self.input_files + self.result_files
+
+    @property
+    def readable_files(self):
+        return tuple(name for name in self.workspace_files if not self.answer_required or name != _ANSWER_RECORD)
 
     @property
     def fixture_sha256(self):
@@ -611,6 +680,9 @@ class PracticeTaskContract:
             value["copyOutputs"] = dict(self.copy_outputs)
         if self.chunked_outputs:
             value["chunkedOutputs"] = list(self.chunked_outputs)
+        if self.answer_required:
+            value["outputFiles"].remove(_ANSWER_RECORD)
+            value["answerRequired"] = True
         return value
 
 
@@ -639,8 +711,8 @@ def owner_practice_source_bytes(contract, *, include_hidden_rules=True):
                     yield from (literal.encode("utf-8") for literal in args)
                 elif op == "occurrences" and args[1] > 0:
                     yield args[0].encode("utf-8")
-        elif mode == "json-checks":
-            for op, _path, args in _json_check_spec(raw.decode("utf-8"), inputs):
+        elif mode in ("json-checks", "jsonl-checks"):
+            for op, _path, args in _owner_output_value(mode, raw, inputs):
                 if op == "equals":
                     # Input references resolve to required values too.
                     yield from _required_value_bytes(args[0])
@@ -665,9 +737,16 @@ def create_owner_practice_contract(seed, family, case, max_turns=24):
     if (type(seed) is not int or not 0 <= seed < 1 << 52 or type(family) is not str
             or not _OWNER_FAMILY.fullmatch(family) or type(max_turns) is not int or max_turns != 24):
         raise ValueError("Owner practice contract has an invalid identity or turn budget")
-    if (type(case) is not dict or not {"instruction", "inputs", "expectedOutputs"} <= set(case)
-            or set(case) - {"instruction", "inputs", "initialOutputs", "expectedOutputs", "outputComparisons", "chunkedOutputs", "absentOutputs", "copyOutputs"}):
-        raise ValueError("Owner practice cases accept only an instruction and private file data")
+    if (type(case) is not dict or not {"instruction", "inputs"} <= set(case)
+            or not {"expectedOutputs", "expectedAnswer"} & set(case)
+            or set(case) - {"instruction", "inputs", "initialOutputs", "expectedOutputs", "outputComparisons",
+                            "chunkedOutputs", "absentOutputs", "copyOutputs", "expectedAnswer", "answerComparison"}):
+        raise ValueError("Owner practice cases need an instruction and private output or answer checks")
+    answer_required = "expectedAnswer" in case
+    answer_mode = case.get("answerComparison", "bytes")
+    if (("answerComparison" in case and not answer_required) or type(answer_mode) is not str
+            or answer_mode not in _OWNER_COMPARISONS and answer_mode != "bytes"):
+        raise ValueError("Owner practice answer comparison needs a declared answer and a known mode")
 
     chunked = case.get("chunkedOutputs", [])
     if (type(chunked) is not list or len(chunked) > 12 or any(type(name) is not str for name in chunked)
@@ -706,7 +785,19 @@ def create_owner_practice_contract(seed, family, case, max_turns=24):
     if (type(comparisons) is not dict
             or any(type(mode) is not str or mode not in _OWNER_COMPARISONS for mode in comparisons.values())):
         raise ValueError("Owner practice output comparisons must specify known modes for declared outputs")
-    inputs, initial, expected = files("inputs", 2048), files("initialOutputs", 512), files("expectedOutputs", 384, not absent and not copies)
+    inputs, initial, expected = files("inputs", 2048), files("initialOutputs", 512), files(
+        "expectedOutputs", 384, not absent and not copies and not answer_required)
+    if answer_required:
+        if (_ANSWER_RECORD in {name for name, _ in inputs + initial + expected}
+                or _ANSWER_RECORD in absent or _ANSWER_RECORD in copies
+                or _ANSWER_RECORD in chunked or _ANSWER_RECORD in comparisons):
+            raise ValueError("The verified answer record is reserved and cannot be a practice file")
+        answer = text(case["expectedAnswer"], _CHUNKED_OUTPUT_BYTES if answer_mode in _RULE_COMPARISONS else 384)
+        if answer_mode not in _RULE_COMPARISONS and not _submitted_answer_fits(case["expectedAnswer"]):
+            raise ValueError("Owner practice answer exceeds the native action budget")
+        expected += ((_ANSWER_RECORD, answer),)
+        if answer_mode != "bytes":
+            comparisons = {**comparisons, _ANSWER_RECORD: answer_mode}
     sources = {**dict(inputs), **{name: raw for name, raw in initial if name in absent}}
     if (set(copies) & (set(dict(expected)) | set(chunked) | set(comparisons))
             or any(source not in sources for source in copies.values())):
@@ -732,14 +823,15 @@ def create_owner_practice_contract(seed, family, case, max_turns=24):
         raise ValueError("Owner practice requires actual work; initial outputs already pass")
     # Reject cases the existing write route could not possibly generate.
     for name, raw in expected:
-        if name in chunked or name in copies or comparisons.get(name) in _RULE_COMPARISONS:
+        if (answer_required and name == _ANSWER_RECORD or name in chunked or name in copies
+                or comparisons.get(name) in _RULE_COMPARISONS):
             continue  # The hidden declaration is not an actor-written output.
         if len(json.dumps({"path": name, "content": raw.decode("utf-8")}, ensure_ascii=False,
                          separators=(",", ":")).encode("utf-8")) > _OUTPUT_ARGUMENT_BYTES:
             raise ValueError("Owner practice expected output exceeds the native action budget")
     return PracticeTaskContract(family, seed, max_turns, case["instruction"], inputs, initial, expected,
                                 _canonical(case), tuple(sorted(comparisons.items())), tuple(sorted(chunked)), tuple(sorted(absent)),
-                                tuple(sorted(copies.items())))
+                                tuple(sorted(copies.items())), answer_required)
 
 
 def practice_contract_for_task(row):
@@ -767,9 +859,11 @@ def practice_routes(contract):
     def route(action, properties):
         return {"toolId": "practice.workspace", "action": action, "inputSchema": {
             "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}}
-    routes = (route("inspect", {}), route("list", {}), route("plan", {"content": {"type": "string"}}),
-            route("read", {"path": {"type": "string", "enum": list(contract.workspace_files)}}))
-    writable = [name for name in contract.output_files if name not in dict(contract.copy_outputs)]
+    routes = (route("inspect", {}), route("list", {}), route("plan", {"content": {"type": "string"}}))
+    if contract.readable_files:
+        routes += (route("read", {"path": {"type": "string", "enum": list(contract.readable_files)}}),)
+    writable = [name for name in contract.output_files
+                if name not in dict(contract.copy_outputs) and name in contract.readable_files]
     if writable:
         routes += (route("write", {"path": {"type": "string", "enum": writable}, "content": {"type": "string"}}),)
     if contract.copy_outputs:
@@ -780,6 +874,8 @@ def practice_routes(contract):
                                    "content": {"type": "string"}}),)
     if contract.absent_outputs:
         routes += (route("remove", {"path": {"type": "string", "enum": list(contract.absent_outputs)}}),)
+    if contract.answer_required:
+        routes += (route("submit", {"content": {"type": "string"}}),)
     return routes
 
 
@@ -788,7 +884,7 @@ def _practice_action_kind(contract, action):
     if (type(kind) is str and kind in _ACTION_KEYS and set(action) == _ACTION_KEYS[kind]
             and all(type(value) is str for value in action.values())
             and (kind != "append" or contract.chunked_outputs) and (kind != "remove" or contract.absent_outputs)
-            and (kind != "copy" or contract.copy_outputs)):
+            and (kind != "copy" or contract.copy_outputs) and (kind != "submit" or contract.answer_required)):
         return kind
     return None
 
@@ -804,13 +900,24 @@ def _copy_observation(contract, action, raw):
     return {"ok": True, "path": path, "source": source, "bytes": len(raw), "sha256": _sha(raw)}
 
 
+def _submitted_answer_fits(text):
+    return ("\0" not in text and len(json.dumps({"content": text}, ensure_ascii=False,
+        separators=(",", ":")).encode("utf-8")) <= _OUTPUT_ARGUMENT_BYTES)
+
+
 def _practice_output_update(contract, action, before=b""):
-    kind, name, text = action["action"], action["path"], action["content"]
+    kind, text = action["action"], action["content"]
+    name = _ANSWER_RECORD if kind == "submit" else action["path"]
     destinations = contract.chunked_outputs if kind == "append" else contract.output_files
-    if name not in destinations or name in dict(contract.copy_outputs) or not _private_workspace_path(name):
+    if (name not in destinations or name in dict(contract.copy_outputs) or not _private_workspace_path(name)
+            or (not contract.answer_required if kind == "submit" else name not in contract.readable_files)):
         return {"ok": False, "error": "path-not-allowed"}, None
     try:
         raw = text.encode("utf-8")
+        if kind == "submit":
+            if not _submitted_answer_fits(text):
+                return {"ok": False, "error": "output-budget"}, None
+            return {"ok": True, "submitted": True, "bytes": len(raw), "sha256": _sha(raw)}, raw
     except UnicodeError:
         return {"ok": False, "error": "invalid-utf8"}, None
     if name in contract.chunked_outputs:
@@ -885,7 +992,8 @@ def _verifier_checks(contract, output_bytes, *, recorded_removals=None):
     if contract._owner_case is not None or contract._comparisons:
         comparisons = dict(contract._comparisons)
         inputs = dict(contract._inputs)
-        checks = {(f"{comparisons[name]}-output:{name}" if name in comparisons else f"exact-output:{name}"):
+        checks = {("verified-answer" if contract.answer_required and name == _ANSWER_RECORD else
+                    f"{comparisons[name]}-output:{name}" if name in comparisons else f"exact-output:{name}"):
                 _owner_output_matches(comparisons.get(name, "bytes"), output_bytes.get(name), raw, inputs)
                 for name, raw in contract._expected}
         checks.update({f"absent-output:{name}": output_bytes.get(name) is None and
@@ -1247,8 +1355,11 @@ class PracticeAttempt:
             # Fence raw strings even in rejected actions: their envelope
             # would otherwise enter the durable attempt and replay journal.
             self._guard_sources(self._action_source_bytes(action))
-            name, content = action.get("path"), action.get("content")
-            if (self._source_guard is not None and action.get("action") in ("write", "append")
+            action_type = action.get("action")
+            name = _ANSWER_RECORD if action_type == "submit" and self.contract.answer_required else action.get("path")
+            content = action.get("content")
+            if (self._source_guard is not None and (action_type in ("write", "append")
+                    or action_type == "submit" and self.contract.answer_required)
                     and _private_workspace_path(name) and type(content) is str):
                 # An otherwise invalid write is still retained as a
                 # decision. Check its decoded data before recording it too.
@@ -1273,12 +1384,12 @@ class PracticeAttempt:
             elif kind == "inspect":
                 observation = {"ok": True, "task": self.contract.public()}
             elif kind == "list":
-                observation = {"ok": True, "files": sorted(observed)}
+                observation = {"ok": True, "files": sorted(name for name in observed if name in self.contract.readable_files)}
             elif kind == "plan":
                 observation = {"ok": True, "plan": action["content"]}
             elif kind == "read":
                 name = action["path"]
-                if name not in self.contract.workspace_files:
+                if name not in self.contract.readable_files:
                     observation = {"ok": False, "error": "path-not-allowed"}
                 else:
                     try:
@@ -1289,8 +1400,8 @@ class PracticeAttempt:
                             observation = {"ok": True, "path": name, "content": raw.decode("utf-8"), "sha256": _sha(raw)}
                     except FileNotFoundError:
                         observation = {"ok": False, "error": "file-not-found", "path": name}
-            elif kind in ("write", "append"):
-                name = action["path"]
+            elif kind in ("write", "append", "submit"):
+                name = _ANSWER_RECORD if kind == "submit" else action["path"]
                 before = b""
                 with ExitStack() as output:
                     if kind == "append" and name in self.contract.chunked_outputs:
@@ -1479,18 +1590,18 @@ def _replay_observation(contract, state, action):
     if kind == "inspect":
         return {"ok": True, "task": contract.public()}
     if kind == "list":
-        return {"ok": True, "files": sorted(state)}
+        return {"ok": True, "files": sorted(name for name in state if name in contract.readable_files)}
     if kind == "plan":
         return {"ok": True, "plan": action["content"]}
     if kind == "read":
         name = action["path"]
-        if name not in contract.workspace_files:
+        if name not in contract.readable_files:
             return {"ok": False, "error": "path-not-allowed"}
         if name not in state:
             return {"ok": False, "error": "file-not-found", "path": name}
         return {"ok": True, "path": name, "content": state[name].decode("utf-8"), "sha256": _sha(state[name])}
-    if kind in ("write", "append"):
-        name = action["path"]
+    if kind in ("write", "append", "submit"):
+        name = _ANSWER_RECORD if kind == "submit" else action["path"]
         observation, raw = _practice_output_update(contract, action, state.get(name, b"") if kind == "append" else b"")
         if raw is not None:
             state[name] = raw

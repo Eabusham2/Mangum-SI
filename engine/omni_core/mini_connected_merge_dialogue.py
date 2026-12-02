@@ -17,7 +17,6 @@ from .mini_connected_merge_sources import MiniConnectedFlattenedPlan, nested_ori
 from .mini_connected_sources import _check, _record, _unique_json
 from .offload import ResourcePolicy
 from .recent_token_activity import RecentTokenActivity, token_hash
-from .side_chat import rebind_mini_retained_side_spans
 from .tokenizer import ByteTokenizer
 from .unlearning_fence import require_snapshot_source_fence
 
@@ -66,7 +65,9 @@ def _has_exclusion(db):
         "unlearning_redactions", "unlearning_selections", "unlearning_learning_exclusions"))
 
 
-def _read_ring(db, owner, extent, capacity, epoch, policy):
+def _read_ring(db, owner, extent, capacity, epoch, policy, *, proved_sensory_slots=0, lifecycle_bindings=None):
+    from .mini_connected_merge_lifecycles import scoped_mini_dialogue_spans
+
     recorded = capture_mini_connected_controller_state(db, owner, policy, extent)
     if recorded is None:
         return None
@@ -77,13 +78,14 @@ def _read_ring(db, owner, extent, capacity, epoch, policy):
         activity, context = json.loads(spans, object_pairs_hook=_unique_json), json.loads(current, object_pairs_hook=_unique_json)
         if _json(activity) != spans or _json(context) != current:
             raise ValueError("Connected Mini nested dialogue needs canonical native controller metadata")
-        if type(context) is not dict or type(context.get("sensorySlots")) is not int or context["sensorySlots"] != 0:
-            raise ValueError("Connected Mini nested Merge cannot adopt live sensory controller slots")
+        if type(context) is not dict or type(context.get("sensorySlots")) is not int or context["sensorySlots"] != proved_sensory_slots:
+            raise ValueError("Connected Mini nested Merge cannot adopt live sensory controller slots without an exact dormant resident archive")
         tokens = list(struct.unpack(f"<{len(data)//2}H", data))
-        stock = SimpleNamespace(config=SimpleNamespace(max_seq_len=capacity, vocab_size=ByteTokenizer.vocab_size, working_memory_slots=0),
+        stock = SimpleNamespace(config=SimpleNamespace(max_seq_len=capacity, vocab_size=ByteTokenizer.vocab_size,
+            working_memory_slots=proved_sensory_slots),
             tokenizer=ByteTokenizer, _attention_epoch=lambda: epoch)
         fitted = _validate_state(stock, tokens, activity, context, count)
-        rebound = rebind_mini_retained_side_spans(ByteTokenizer, tokens, fitted.spans, capacity, allow_connected_ids=True)
+        rebound = scoped_mini_dialogue_spans(tokens, fitted.spans, capacity, bindings=lifecycle_bindings)
         return tokens, rebound, context["updatedAt"], count, recorded.row
 
 
@@ -97,7 +99,10 @@ def _proof(row):
 
 
 @contextmanager
-def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=None):
+def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=None, resident_sources=None,
+                 activate_residents=False, lifecycle_proof=None):
+    from .mini_connected_merge_lifecycles import lifecycle_bindings
+    from .mini_connected_merge_resident import nested_mini_active_resident_sensory_slots, proved_mini_resident_slots
     from .mini_connected_merge_solo import selected_solo_mini_dialogue
 
     if (type(plan) is not MiniConnectedFlattenedPlan or type(policy) is not ResourcePolicy or type(parents) is not dict
@@ -113,7 +118,8 @@ def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=No
         windows, excluded, side_ids = [], False, set()
 
         def keep_side_ids(spans):
-            incoming = {span["afterimageId"] for span in spans if span["afterimageId"]}
+            incoming = {(None if span["afterimageId"].startswith("side:") else span.get("lifecycleScope"), span["afterimageId"])
+                for span in spans if span["afterimageId"]}
             if side_ids & incoming:
                 raise ValueError("Connected Mini nested Merge found ambiguous retained side-context identities")
             side_ids.update(incoming)
@@ -139,7 +145,10 @@ def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=No
                             excluded |= _has_exclusion(db)
                         if excluded or not allowed:
                             raise ValueError("Connected Mini nested Merge requires grouped dialogue exclusions before adopting live text")
-                    tokens, spans, stamp = selected_solo_mini_dialogue(root, expected_capacity=parent_capacity)
+                    proved = proved_mini_resident_slots(parent, resident_sources)
+                    tokens, spans, stamp = selected_solo_mini_dialogue(root, expected_capacity=parent_capacity,
+                        proved_resident_slots=0 if proved is None else proved,
+                        lifecycle_bindings=lifecycle_bindings(lifecycle_proof, parent.brain_id))
                     keep_side_ids(spans)
                     total += len(tokens)
                     count += root["counters"]["inference_count"]
@@ -154,7 +163,10 @@ def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=No
                     if _schema(db) and (excluded or not allowed) and db.execute(
                             "SELECT 1 FROM mini_connected_controller_state WHERE length(tokens)>0 LIMIT 1").fetchone():
                         raise ValueError("Connected Mini nested Merge requires grouped dialogue exclusions before adopting live text")
-                    ring = _read_ring(db, parent.brain_id, receipt["bytes"], parent_capacity, epoch, policy)
+                    sensory = proved_mini_resident_slots(parent, resident_sources)
+                    ring = _read_ring(db, parent.brain_id, receipt["bytes"], parent_capacity, epoch, policy,
+                        proved_sensory_slots=0 if sensory is None else sensory,
+                        lifecycle_bindings=lifecycle_bindings(lifecycle_proof, parent.brain_id))
                     if ring is None:
                         continue
                     tokens, spans, stamp, inference, _ = ring
@@ -179,17 +191,21 @@ def _joined_ring(plan, parents, capacities, policy, cancelled, *, destination=No
         tokens = [token for _, _, _, window, _ in windows for token in window]
         activity = RecentTokenActivity([span for _, _, _, _, group in windows for span in group])
         digest = token_hash(tokens)
-        current = {"tokenCount": total, "tokenHash": digest if total else "", "sensorySlots": 0, "updatedAt": windows[-1][2],
+        sensory_slots = nested_mini_active_resident_sensory_slots(plan, resident_sources) if activate_residents else 0
+        current = {"tokenCount": total, "tokenHash": digest if total else "", "sensorySlots": sensory_slots, "updatedAt": windows[-1][2],
             "recentTokenCount": total, "recentTokenHash": digest}
         yield (owner, capacity, count, struct.pack(f"<{total}H", *tokens), _json(activity.metadata(tokens)), _json(current))
 
 
-def nested_mini_dialogue_proof(plan, parents, capacities, *, policy, cancelled=None):
-    with _joined_ring(plan, parents, capacities, policy, cancelled) as row:
+def nested_mini_dialogue_proof(plan, parents, capacities, *, policy, cancelled=None, resident_sources=None,
+                              activate_residents=False, lifecycle_proof=None):
+    with _joined_ring(plan, parents, capacities, policy, cancelled, resident_sources=resident_sources,
+            activate_residents=activate_residents, lifecycle_proof=lifecycle_proof) as row:
         return _proof(row)
 
 
-def adopt_nested_mini_dialogue(destination, plan, parents, capacities, *, policy, cancelled=None):
+def adopt_nested_mini_dialogue(destination, plan, parents, capacities, *, policy, cancelled=None, resident_sources=None,
+                               activate_residents=False, lifecycle_proof=None):
     if type(destination) is not NeuralConversationLedger or destination.brain_id != plan.architecture["graphId"]:
         raise ValueError("Connected Mini nested dialogue needs its original private destination ledger")
     path = destination.path.resolve(strict=True)
@@ -197,7 +213,8 @@ def adopt_nested_mini_dialogue(destination, plan, parents, capacities, *, policy
     bound = db.execute("PRAGMA database_list").fetchone()[2]
     if Path(bound).resolve() != path or destination.path.is_symlink() or db.in_transaction or _schema(db) or _has_exclusion(db):
         raise ValueError("Connected Mini nested dialogue requires a fresh owned destination ring")
-    with _joined_ring(plan, parents, capacities, policy, cancelled, destination=path) as row:
+    with _joined_ring(plan, parents, capacities, policy, cancelled, destination=path, resident_sources=resident_sources,
+            activate_residents=activate_residents, lifecycle_proof=lifecycle_proof) as row:
         if row is not None:
             policy.require_disk(65536 + 3 * sum(len(value) for value in row[3:]), "Connected Mini combined dialogue SQLite publication")
             _check(cancelled)
@@ -208,8 +225,12 @@ def adopt_nested_mini_dialogue(destination, plan, parents, capacities, *, policy
         return _proof(row)
 
 
-def verify_nested_mini_dialogue(engine, owner, receipt, capacity, expected, *, policy, cancelled=None):
+def verify_nested_mini_dialogue(engine, owner, receipt, capacity, expected, *, policy, cancelled=None, sensory_slots=0,
+                                lifecycle_proof=None):
+    from .mini_connected_merge_lifecycles import lifecycle_bindings
+
     with _controller_image(engine, owner, receipt, policy, cancelled) as db:
-        selected = _read_ring(db, owner, receipt["bytes"], capacity, 0, policy)
+        selected = _read_ring(db, owner, receipt["bytes"], capacity, 0, policy, proved_sensory_slots=sensory_slots,
+            lifecycle_bindings=lifecycle_bindings(lifecycle_proof))
         if _proof(None if selected is None else selected[-1]) != expected:
             raise ValueError("Connected Mini selected application changed its exact nested dialogue window")

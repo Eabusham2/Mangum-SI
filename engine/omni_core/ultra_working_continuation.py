@@ -287,13 +287,15 @@ class UltraWorkingContinuation:
         self._lock, self._phase, self._closed = threading.RLock(), None, False
         self.activity, self.recent_spans, self.revision, self.epoch = None, (), 0, 0
         self._retired, self._lease, self._requests, self._completed = [], None, [], None
+        self._wave_readers = 0
         with self._transition("construct"):
             self._lease = self.resources.acquire(8192 + len(owner_id.encode()), "Ultra accepted working stream owner")
 
     @contextmanager
     def _transition(self, name):
         with self._lock:
-            if self._closed or self._phase is not None:
+            if (self._closed or self._phase is not None
+                    or self._wave_readers and name != "fork-invocation"):
                 raise RuntimeError("cannot recursively change a closed/frozen accepted working stream")
             self._phase = name
             try: yield
@@ -608,10 +610,12 @@ class UltraWorkingSource:
             return True
 
     def close(self):
-        if not getattr(self, "_closed", True):
-            self._closed = True
-            lease, self._lease = self._lease, None
-            with self.owner._lock:
+        with self.owner._lock:
+            if not getattr(self, "_closed", True):
+                if self.owner._wave_readers:
+                    raise RuntimeError("working prompt remains owned by a real private wave/result reader")
+                self._closed = True
+                lease, self._lease = self._lease, None
                 self.owner._retire(lease)
                 if self.owner._phase is None:
                     self.owner._phase = "prompt-source-retirement"
@@ -868,3 +872,7 @@ __all__ = ["UltraWorkingContinuation", "UltraWorkingSource", "working_owner", "s
     "prepare_working_source", "resolve_working_source", "complete_working_turn",
     "append_recent_dialogue", "cool_recent_dialogue", "clear_recent_dialogue", "working_routing_probe",
     "accepted_working_tensor_leaves"]
+
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_wave_working_helpers
+_register_wave_working_helpers(globals())

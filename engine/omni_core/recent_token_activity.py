@@ -13,6 +13,10 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 
+def _scope_id(value: Any) -> bool:
+    return type(value) is str and len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+
+
 def token_hash(tokens: Sequence[int]) -> str:
     return hashlib.sha256(
         ",".join(str(int(value)) for value in tokens).encode("ascii")
@@ -110,10 +114,14 @@ class RecentTokenActivity:
                 or count <= 0
                 or not isinstance(identifier, str)
                 or ("retainUntilCapacity" in raw and type(raw["retainUntilCapacity"]) is not bool)
+                or ("lifecycleScope" in raw and not _scope_id(raw["lifecycleScope"]))
+                or ("lifecycleSuperseded" in raw and (raw["lifecycleSuperseded"] is not True or "lifecycleScope" not in raw))
             ):
                 raise ValueError("recent token activity span binding is invalid")
             span = {"tokenCount": count, "afterimageId": identifier}
             if raw.get("retainUntilCapacity"): span["retainUntilCapacity"] = True
+            if "lifecycleScope" in raw: span["lifecycleScope"] = raw["lifecycleScope"]
+            if "lifecycleSuperseded" in raw: span["lifecycleSuperseded"] = True
             spans.append(span)
         result = cls(spans)
         result._validate_alignment(tokens)
@@ -154,32 +162,56 @@ class RecentTokenActivity:
         self.spans.append({"tokenCount": len(turn), "afterimageId": str(afterimage_id)})
         return tokens + list(turn)
 
+    def supersede_lifecycle_scopes(self, scopes: set[str]) -> None:
+        """A real new owner effect makes its inherited spans no longer newest."""
+        if any(not _scope_id(scope) for scope in scopes):
+            raise ValueError("recent token activity needs exact regional lifecycle scopes")
+        for span in self.spans:
+            if span.get("lifecycleScope") in scopes:
+                span["lifecycleSuperseded"] = True
+
     def cool(
         self, tokens: List[int], afterimages: Sequence[Mapping[str, Any]], cycle: int,
         *, protected_episode_ids: Optional[set[str]] = None,
+        scoped_lifecycles: Optional[Mapping[str, tuple[Sequence[Mapping[str, Any]], int]]] = None,
+        protected_scoped_episode_ids: Optional[set[tuple[str, str]]] = None,
     ) -> List[int]:
         self._validate_alignment(tokens)
         by_id = {
             str(item.get("id", "")): item for item in afterimages if item.get("id")
         }
+        latest, scoped = {}, {}
+        for index, span in enumerate(self.spans):
+            scope = span.get("lifecycleScope")
+            latest[scope] = index
+            if scope is None or scope in scoped:
+                continue
+            binding = (scoped_lifecycles or {}).get(scope) if _scope_id(scope) else None
+            if type(binding) is not tuple or len(binding) != 2 or type(binding[1]) is not int or binding[1] < 0:
+                raise ValueError("recent token activity lost its original regional lifecycle")
+            items, region_cycle = binding
+            scoped[scope] = ({str(item["id"]): item for item in items if item.get("id")}, region_cycle)
         kept_spans, kept_ranges = [], []
         offset = 0
         for index, span in enumerate(self.spans):
             end = offset + int(span["tokenCount"])
             identifier = str(span["afterimageId"])
-            item = by_id.get(identifier)
+            scope = span.get("lifecycleScope")
+            owner, owner_cycle = (by_id, cycle) if scope is None else scoped[scope]
+            item = owner.get(identifier)
             # No arbitrary turn-count/time cutoff. Preserve the current turn,
             # proved unfinished activity and exact episode reuse. Missing
             # legacy bindings are explicit, not fabricated neural evidence.
-            protected = (index == len(self.spans) - 1 or not identifier
+            protected = (index == latest[scope] and span.get("lifecycleSuperseded") is not True or not identifier
                          or span.get("retainUntilCapacity") is True
-                         or identifier in (protected_episode_ids or set()))
+                         or scope is None and identifier in (protected_episode_ids or set())
+                         or scope is not None and (scope, identifier) in (protected_scoped_episode_ids or set()))
             if item is not None:
                 protected = protected or (
                     _unit(item.get("unfinishedScore")) >= 0.35
-                    or int(item.get("lastActiveCycle", -1)) >= cycle
+                    or int(item.get("lastActiveCycle", -1)) >= owner_cycle
                 )
-            activity = _raw_activity(item, cycle) if item is not None else 0.0
+            activity = _raw_activity(item, owner_cycle) if item is not None else 0.0
             if protected or activity >= 0.035:
                 kept_spans.append(span)
                 kept_ranges.append((offset, end))

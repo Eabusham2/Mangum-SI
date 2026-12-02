@@ -182,6 +182,8 @@ def _freeze_owner_pack_files(families, pack_file, brain_root, policy, budget):
             if type(files) is not dict or len(files) > 12 or any(not _private_workspace_path(name) for name in files):
                 raise ValueError("Owner practice reference case needs exact private destination filenames")
             result[field] = {name: freeze(data) for name, data in files.items()}
+        if "expectedAnswer" in raw:
+            result["expectedAnswer"] = freeze(raw["expectedAnswer"])
         return result
 
     try:

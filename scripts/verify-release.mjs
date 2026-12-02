@@ -367,14 +367,14 @@ for (const [path, jobName] of [
 ]) {
   const architectures = {
     x64: { runner: "windows-2022", node_arch: "x64", python_arch: "x64", worker_arch: "x64" },
-    arm64: { runner: "windows-11-arm", node_arch: "arm64", python_arch: "x64", worker_arch: "x64" }
+    arm64: { runner: "windows-11-arm", node_arch: "arm64", python_arch: "arm64", worker_arch: "arm64" }
   };
   if (jobName === "windows") {
     const entries = stableWindowsReleaseMode("push", "", "").windowsMatrix.include;
     requireValue(entries.length === 2 && Object.entries(architectures).every(([arch, expected]) =>
       entries.some(entry => entry.arch === arch && Object.entries(expected).every(([key, value]) => entry[key] === value))
     ) && workflowJob(path, jobName).includes("matrix: ${{ fromJSON(needs.verify.outputs.windows_matrix) }}"),
-    "Stable tag releases must keep both Windows packages and the existing x64 worker.");
+    "Stable tag releases must build both Windows packages with their native worker ABI.");
   } else {
     for (const [arch, expected] of Object.entries(architectures)) requireArchitecture(path, jobName, arch, expected);
   }
@@ -438,26 +438,17 @@ for (const [path, jobName, windows] of [
     `${path} ${jobName} must prepare Mini Vulkan build inputs on both worker targets.`);
 }
 
-for (const [path, jobName, stable] of [
-  [".github/workflows/windows.yml", "test-and-package", false], [".github/workflows/release.yml", "windows", true]
+for (const [path, jobName] of [
+  [".github/workflows/windows.yml", "test-and-package"], [".github/workflows/release.yml", "windows"]
 ]) {
-  const producer = workflowJob(path, "windows-arm64-cuda-sidecar"), consumer = workflowJob(path, jobName);
-  const compile = workflowStep(path, "windows-arm64-cuda-sidecar", "Compile RTX Spark Mini CUDA for the x64 worker");
-  const download = workflowStep(path, jobName, "Download same-run Mini CUDA sidecar for Windows ARM64");
-  const adopt = workflowStep(path, jobName, "Select the x64 Mini CUDA stage for the ARM64 package");
-  const source = stable ? "ref: ${{ needs.verify.outputs.commit }}" : "ref: ${{ github.sha }}";
-  const artifact = "name: mini-cuda-worker-for-windows-arm64";
-  const stage = "path: ${{ runner.temp }}/omni-mini-cuda-sidecar";
-  requireValue(producer.includes("runs-on: windows-2022") && producer.includes("architecture: x64") &&
-    producer.includes(source) && (!stable || producer.includes("needs: verify")) &&
-    compile.includes("profile: windows-arm64-spark") && compile.includes("uses: ./.github/actions/stage-mini-cuda-sidecar") &&
-    producer.includes("uses: actions/upload-artifact@") && producer.includes(artifact) && producer.includes(stage) &&
-    producer.includes("if-no-files-found: error") && consumer.includes(source) &&
-    consumer.includes(stable ? "needs: [verify, windows-arm64-cuda-sidecar]" : "needs: windows-arm64-cuda-sidecar") &&
-    download.includes("if: matrix.arch == 'arm64'") && download.includes("uses: actions/download-artifact@") &&
-    !/\b(?:run-id|github-token|repository):/u.test(download) && download.includes(artifact) && download.includes(stage) &&
-    adopt.includes("if: matrix.arch == 'arm64'") && adopt.includes("OMNI_MINI_CUDA_SIDECAR_STAGE=") && adopt.includes("$env:GITHUB_ENV"),
-  `${path} ${jobName} must package the exact same-commit, same-run native x64 RTX Spark sidecar in the ARM64 shell.`);
+  const consumer = workflowJob(path, jobName);
+  const prepare = workflowStep(path, jobName, "Prepare native Windows ARM64 runtime and CUDA sidecar");
+  const runtime = workflowStep(path, jobName, "Install hash-locked CPU brain runtime");
+  requireValue(prepare.includes("if: matrix.worker_arch == 'arm64'") &&
+    prepare.includes("python -I scripts/prepare-windows-arm64-runtime.py") &&
+    prepare.includes("if ($LASTEXITCODE -ne 0)") && runtime.includes("if: matrix.worker_arch == 'x64'") &&
+    !consumer.includes("mini-cuda-worker-for-windows-arm64") && !consumer.includes("windows-arm64-cuda-sidecar"),
+  `${path} ${jobName} must prepare its native ARM64 worker and matching CUDA sidecar in the same source job.`);
 }
 
 const desktopPythonContracts = [
@@ -623,7 +614,7 @@ const commitBoundCheckouts = (
   stableRelease.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu) ?? []
 ).length;
 requireValue(
-  commitBoundCheckouts === 8 &&
+  commitBoundCheckouts === 7 &&
     !stableRelease.includes("ref: ${{ needs.verify.outputs.tag }}") &&
     stableRelease.includes("--source-commit") &&
     stableRelease.includes("OMNI_RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}"),

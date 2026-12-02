@@ -306,7 +306,7 @@ def _retain_publication(owner):
     if owner not in pending: pending.append(owner)
 
 
-def apply_delayed_feedback(brain, text, direction, *, trace_id, message_id):
+def apply_delayed_feedback(brain, text, direction, *, trace_id, message_id, require_feedback_source):
     ledger, runtime = _ledger(brain), standard_regional_for(brain.decoder)
     from .standard_connected_learning import has_standard_learning_owners
     if (not has_standard_learning_owners(brain.decoder) or direction not in ("up", "down") or type(trace_id) is not str or not trace_id
@@ -393,6 +393,7 @@ def apply_delayed_feedback(brain, text, direction, *, trace_id, message_id):
                         **({"original_author": author} if author != brain.brain_id else {}))
                     try: _stage_original_credit(step, contribution, 1 if direction == "up" else -1, owner_prefix=prefix)
                     finally: contribution.close()
+                require_feedback_source()
                 step.commit()
                 after = brain.parameter_checksum()
                 local = {"source": original_ref, "recordedCalls": len(record["contribution"]["factors"]),
@@ -411,6 +412,7 @@ def apply_delayed_feedback(brain, text, direction, *, trace_id, message_id):
                 receipt = {"id": receipt_id, "kind": FEEDBACK_FORMAT, "version": 1, "brainId": brain.brain_id,
                     "created_at": datetime.now(timezone.utc).isoformat(), "attention_epoch": trace.get("attention_epoch", 0),
                     "signalSha256": signal, "currentNativeSourceSha256": step._before, "result": result}
+                require_feedback_source()
                 ledger.append("trace", (receipt,))
                 selected_head = ledger.summary()
                 publication = StandardFeedbackPublication(step, held, old, prior_head, prior_selector_sha, selected_head,

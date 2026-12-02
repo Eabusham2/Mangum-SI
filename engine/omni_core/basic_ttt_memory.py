@@ -229,11 +229,22 @@ def read_logits(owner, window, logits):
     fence = _fence(brain)
     if record is None or record["fence"] != fence:
         return logits
-    if record is not run[1]:
+    cached_record, state = run[1:]
+    if record is not cached_record:
         # An atomic host publication can rebind an equivalent saved record.
-        # The request already holds the bounded read workspace.
-        run[1:] = [record, decode_state(record, fence)]
-    state = run[2]
+        from .operation_auto_registry import PRIVATE_OPERATION
+
+        if PRIVATE_OPERATION.get():
+            # Best Work borrows the foreground binding. A private request
+            # must not publish a refreshed cache into that owner's scope.
+            with brain.resource_policy.reserve_ram(READ_RAM, "Basic private fast-weight read workspace"):
+                return _apply_read_logits(brain, window, logits, decode_state(record, fence))
+        state = decode_state(record, fence)
+        run[1:] = [record, state]
+    return _apply_read_logits(brain, window, logits, state)
+
+
+def _apply_read_logits(brain, window, logits, state):
     if state is None:
         return logits
     offset = brain.tokenizer.byte_offset

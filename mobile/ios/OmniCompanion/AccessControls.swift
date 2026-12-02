@@ -22,7 +22,7 @@ struct MobileAccessControlsView: View {
         let revision: String
     }
 
-    private var canReviewGoogleWorkspace: Bool {
+    private var canReviewCurrentAccess: Bool {
         !working && snapshotReviewID == loadID && model.isPaired && model.selectedBrainID == brainID && snapshot?.brainId == brainID
     }
 
@@ -47,6 +47,24 @@ struct MobileAccessControlsView: View {
                     MobileAgentFamilyAccessView(policy: family, working: working || model.isChatting || model.isLearning) { submit($0) }
                         .id("\(loadID)-\(family.policyRevision)-\(family.configSha256)")
                 }
+                if let settings = snapshot.studioInterface {
+                    NavigationLink("Edit Studio appearance and workspace") {
+                        MobileStudioInterfaceView(settings: settings) { draft in
+                            guard canReviewCurrentAccess, self.snapshot?.studioInterface?.revision == settings.revision else { return false }
+                            submit(.studioInterface(draft))
+                            return true
+                        }
+                    }.disabled(!canReviewCurrentAccess)
+                }
+                if let settings = snapshot.questionTimeout {
+                    NavigationLink("Edit ordinary question timeout") {
+                        MobileQuestionTimeoutView(settings: settings) { enabled, seconds in
+                            guard canReviewCurrentAccess, self.snapshot?.questionTimeout?.revision == settings.revision else { return false }
+                            submit(.questionTimeout(revision: settings.revision, enabled: enabled, seconds: seconds))
+                            return true
+                        }
+                    }.disabled(!canReviewCurrentAccess)
+                }
                 if let settings = snapshot.modelConnections, !settings.channels.isEmpty {
                     Section("Model connections") {
                         ForEach(settings.channels) { row in
@@ -70,12 +88,34 @@ struct MobileAccessControlsView: View {
                 if let workspace = snapshot.googleWorkspaceSignIn {
                     Section("Google Workspace") {
                         Button("Request Google Workspace sign-in in Studio") {
-                            guard canReviewGoogleWorkspace else { return }
+                            guard canReviewCurrentAccess else { return }
                             googleWorkspaceReview = GoogleWorkspaceReview(brainID: snapshot.brainId, brainName: model.selectedBrainName,
                                 loadID: loadID, revision: workspace.revision)
                             confirmingGoogleWorkspace = true
                         }.disabled(!canReviewGoogleWorkspace)
                     }
+                }
+                if let names = snapshot.mcpConnectionNames, !names.servers.isEmpty {
+                    Section("MCP connection names") {
+                        ForEach(names.servers) { row in
+                            NavigationLink {
+                                MobileMcpRenameView(connection: row, request: { label in
+                                    guard canReviewCurrentAccess, self.snapshot?.mcpConnectionNames?.revision == names.revision else { return false }
+                                    submit(.renameMcpConnection(serverID: row.id, revision: names.revision, label: label))
+                                    return true
+                                }, reconnect: {
+                                    guard canReviewCurrentAccess, self.snapshot?.mcpConnectionNames?.revision == names.revision else { return false }
+                                    submit(.reconnectMcpConnection(serverID: row.id, revision: names.revision))
+                                    return true
+                                })
+                            } label: {
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: row.label)
+                                    Text(verbatim: row.scopeLabel).font(.caption)
+                                }
+                            }
+                        }
+                    }.disabled(!canReviewCurrentAccess)
                 }
                 Section("Installed plugins") {
                     if let template = usableDraftTemplate(snapshot.pluginDraftTemplate) {
@@ -113,7 +153,7 @@ struct MobileAccessControlsView: View {
         .confirmationDialog("Open Google Workspace sign-in on Studio?", isPresented: $confirmingGoogleWorkspace,
             titleVisibility: .visible, presenting: googleWorkspaceReview) { review in
             Button("Request in Studio") {
-                guard canReviewGoogleWorkspace, review.brainID == brainID, review.loadID == loadID,
+                guard canReviewCurrentAccess, review.brainID == brainID, review.loadID == loadID,
                       let change = snapshot?.googleWorkspaceSignInChange(brainID: review.brainID, revision: review.revision) else { return }
                 dismissGoogleWorkspaceReview()
                 submit(change)
@@ -179,6 +219,114 @@ struct MobileAccessControlsView: View {
         } catch {
             if generation == loadID, !Task.isCancelled { note = error.localizedDescription; snapshot = nil; snapshotReviewID = nil }
         }
+    }
+}
+
+private struct MobileMcpRenameView: View {
+    @Environment(\.dismiss) private var dismiss
+    let connection: MobileMcpConnectionNames.Connection
+    let request: (String) -> Bool
+    let reconnect: () -> Bool
+    @State private var name: String
+    @State private var stale = false
+
+    init(connection: MobileMcpConnectionNames.Connection, request: @escaping (String) -> Bool, reconnect: @escaping () -> Bool) {
+        self.connection = connection
+        self.request = request
+        self.reconnect = reconnect
+        _name = State(initialValue: connection.label)
+    }
+
+    var body: some View {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        Form {
+            Text(verbatim: "\(connection.scopeLabel) · \(connection.id)")
+            if let connected = connection.connected {
+                Text(connected ? "Connected for this brain." : "No live connection for this brain.")
+            }
+            if connection.canRequestReconnect == true {
+                Button("Request reconnect in Studio") {
+                    if reconnect() { dismiss() } else { stale = true }
+                }.disabled(stale)
+                Text("Studio reviews the configured endpoint. Reconnecting does not sign in or run tools.").font(.footnote)
+            }
+            Text("Studio reviews the old and new names. Use plain text without paths, URLs, or credentials.")
+                .font(.footnote)
+            TextField("New display name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled()
+            Button("Request rename in Studio") {
+                if request(label) { dismiss() } else { stale = true }
+            }.disabled(stale || label == connection.label || !MobileMcpConnectionNames.validLabel(label))
+            if stale { Text("The Studio selection changed. Go back and refresh before trying again.") }
+        }
+        .navigationTitle("MCP connection")
+    }
+}
+
+private struct MobileStudioInterfaceView: View {
+    @Environment(\.dismiss) private var dismiss
+    let settings: MobileStudioInterfacePreferences
+    let request: (MobileStudioInterfacePreferences) -> Bool
+    @State private var draft: MobileStudioInterfacePreferences
+    @State private var stale = false
+
+    init(settings: MobileStudioInterfacePreferences, request: @escaping (MobileStudioInterfacePreferences) -> Bool) {
+        self.settings = settings
+        self.request = request
+        _draft = State(initialValue: settings)
+    }
+
+    var body: some View {
+        Form {
+            Text("Applies to Studio, not this companion. The selected plugin theme is unchanged.").font(.footnote)
+            picker("Color mode", MobileStudioInterfacePreferences.modes, $draft.mode)
+            picker("Palette", MobileStudioInterfacePreferences.palettes, $draft.palette)
+            picker("Visual style", MobileStudioInterfacePreferences.layouts, $draft.layout)
+            picker("Workspace layout", MobileStudioInterfacePreferences.arrangements, $draft.arrangement)
+            Toggle("In-app notifications", isOn: $draft.notificationsEnabled)
+            picker("Composer button during replies", MobileStudioInterfacePreferences.composerActions, $draft.busyComposerAction)
+            Button("Request save in Studio") { if request(draft) { dismiss() } else { stale = true } }
+                .disabled(stale || draft == settings || !draft.valid)
+            if stale { Text("The Studio settings changed. Go back and refresh.") }
+        }
+        .navigationTitle("Studio appearance")
+    }
+
+    private func picker(_ label: String, _ options: [String], _ selection: Binding<String>) -> some View {
+        Picker(label, selection: selection) {
+            ForEach(options, id: \.self) { option in Text(verbatim: option.capitalized).tag(option) }
+        }
+    }
+}
+
+private struct MobileQuestionTimeoutView: View {
+    @Environment(\.dismiss) private var dismiss
+    let settings: MobileQuestionTimeoutPreferences
+    let request: (Bool, Int) -> Bool
+    @State private var enabled: Bool
+    @State private var secondsText: String
+    @State private var stale = false
+
+    init(settings: MobileQuestionTimeoutPreferences, request: @escaping (Bool, Int) -> Bool) {
+        self.settings = settings
+        self.request = request
+        _enabled = State(initialValue: settings.timeoutEnabled)
+        _secondsText = State(initialValue: String(settings.timeoutSeconds))
+    }
+
+    var body: some View {
+        let seconds = Int(secondsText).flatMap { MobileQuestionTimeoutPreferences.validWait($0) ? $0 : nil }
+        Form {
+            Text("Eligible pending questions may use this policy. Explicit confirmations still require a response in Studio.").font(.footnote)
+            Toggle("Use ordinary question timeouts", isOn: $enabled)
+            TextField("Wait in seconds", text: $secondsText).keyboardType(.numberPad)
+            Button("Request save in Studio") {
+                if let seconds {
+                    if request(enabled, seconds) { dismiss() } else { stale = true }
+                }
+            }.disabled(stale || seconds == nil || (seconds == settings.timeoutSeconds && enabled == settings.timeoutEnabled))
+            if stale { Text("The Studio settings changed. Go back and refresh.") }
+        }
+        .navigationTitle("Ordinary question timeout")
     }
 }
 

@@ -8,12 +8,13 @@ native self-forks, and eligible Best Work execution. It keeps your existing
 CPU, GPU, or AI accelerator selection; an unavailable or unqualified fast
 path is never required to run the selected brain. The switch also controls
 Omni's optional stream framing for local HTTP and installed CLI helpers and
-for the app-owned local GGUF teacher's structured server. Studio can also
-omit optional timing collection for that server when its executable advertises
-support, or turn off its CPU work-wait polling when Acceleration is off and the
-verified executable documents that option. The teacher keeps the same source
-validation and capture rules. A third-party runtime still owns its model,
-device, decoding and training.
+for the app-owned local GGUF teacher's structured server. With Acceleration on,
+Studio can omit optional timing collection for verified teacher executables
+that support it without changing the attributed source. With Acceleration off,
+Studio can turn off documented CPU work-wait polling for that server. The
+teacher keeps the same source validation and capture rules. Local servers that
+Studio did not start and the models behind installed helper CLIs still own
+their device, decoding and training settings.
 Stop prevents Studio from accepting buffered helper output or tool proposals
 from the stopped turn with either switch setting.
 

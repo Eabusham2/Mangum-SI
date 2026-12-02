@@ -107,6 +107,7 @@ def _request_jobs(owner, value, descriptor=None):
                 or not is_mini_connected_digest(job["jobId"]) or not is_mini_connected_digest(job["inputSha256"])
                 or job["jobId"] in wanted or job["evidenceRole"] not in ("human", "brain", "mcp-app") or not _message_id(job["humanMessageId"])
                 or (job["evidenceRole"] == "mcp-app") != ("inputProvenance" in job)
+                or "afterimagePinState" in job and _INHERITED not in job
                 or type(job["turnId"]) is not str or not 0 < len(job["turnId"]) <= 133 or "\0" in job["turnId"]
                 or type(job["onlineSteps"]) is not int or type(job["completedReplayPasses"]) is not int
                 or not 0 <= job["completedReplayPasses"] < job["onlineSteps"]

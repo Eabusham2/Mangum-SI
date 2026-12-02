@@ -65,7 +65,7 @@ def expert_residual(owner, hidden, routing, expert_type, *, active_indices, acti
     if (any(type(index) is not int or not 0 <= index < len(owner.experts) for index in active_indices)
             or active_indices != tuple(sorted(set(active_indices)))):
         raise ValueError("active expert indices must be ordered, unique and owned")
-    if not acceleration_enabled(): return None
+    if not acceleration_enabled() or PRIVATE_OPERATION.get(): return None
     pager = owner._working_pager()
     policy = getattr(pager, "resource_policy", None)
     from .basic_generation import basic_generation_domain
@@ -74,7 +74,7 @@ def expert_residual(owner, hidden, routing, expert_type, *, active_indices, acti
         # A no-grad operational cue still borrows that SAME real host Step;
         # copied worker ContextVars cannot turn workers into Step issuers.
         return None
-    if (PRIVATE_OPERATION.get() or owner.training or torch.is_grad_enabled() or hidden.device.type != "cpu" or pager is None
+    if (owner.training or torch.is_grad_enabled() or hidden.device.type != "cpu" or pager is None
             or not callable(getattr(policy, "reserve_ram", None)) or len(active_indices) < 2
             or any(type(owner.experts[index]) is not expert_type or owner.experts[index].training for index in active_indices)):
         return None

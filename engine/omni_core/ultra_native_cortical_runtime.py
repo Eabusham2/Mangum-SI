@@ -35,6 +35,7 @@ FORMAT = "omni-ultra-native-cortical-activity"
 VERSION = 4
 _TRIAL = ContextVar("omni_ultra_cortical_forward_trial", default=None)
 _RETAINED_PROBE = ContextVar("omni_ultra_cortical_retained_probe", default=None)
+_WORKING_SOURCE_RETIREMENTS = set()
 _MAX = (1 << 63) - 1
 _DTYPES = {"float32": torch.float32, "float64": torch.float64}
 
@@ -465,7 +466,9 @@ class UltraGenerationActivity:
         if root is None:
             raise RuntimeError("Ultra invocation lost its actual decoder owner")
         with execution_read(root, kind="probe") as receipts, self._transition("fork"):
-            self._rebind(receipts)
+            if {_region_address(root, region): region for region in _regions(root)} != self.regions:
+                raise RuntimeError("Ultra activity fork lost its original cortical topology")
+            bindings = tuple((domain, receipt.binding) for domain, receipt in receipts)
             result = UltraGenerationActivity(root, invocation_id=self.invocation_id, branch_id=self.branch_id)
             try:
                 # A replacement metadata lease is admitted before copying an
@@ -475,7 +478,9 @@ class UltraGenerationActivity:
                 result._lease = extra
                 result.pending = None if self.pending is None else dict(self.pending)
                 result.source_prefix, result.source_namespace = self.source_prefix, self.source_namespace
-                result.bindings = self.bindings
+                # Forking only publishes the child's fresh derived binding;
+                # it cannot edit the accepted parent's source frontier.
+                result.bindings = bindings
                 for key, session in self.sessions.items():
                     copied = _Session(session.cursor.fork(), session.frontier,
                         session.exact_ids, session.observation_ids, session.internal_cycle,
@@ -522,13 +527,22 @@ class UltraGenerationActivity:
             self._retired.append((old_lease, old_sessions))
             self._cleanup(committed=True)
 
-    def portable(self):
+    def portable(self, *, _proof_only=False):
+        if type(_proof_only) is not bool:
+            raise TypeError("Ultra portable proof selection must be explicit Boolean metadata")
         root = self.root()
         if root is None:
             raise RuntimeError("Ultra invocation lost its native checkpoint owner")
         captures, sessions = [], {}
         with execution_read(root, kind="snapshot") as receipts, self._transition("portable-capture"):
-            self._rebind(receipts)
+            if _proof_only:
+                # A wave checksum must not publish even a derived source
+                # receipt. Validate the identical regional closure while
+                # leaving this live invocation's binding tuple untouched.
+                if {_region_address(root, region): region for region in _regions(root)} != self.regions:
+                    raise RuntimeError("Ultra proof capture lost its original cortical topology")
+            else:
+                self._rebind(receipts)
             try:
                 from .ultra_execution_compatibility import capture_ultra_execution_compatibility
                 device = next(iter(self.sessions.values())).cursor.device if self.sessions else "cpu"
@@ -874,10 +888,13 @@ def invocation_activity(root, *, create=True, branch_id=None):
 class UltraForwardTrial:
     def __init__(self, root, activity, window):
         self.root, self.activity, self.window = root, activity, window
-        self.candidate = activity.fork()
+        self.candidate, self._working_pin = None, None
         self.committed, self.closed = False, False
         self._phase = None
         try:
+            from .ultra_best_work_source import retain_working_trial_source
+            self._working_pin = retain_working_trial_source(root, activity)
+            self.candidate = activity.fork()
             from .ultra_native_runtime import ultra_generation_signature
             self.learned_signature = ultra_generation_signature(root)
             self.receipt = self.candidate.pending
@@ -1000,7 +1017,9 @@ class UltraForwardTrial:
             cache._ultra_cortical_activity = self.activity
 
     def commit(self):
-        if self.committed: return
+        if self.committed:
+            self._retire_working_source()
+            return
         if self.closed: raise RuntimeError("Ultra result activity was discarded before owner adoption")
         if self._phase is not None:
             raise RuntimeError("cannot recursively adopt an in-flight Ultra result")
@@ -1008,6 +1027,7 @@ class UltraForwardTrial:
         self._phase = "adopting"
         try:
             with execution_read(self.root, kind="prefill"):
+                if self._working_pin is not None: self._working_pin.require()
                 if ultra_generation_signature(self.root) != self.learned_signature:
                     raise RuntimeError("Ultra learned authority changed before selected result adoption")
                 if any(key not in self.candidate.sessions or
@@ -1023,13 +1043,30 @@ class UltraForwardTrial:
                 self.committed, self.closed = True, True
         finally:
             self._phase = None
+            if self.committed: self._retire_working_source()
+
+    def _retire_working_source(self):
+        if self._working_pin is not None:
+            try:
+                self._working_pin.close()
+                self._working_pin = None
+            except BaseException as error:
+                _WORKING_SOURCE_RETIREMENTS.add(self)
+                if getattr(error, "retirement_owner", None) is None: error.retirement_owner = self
+                raise
+        _WORKING_SOURCE_RETIREMENTS.discard(self)
 
     def close(self):
         if getattr(self, "_phase", None) is not None:
             raise RuntimeError("cannot recursively discard an in-flight Ultra result")
-        if not self.closed:
-            self.closed = True
-            self.candidate.close()
+        self.closed = True
+        try:
+            if self.candidate is not None and not self.committed:
+                self.candidate.close()
+            self._retire_working_source()
+        except BaseException:
+            if self._working_pin is not None: _WORKING_SOURCE_RETIREMENTS.add(self)
+            raise
 
     def __del__(self):
         try: self.close()
@@ -1152,3 +1189,7 @@ def cortical_hidden(decoder, hidden, *, attention_mask=None, feedback=None, posi
 __all__ = ["UltraGenerationActivity", "UltraGenerationActivityState", "UltraForwardTrial", "ACTIVITY_FIELD",
     "has_cortical_runtime", "execution_read", "invocation_activity", "generation_trial",
     "commit_generation_result", "causal_experts", "cortical_hidden", "retained_probe_observer"]
+
+
+from .exact_prefix_reuse import register_native_pure_helpers as _register_wave_activity_helpers
+_register_wave_activity_helpers(globals())

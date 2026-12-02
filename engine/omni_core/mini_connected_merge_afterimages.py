@@ -91,7 +91,17 @@ def _solo_plasticity(engine, root, role, policy, cancelled):
                 raise ValueError("Mixed Mini Merge afterimage plasticity lost its original typed file")
             resident = reader.specs.get("state.working_memory")
             if resident is not None and resident.byte_count:
-                raise ValueError("Mixed Mini Merge cannot drop unrepresented solo workspace tensors")
+                if not root.get("workspace_items"):
+                    raise ValueError("Mixed Mini Merge cannot drop unrepresented solo workspace tensors")
+                from .mini_connected_solo_resident import read_mini_solo_resident_working
+
+                with _record(engine, "brain.json", policy) as (selected_root, root_sha):
+                    if selected_root != root:
+                        raise ValueError("Mixed Mini Merge changed the selected solo resident Root")
+                    with read_mini_solo_resident_working(engine, root, role, policy=policy, cancelled=cancelled,
+                            expected_root_sha256=root_sha) as selected_resident:
+                        if selected_resident is None:
+                            raise ValueError("Mixed Mini Merge lost the selected solo workspace tensors")
             candidates = tuple((name, reader.specs[name]) for name in _NAMES if name in reader.specs and reader.specs[name].byte_count)
             if not rows and not candidates:
                 yield None
@@ -228,7 +238,8 @@ def _proof(rows):
     return {"owners": owners, "rows": count, "sha256": checksum.hexdigest()}
 
 
-def stage_nested_mini_saved_afterimages(destination, plan, parents, *, policy, cancelled=None):
+def stage_nested_mini_saved_afterimages(destination, plan, parents, *, policy, cancelled=None, lifecycle_proof=None):
+    from .mini_connected_merge_lifecycles import lifecycle_bindings
     from .mini_connected_merge_replay import _allow_live_payload, nested_mini_opaque_payload_guard
     from .mini_connected_merge_sources import MiniConnectedFlattenedPlan
     from .mini_connected_merge_working import _working_image
@@ -252,7 +263,8 @@ def stage_nested_mini_saved_afterimages(destination, plan, parents, *, policy, c
                     or path.is_relative_to(engine.parent)):
                 raise ValueError("Connected Mini afterimages need their exact frozen parent")
             regions = plan.architecture["regions"][parent.first_region:parent.first_region + parent.region_count]
-            if parent.solo is not None and not parent.selected_root["memory_lifecycle"]["afterimageItems"]:
+            if parent.solo is not None and (not parent.selected_root["memory_lifecycle"]["afterimageItems"]
+                    or lifecycle_bindings(lifecycle_proof, parent.brain_id)):
                 continue
             with _record(engine, "brain.json", policy) as (root, stamp):
                 if stamp != parent.root_sha256 or root != parent.selected_root or "connectedExecution" in root:

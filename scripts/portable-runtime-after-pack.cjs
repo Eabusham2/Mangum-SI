@@ -5,8 +5,9 @@ const { miniCudaDesktopStage } = require("./mini-cuda-desktop-target.cjs");
 
 module.exports = async function portableRuntimeAfterPack(context, expectedWindowsWorker = "x64", signedNativeSourceCommit) {
   if (signedNativeSourceCommit !== undefined && (context.electronPlatformName !== "win32" || expectedWindowsWorker !== "arm64" ||
-      !/^[a-f0-9]{40}$/u.test(signedNativeSourceCommit) || process.env.OMNI_RELEASE_COMMIT))
-    throw new Error("Invalid local signed native Windows source commitment.");
+      !/^[a-f0-9]{40}$/u.test(signedNativeSourceCommit) ||
+      (process.env.OMNI_RELEASE_COMMIT && process.env.OMNI_RELEASE_COMMIT !== signedNativeSourceCommit)))
+    throw new Error("Invalid native Windows source commitment.");
   const sidecar = miniCudaDesktopStage(context.electronPlatformName, Arch[context.arch]);
   if (sidecar) {
     const { execFileSync } = require("node:child_process");
@@ -20,10 +21,9 @@ module.exports = async function portableRuntimeAfterPack(context, expectedWindow
     const { execFileSync } = require("node:child_process");
     const { join } = require("node:path");
     const windows = context.electronPlatformName === "win32";
-    // Both Windows shell targets currently use the same x64 worker ABI.
     execFileSync(process.env.OMNI_BUILD_PYTHON || (windows ? "python" : "python3"), [
       join(__dirname, "verify-mini-vulkan-package.py"), "--resources", join(context.appOutDir, "resources"),
-      "--platform", windows ? "windows" : "linux", "--worker-arch", windows ? "x64" : Arch[context.arch]
+      "--platform", windows ? "windows" : "linux", "--worker-arch", windows ? expectedWindowsWorker : Arch[context.arch]
     ], { stdio: "inherit" });
   }
   const platform = context.electronPlatformName;

@@ -177,6 +177,8 @@ class MainActivity : Activity() {
     private var warmingTurnId: String? = null
     private var mapDialog: android.app.AlertDialog? = null
     private var savedMapGraphZoom = BrainMapViewportState.DEFAULT_ZOOM
+    private var savedMapGraphScope: List<String?>? = null
+    private var savedMapOrbit = SavedBrainMapOrbit()
     private class RouterWatch(val dialog: android.app.AlertDialog, val note: TextView) {
         var captureId: String? = null
         var sequence = 0L
@@ -587,7 +589,7 @@ class MainActivity : Activity() {
                     when (inspection) {
                         SavedTurnInspection.None -> setStatus("No detached saved reply is ready to resume.")
                         is SavedTurnInspection.Ready -> startChat("", inspection.saved)
-                        is SavedTurnInspection.FileReview -> showResumeFileReview(gateway, brain.id, inspection)
+                        is SavedTurnInspection.StudioReview -> showResumeStudioReview(gateway, brain.id, inspection)
                     }
                 }, onFailure = { error ->
                     setStatus(if (error is Exception) friendlyError(error) else "The saved reply could not be checked.")
@@ -596,35 +598,42 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showResumeFileReview(gateway: OmniGatewayClient, brainId: String, review: SavedTurnInspection.FileReview) {
+    private fun showResumeStudioReview(gateway: OmniGatewayClient, brainId: String, review: SavedTurnInspection.StudioReview) {
         val count = review.fileCount
-        val dialog = AlertDialog.Builder(this).setTitle("Request retained-file review?")
-            .setMessage("Studio must review $count retained ${if (count == 1) "file" else "files"} for this reply. Asking won't start the reply.")
+        val title = if (count == null) "Request app reconnection review?" else "Request retained-file review?"
+        val detail = if (count == null) "Studio must review the exact saved app connection. Asking won't start the reply or replay prior work."
+            else "Studio must review $count retained ${if (count == 1) "file" else "files"} for this reply. Asking won't start the reply."
+        val dialog = AlertDialog.Builder(this).setTitle(title).setMessage(detail)
             .setNegativeButton("Not now", null)
-            .setPositiveButton("Ask Studio to review") { _, _ -> requestResumeFileReview(gateway, brainId, review.id) }
+            .setPositiveButton("Ask Studio to review") { _, _ -> requestResumeStudioReview(gateway, brainId, review) }
             .create()
         resumeReviewDialog = dialog
         dialog.setOnDismissListener { if (resumeReviewDialog === dialog) resumeReviewDialog = null }
         dialog.show()
     }
 
-    private fun requestResumeFileReview(gateway: OmniGatewayClient, brainId: String, reviewId: String) {
+    private fun requestResumeStudioReview(gateway: OmniGatewayClient, brainId: String, review: SavedTurnInspection.StudioReview) {
         if (!resumed || client !== gateway || selectedBrain?.id != brainId || checkingResume || chatActive || learningActive) return
         val generation = ++resumeReviewGeneration
         checkingResume = true
         updateActivityControls()
-        setStatus("Waiting for the retained-file review in Studio…")
+        setStatus(if (review.isConnection) "Waiting for the app reconnection review in Studio…" else "Waiting for the retained-file review in Studio…")
         executor.execute {
-            val result = runCatching { gateway.requestSavedTurnFileReview(brainId, reviewId) }
+            val result = runCatching { gateway.requestSavedTurnStudioReview(brainId, review) }
             main.post {
                 if (client !== gateway || generation != resumeReviewGeneration || selectedBrain?.id != brainId) return@post
                 checkingResume = false
                 updateActivityControls()
                 result.fold(onSuccess = { approved ->
-                    setStatus(if (approved) "Studio approved the retained files. Choose Resume saved reply to continue."
-                        else "Studio did not approve the retained files. The saved reply is still paused.")
+                    setStatus(if (review.isConnection) {
+                        if (approved) "Studio restored the app connection. Choose Resume saved reply to check the checkpoint again."
+                        else "Studio did not reconnect the app. The saved reply is still paused."
+                    } else {
+                        if (approved) "Studio approved the retained files. Choose Resume saved reply to continue."
+                        else "Studio did not approve the retained files. The saved reply is still paused."
+                    })
                 }, onFailure = { error ->
-                    setStatus(if (error is Exception) friendlyError(error) else "The saved-file review could not be confirmed.")
+                    setStatus(if (error is Exception) friendlyError(error) else "The saved-reply review could not be confirmed.")
                 })
             }
         }
@@ -632,7 +641,7 @@ class MainActivity : Activity() {
 
     private fun resetResumeReview() {
         resumeReviewGeneration++
-        client?.disconnectSavedFileReviews()
+        client?.disconnectSavedTurnReviews()
         resumeReviewDialog?.dismiss()
         resumeReviewDialog = null
         checkingResume = false
@@ -791,6 +800,8 @@ class MainActivity : Activity() {
         mapDialog?.dismiss()
         mapDialog = null
         checkingMap = false
+        savedMapGraphScope = null
+        savedMapOrbit = SavedBrainMapOrbit()
     }
 
     private fun chooseRouterActivityRange() {
@@ -1023,16 +1034,22 @@ class MainActivity : Activity() {
     private fun showBrainMap(page: MobileBrainMapPage) {
         val rowView = page.storedRowView
         val isControlRow = rowView == "controls"
-        val title = if (isControlRow) page.row?.let { "Saved control row $it" } ?: "Saved controls" else "Brain Map"
+        val title = if (page.view == "rows") "Saved module rows"
+            else if (isControlRow) page.row?.let { "Saved control row $it" } ?: "Saved controls" else "Brain Map"
         val builder = android.app.AlertDialog.Builder(this).setTitle(title).setNegativeButton("Close", null)
         val scope = page.regionId.takeUnless { it == "root" }
         val actions = page.records.map { item ->
             val target = item.storedRowTarget
+            val listedRow = item.id.toIntOrNull()?.takeIf { it.toString() == item.id && it in 0 until (page.moduleRows ?: 0) }
+            val fence = item.targetId?.takeIf { page.view == "rows" && Regex("^[a-f0-9]{64}$").matches(it) }
             val select: () -> Unit = {
                 when {
                     item.kind == "region" && item.id != page.regionId -> openBrainMap(item.id, view = "owners")
                     item.kind == "owner" && page.view == "owners" -> openBrainMap(scope, view = "owner", ownerId = item.id)
                     target != null -> openBrainMap(scope, view = target.view, moduleId = target.moduleId, row = 0)
+                    listedRow != null && fence != null && page.moduleId != null && (item.kind == "module-row" || item.kind == "control-row") ->
+                        openBrainMap(scope, view = if (item.kind == "control-row") "controls" else "connections",
+                            moduleId = page.moduleId, row = listedRow, subjectId = fence)
                     item.kind == "pathway" && item.targetId != null ->
                         openBrainMap(scope, view = if (page.view == "combined") "combined-pathway" else "pathway", subjectId = item.targetId)
                     page.view == "aggregates" && item.kind == "aggregate" && item.targetId != null ->
@@ -1063,13 +1080,16 @@ class MainActivity : Activity() {
         val row = page.row
         if (row != null && page.moduleId != null) {
             if (page.available && row in 0 until (page.moduleRows ?: 0)) {
+                actions += "List saved rows" to {
+                    openBrainMap(scope, view = "rows", moduleId = page.moduleId, subjectId = page.subjectId)
+                }
                 actions += (if (isControlRow) "Go to control row" else "Go to row") to { chooseStoredMapRow(page) }
             }
             if (row > 0) actions += (if (isControlRow) "Previous control row" else "Previous stored row") to {
-                openBrainMap(scope, view = rowView, moduleId = page.moduleId, row = row - 1)
+                openBrainMap(scope, view = rowView, moduleId = page.moduleId, row = row - 1, subjectId = page.subjectId)
             }
             if (row < (page.moduleRows ?: 0) - 1) actions += (if (isControlRow) "Next control row" else "Next stored row") to {
-                openBrainMap(scope, view = rowView, moduleId = page.moduleId, row = row + 1)
+                openBrainMap(scope, view = rowView, moduleId = page.moduleId, row = row + 1, subjectId = page.subjectId)
             }
         }
         if (page.view == null && scope != null) actions += "Whole Brain Map" to { openBrainMap() }
@@ -1100,6 +1120,12 @@ class MainActivity : Activity() {
         val gateway = client ?: return
         val brainId = selectedBrain?.id ?: return
         fun current() = client === gateway && selectedBrain?.id == brainId
+        val graphScope = listOf(brainId, page.view, page.regionId, page.ownerId, page.subjectId, page.moduleId, page.row?.toString(), graph.kind)
+        if (graphScope != savedMapGraphScope) {
+            savedMapGraphScope = graphScope
+            savedMapOrbit = SavedBrainMapOrbit()
+        }
+        val orbit = savedMapOrbit.takeIf { graph.kind == null || graph.kind == "combined" }
         val rendered = mapGraphPanel(page.records, graph, ::current, { view, id ->
             val region = page.regionId.takeUnless { it == "root" }
             if (view == "combined-pathway") {
@@ -1114,7 +1140,7 @@ class MainActivity : Activity() {
                     else -> openBrainMap(region, view = view, subjectId = id)
                 }
             }
-        })
+        }, orbit = orbit)
         val presentation = MapGraphPresentation(savedMapGraphZoom) { savedMapGraphZoom = it }
         presentation.showGraph(rendered)
         val scroller = ScrollView(this).apply {
@@ -1132,7 +1158,8 @@ class MainActivity : Activity() {
         mapDialog = shown
     }
 
-    private data class RenderedMapGraph(val description: LinearLayout, val diagram: LinearLayout, val resize: (Int, Int) -> Unit)
+    private data class RenderedMapGraph(val description: LinearLayout, val diagram: View, val dimensions: View?,
+        val resetRotation: (() -> Unit)?, val resize: (Int, Int) -> Unit)
 
     private inner class MapGraphPresentation(initialZoom: Int, val onZoom: (Int) -> Unit = {}) {
         private val state = BrainMapViewportState(initialZoom)
@@ -1141,6 +1168,7 @@ class MainActivity : Activity() {
         private val slider = android.widget.SeekBar(this@MainActivity).apply { contentDescription = "Graph zoom" }
         private val expand = Button(this@MainActivity).apply { text = "Expand"; contentDescription = "Expand graph" }
         private val notes = FrameLayout(this@MainActivity)
+        private val dimensions = FrameLayout(this@MainActivity)
         private var expanded = false
         private var resizeWindow: ((Boolean) -> Unit)? = null
         private var graph: RenderedMapGraph? = null
@@ -1159,6 +1187,7 @@ class MainActivity : Activity() {
                 addView(reset, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 addView(expand, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             })
+            view.addView(dimensions)
             view.addView(viewport, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, viewportHeight()))
             view.addView(notes)
             slider.min = BrainMapViewportState.MIN_ZOOM
@@ -1178,6 +1207,7 @@ class MainActivity : Activity() {
             reset.setOnClickListener {
                 viewport.resetViewport()
                 slider.progress = state.zoomPercent
+                graph?.resetRotation?.invoke()
             }
             expand.setOnClickListener {
                 expanded = !expanded
@@ -1214,18 +1244,21 @@ class MainActivity : Activity() {
             graph = rendered
             viewport.removeAllViews()
             notes.removeAllViews()
+            dimensions.removeAllViews()
             viewport.visibility = if (rendered == null) View.GONE else View.VISIBLE
             view.visibility = if (rendered != null || expanded) View.VISIBLE else View.GONE
             if (rendered != null) {
                 viewport.addView(rendered.diagram)
                 notes.addView(rendered.description)
+                rendered.dimensions?.let { dimensions.addView(it) }
                 resizeGraph()
             }
         }
     }
 
     private fun mapGraphPanel(records: List<MobileBrainMapRecord>, graph: MobileBrainMapGraph,
-        current: () -> Boolean, open: (String, String) -> Unit, selected: String? = null, select: (String) -> Unit = {}): RenderedMapGraph {
+        current: () -> Boolean, open: (String, String) -> Unit, selected: String? = null,
+        orbit: SavedBrainMapOrbit? = null, select: (String) -> Unit = {}): RenderedMapGraph {
         var rowHeight = dp(48)
         var scale = 1f
         val positions = graph.nodes.mapIndexed { i, node -> node.id to (i + 0.5f) }.toMap()
@@ -1238,7 +1271,9 @@ class MainActivity : Activity() {
         })
         if (graph.kind == null) panel.addView(TextView(this).apply { text = "Solid: contains · Dashed: bridge" })
         else { panel.addView(details); panel.addView(drillDown); panel.addView(pathways) }
-        val diagram = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val diagram = FrameLayout(this)
+        val flat = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        diagram.addView(flat, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
             style = android.graphics.Paint.Style.STROKE
             color = TextView(this@MainActivity).currentTextColor
@@ -1268,7 +1303,7 @@ class MainActivity : Activity() {
                 }
             }
         }.apply { importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO }
-        diagram.addView(lines, LinearLayout.LayoutParams(dp(54), rowHeight * graph.nodes.size))
+        flat.addView(lines, LinearLayout.LayoutParams(dp(54), rowHeight * graph.nodes.size))
         val nodes = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val labels = mutableListOf<Pair<Button, Float>>()
         var restore: Button? = null
@@ -1276,7 +1311,7 @@ class MainActivity : Activity() {
             nodes.addView(Button(this).apply {
                 text = node.label
                 if (node.fired) setTypeface(typeface, Typeface.BOLD)
-                if (node.id == selected) restore = this
+                if (node.id == (orbit?.selectedId ?: selected)) restore = this
                 labels.add(this to textSize)
                 setSingleLine(true)
                 ellipsize = android.text.TextUtils.TruncateAt.END
@@ -1285,6 +1320,12 @@ class MainActivity : Activity() {
                     if (graph.kind == null) {
                         open("owners", node.id)
                     } else {
+                        orbit?.selectedId = node.id
+                        if (orbit != null) for ((index, item) in labels.withIndex()) {
+                            val active = graph.nodes[index].id == node.id
+                            item.first.isSelected = active
+                            if (orbit.enabled && graph.nodes.size > 24) item.first.text = if (active) node.label else "●"
+                        }
                         select(node.id)
                         val related = graph.edges.filter { edge -> edge.source == node.id || edge.target == node.id }
                             .mapNotNull { edge -> edge.recordId }.toSet()
@@ -1320,19 +1361,123 @@ class MainActivity : Activity() {
                 }
             }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, rowHeight))
         }
-        diagram.addView(nodes, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        flat.addView(nodes, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         if (graph.kind != null) restore?.performClick()
-        return RenderedMapGraph(panel, diagram) { percent, viewportWidth ->
+        var points = emptyMap<String, SavedBrainMapOrbit.Point>()
+        val spatialLines = object : View(this) {
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                for (edge in graph.edges) {
+                    val from = points[edge.source] ?: continue
+                    val to = points[edge.target] ?: continue
+                    val x = (from.x * width).toFloat(); val y = (from.y * height).toFloat()
+                    val tx = (to.x * width).toFloat(); val ty = (to.y * height).toFloat()
+                    val loop = edge.source == edge.target
+                    val mx = (x + tx) / 2
+                    val my = if (loop) y - dp(26) * scale else (y + ty) / 2
+                    val route = android.graphics.Path().apply {
+                        moveTo(x, y)
+                        if (loop) {
+                            quadTo(x - dp(22), my, mx, my)
+                            quadTo(x + dp(22), my, x, y)
+                        } else lineTo(tx, ty)
+                    }
+                    paint.pathEffect = if (edge.kind == "bridge") dash else null
+                    canvas.drawPath(route, paint)
+                    paint.pathEffect = null
+                    val dx = if (loop) 1f else tx - x
+                    val dy = if (loop) 0f else ty - y
+                    val length = kotlin.math.hypot(dx, dy).coerceAtLeast(1f)
+                    val ux = dx / length; val uy = dy / length
+                    canvas.drawLine(mx - ux * dp(6) - uy * dp(3), my - uy * dp(6) + ux * dp(3), mx, my, paint)
+                    canvas.drawLine(mx - ux * dp(6) + uy * dp(3), my - uy * dp(6) - ux * dp(3), mx, my, paint)
+                }
+            }
+        }.apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO; visibility = View.GONE }
+        if (orbit != null) diagram.addView(spatialLines, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        var previousZoom = 100
+        var previousWidth = dp(280)
+        fun resize(percent: Int, viewportWidth: Int) {
+            previousZoom = percent
+            previousWidth = viewportWidth
             scale = percent / 100f
             rowHeight = (dp(48) * scale).roundToInt()
-            diagram.layoutParams = FrameLayout.LayoutParams((maxOf(viewportWidth, dp(240)) * scale).roundToInt(), rowHeight * graph.nodes.size)
-            lines.layoutParams = LinearLayout.LayoutParams((dp(54) * scale).roundToInt(), rowHeight * graph.nodes.size)
-            for ((button, fontSize) in labels) {
-                button.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, rowHeight)
-                button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSize * scale)
+            val is3D = orbit?.enabled == true
+            val width = (maxOf(viewportWidth, dp(if (is3D) 360 else 240)) * scale).roundToInt()
+            val height = if (is3D) (dp(320) * scale).roundToInt() else rowHeight * graph.nodes.size
+            diagram.layoutParams = FrameLayout.LayoutParams(width, height)
+            flat.visibility = if (is3D) View.GONE else View.VISIBLE
+            spatialLines.visibility = if (is3D) View.VISIBLE else View.GONE
+            if (is3D && orbit != null) {
+                points = graph.nodes.associate { it.id to orbit.point(it.id) }
+                val dense = graph.nodes.size > 24
+                val buttonWidth = minOf(width / 2, dp(if (dense) 54 else 132))
+                val buttonHeight = minOf(height, dp(44))
+                labels.forEachIndexed { index, (button, fontSize) ->
+                    val node = graph.nodes[index]
+                    val point = points.getValue(node.id)
+                    val placement = FrameLayout.LayoutParams(buttonWidth, buttonHeight).apply {
+                        leftMargin = ((point.x * width).roundToInt() - buttonWidth / 2).coerceIn(0, width - buttonWidth)
+                        topMargin = ((point.y * height).roundToInt() - buttonHeight / 2).coerceIn(0, height - buttonHeight)
+                    }
+                    if (button.parent !== diagram) { nodes.removeView(button); diagram.addView(button, placement) }
+                    else button.layoutParams = placement
+                    button.translationZ = dp(2) * (point.depth + 1).toFloat()
+                    button.contentDescription = node.label
+                    button.text = if (dense && orbit.selectedId != node.id) "●" else node.label
+                    button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSize * scale.coerceIn(0.7f, 1.35f))
+                }
+                spatialLines.invalidate()
+            } else {
+                lines.layoutParams = LinearLayout.LayoutParams((dp(54) * scale).roundToInt(), height)
+                labels.forEachIndexed { index, (button, fontSize) ->
+                    val placement = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, rowHeight)
+                    if (button.parent !== nodes) { diagram.removeView(button); nodes.addView(button, placement) }
+                    else button.layoutParams = placement
+                    button.translationZ = 0f
+                    button.contentDescription = null
+                    button.text = graph.nodes[index].label
+                    button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, fontSize * scale)
+                }
+                lines.invalidate()
             }
-            lines.invalidate()
         }
+        val resetRotation: (() -> Unit)? = orbit?.let { camera -> { camera.resetRotation(); resize(previousZoom, previousWidth) } }
+        val dimensions = orbit?.let { camera ->
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                val modes = android.widget.RadioGroup(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                val flatMode = android.widget.RadioButton(this@MainActivity).apply { id = View.generateViewId(); text = "2D" }
+                val spatialMode = android.widget.RadioButton(this@MainActivity).apply { id = View.generateViewId(); text = "3D" }
+                modes.addView(flatMode); modes.addView(spatialMode)
+                modes.check(if (camera.enabled) spatialMode.id else flatMode.id)
+                addView(modes)
+                val rotations = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+                fun rotation(icon: String, label: String, turn: () -> Unit) {
+                    rotations.addView(Button(this@MainActivity).apply {
+                        text = icon; contentDescription = label
+                        minWidth = 0; minimumWidth = 0; setPadding(0, 0, 0, 0)
+                        setOnClickListener { if (current()) turn() }
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                }
+                fun turn(dx: Double, dy: Double) { camera.rotate(dx, dy); resize(previousZoom, previousWidth) }
+                rotation("←", "Rotate graph left") { turn(-0.25, 0.0) }
+                rotation("→", "Rotate graph right") { turn(0.25, 0.0) }
+                rotation("↑", "Rotate graph up") { turn(0.0, -0.25) }
+                rotation("↓", "Rotate graph down") { turn(0.0, 0.25) }
+                rotation("↺", "Reset rotation") { resetRotation?.invoke() }
+                addView(rotations)
+                val note = TextView(this@MainActivity).apply {
+                    text = "3D positions show layout, not anatomy or activity. Use 2D to browse a dense map as a list."
+                }
+                addView(note)
+                fun updateMode() { rotations.visibility = if (camera.enabled) View.VISIBLE else View.GONE; note.visibility = rotations.visibility }
+                updateMode()
+                modes.setOnCheckedChangeListener { _, checked ->
+                    if (current()) { camera.enabled = checked == spatialMode.id; updateMode(); resize(previousZoom, previousWidth) }
+                }
+            }
+        }
+        return RenderedMapGraph(panel, diagram, dimensions, resetRotation, ::resize)
     }
 
     private fun chooseStoredMapRow(page: MobileBrainMapPage) {
@@ -1359,7 +1504,7 @@ class MainActivity : Activity() {
             val target = input.text.toString().toIntOrNull()
             if (target == null || target !in 0 until count) { input.error = label; return@setOnClickListener }
             dialog.dismiss()
-            openBrainMap(page.regionId.takeUnless { it == "root" }, view = rowView, moduleId = moduleId, row = target)
+            openBrainMap(page.regionId.takeUnless { it == "root" }, view = rowView, moduleId = moduleId, row = target, subjectId = page.subjectId)
         }
     }
 

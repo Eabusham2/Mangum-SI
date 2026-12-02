@@ -15,6 +15,26 @@ const validAgentFamily = (row) => row && hash(row.policyRevision) && hash(row.co
   typeof row.enabled === "boolean" && revision(row.maximum) && typeof row.branchOverrideEnabled === "boolean" &&
   (row.canConfigure === undefined || typeof row.canConfigure === "boolean");
 const rows = (value, check) => Array.isArray(value) && value.every(check);
+const validMcpName = (value) => typeof value === "string" && value.length >= 1 && value.length <= 120 &&
+  value === value.trim() && !/[\\/\p{C}\p{Zl}\p{Zp}]/u.test(value);
+const validMcpNames = (value) => value && Number.isSafeInteger(value.revision) && value.revision >= 0 &&
+  rows(value.servers, row => row && typeof row.id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(row.id) &&
+    validMcpName(row.label) && ["all", "instance"].includes(row.scope) &&
+    (row.connected === undefined || typeof row.connected === "boolean") &&
+    (row.canRequestReconnect === undefined || typeof row.canRequestReconnect === "boolean")) &&
+  new Set(value.servers.map(row => row.id)).size === value.servers.length;
+const mcpScope = (scope) => scope === "all" ? "All brains on this Studio installation" : "This brain";
+const interfaceChoices = {
+  mode: ["Color mode", ["system", "light", "dark"]],
+  palette: ["Palette", ["violet", "graphite", "spectrum", "aqua"]],
+  layout: ["Visual style", ["standard", "classic", "expressive", "glass"]],
+  arrangement: ["Workspace layout", ["split", "focus", "stacked", "mixed"]],
+  busyComposerAction: ["Composer button during replies", ["steer", "queue"]]
+};
+const validStudioInterface = (row) => row && revision(row.revision) && typeof row.notificationsEnabled === "boolean" &&
+  Object.entries(interfaceChoices).every(([key, [, choices]]) => choices.includes(row[key]));
+const validWait = (value) => Number.isSafeInteger(value) && value >= 1 && value <= 8_640_000_000_000;
+const validQuestionTimeout = (row) => row && id(row.revision) && typeof row.timeoutEnabled === "boolean" && validWait(row.timeoutSeconds);
 const draftAvailable = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
 const validConnections = (value) => value && revision(value.revision) &&
   rows(value.providers, row => row && id(row.provider) && typeof row.label === "string" && ["fixed", "public-https"].includes(row.endpointMode)) &&
@@ -53,7 +73,8 @@ export function createCompanionAccess({ get, post, context, operation, status })
           ? "Studio removed the provider key." : change.kind === "model-connection"
           ? "Studio saved the model connection." : change.kind === "google-workspace-sign-in"
             ? "Finish signing in in Studio’s browser. No sign-in details are sent here." : change.kind === "acceleration"
-            ? "Studio saved the Acceleration setting." : "Studio applied the approved access change.");
+            ? "Studio saved the Acceleration setting." : change.kind === "mcp-connection-reconnect"
+              ? "Studio reconnected the selected MCP app." : "Studio applied the approved access change.");
     if (drafting && result.state === "declined") return; // Keep the draft in the editor.
     if (pluginId) await showPlugin(owner, pluginId);
     else await showAccess(owner);
@@ -63,6 +84,77 @@ export function createCompanionAccess({ get, post, context, operation, status })
     if (!current(owner) || !window.confirm("Ask Studio to open Google Workspace sign-in in its own browser? " +
       "Signing in can replace the shared Google account on this Studio installation. Studio must approve the request first.")) return;
     return operation(() => change(owner, { kind: "google-workspace-sign-in", revision, confirmed: true }));
+  }
+
+  function showMcpRename(owner, settings, row) {
+    if (!current(owner)) return;
+    const name = Object.assign(make("input"), { value: row.label, maxLength: 120, autocomplete: "off" });
+    const field = make("label", "New display name ");
+    field.append(name);
+    const request = button("Request rename in Studio", () => {
+      const label = name.value.trim();
+      if (!validMcpName(label) || label === row.label) return;
+      return operation(() => change(owner, { kind: "mcp-connection-rename", serverId: row.id, revision: settings.revision, label }));
+    });
+    request.disabled = true;
+    name.oninput = () => { request.disabled = name.value.trim() === row.label || !validMcpName(name.value.trim()); };
+    const reconnect = row.canRequestReconnect === true && button("Request reconnect in Studio", () =>
+      operation(() => change(owner, { kind: "mcp-connection-reconnect", serverId: row.id, revision: settings.revision })));
+    area.replaceChildren(make("legend", "MCP connection: " + row.label),
+      make("p", mcpScope(row.scope) + " · " + row.id),
+      ...(row.connected === undefined ? [] : [make("p", row.connected ? "Connected for this brain." : "No live connection for this brain.")]),
+      ...(reconnect ? [make("p", "Studio can review the exact configured endpoint before reconnecting. This does not sign in or run tools."), reconnect] : []),
+      make("p", "Studio reviews the old and new names. This only changes the display name; use plain text without paths, URLs, or credentials."),
+      field, request, button("Back to access controls", () => operation(() => showAccess(owner))));
+    name.focus();
+  }
+
+  function showStudioInterface(owner, settings) {
+    if (!current(owner)) return;
+    const fields = Object.entries(interfaceChoices).map(([key, [title, choices]]) => {
+      const select = make("select"), label = make("label", title + " ");
+      select.replaceChildren(...choices.map(choice => new Option(choice[0].toUpperCase() + choice.slice(1), choice)));
+      select.value = settings[key];
+      label.append(select);
+      return { key, select, label };
+    });
+    const notifications = Object.assign(make("input"), { type: "checkbox", checked: settings.notificationsEnabled });
+    const label = make("label", "In-app notifications ");
+    label.append(notifications);
+    const selection = () => ({ ...Object.fromEntries(fields.map(({ key, select }) => [key, select.value])),
+      notificationsEnabled: notifications.checked });
+    const request = button("Request save in Studio", () => operation(() =>
+      change(owner, { kind: "studio-interface", revision: settings.revision, ...selection() })));
+    const update = () => { request.disabled = !Object.entries(selection()).some(([key, value]) => settings[key] !== value); };
+    for (const field of fields) field.select.onchange = update;
+    notifications.onchange = update;
+    update();
+    area.replaceChildren(make("legend", "Studio appearance and workspace"),
+      make("p", "These preferences apply to Studio, not this companion. The selected plugin theme is unchanged."),
+      ...fields.map(field => field.label), label, request,
+      button("Back to access controls", () => operation(() => showAccess(owner))));
+  }
+
+  function showQuestionTimeout(owner, settings) {
+    if (!current(owner)) return;
+    const enabled = Object.assign(make("input"), { type: "checkbox", checked: settings.timeoutEnabled });
+    const duration = Object.assign(make("input"), { type: "number", min: "1", max: "8640000000000", step: "1",
+      inputMode: "numeric", value: String(settings.timeoutSeconds) });
+    const switchLabel = make("label", "Use ordinary question timeouts "), timeLabel = make("label", "Wait in seconds ");
+    switchLabel.append(enabled); timeLabel.append(duration);
+    const changed = () => validWait(duration.valueAsNumber) &&
+      (duration.valueAsNumber !== settings.timeoutSeconds || enabled.checked !== settings.timeoutEnabled);
+    const request = button("Request save in Studio", () => {
+      if (!changed()) return;
+      return operation(() => change(owner, { kind: "question-timeout", revision: settings.revision,
+        timeoutEnabled: enabled.checked, timeoutSeconds: duration.valueAsNumber }));
+    });
+    const update = () => { request.disabled = !changed(); };
+    enabled.onchange = duration.oninput = update;
+    update();
+    area.replaceChildren(make("legend", "Ordinary question timeout"),
+      make("p", "This can change how eligible pending questions are handled for this brain. Explicit confirmations still require a response in Studio."),
+      switchLabel, timeLabel, request, button("Back to access controls", () => operation(() => showAccess(owner))));
   }
 
   function showDraft(owner, template, plugin) {
@@ -237,6 +329,9 @@ export function createCompanionAccess({ get, post, context, operation, status })
         !rows(reply.plugins, validPlugin) || reply.modelCredentials !== undefined && !rows(reply.modelCredentials, validCredential) ||
         reply.modelConnections !== undefined && !validConnections(reply.modelConnections) ||
         reply.googleWorkspaceSignIn !== undefined && !hash(reply.googleWorkspaceSignIn?.revision) ||
+        reply.mcpConnectionNames !== undefined && !validMcpNames(reply.mcpConnectionNames) ||
+        reply.studioInterface !== undefined && !validStudioInterface(reply.studioInterface) ||
+        reply.questionTimeout !== undefined && !validQuestionTimeout(reply.questionTimeout) ||
         reply.agentFamily !== undefined && !validAgentFamily(reply.agentFamily) ||
         reply.acceleration !== undefined && (!revision(reply.acceleration?.revision) || typeof reply.acceleration.enabled !== "boolean")) throw incompatible();
     const list = make("div"), plugins = make("div");
@@ -258,11 +353,15 @@ export function createCompanionAccess({ get, post, context, operation, status })
         button("Turn acceleration " + (reply.acceleration.enabled ? "off" : "on") + " in Studio", () =>
           operation(() => change(owner, { kind: "acceleration", revision: reply.acceleration.revision, enabled: !reply.acceleration.enabled })))] : []),
       ...(reply.agentFamily ? [agentFamilyControls(owner, reply.agentFamily)] : []),
+      ...(reply.studioInterface ? [button("Edit Studio appearance and workspace", () => showStudioInterface(owner, reply.studioInterface))] : []),
+      ...(reply.questionTimeout ? [button("Edit ordinary question timeout", () => showQuestionTimeout(owner, reply.questionTimeout))] : []),
       ...(draftAvailable(reply.pluginDraftTemplate) ? [button("Draft a plugin", () => showDraft(owner, reply.pluginDraftTemplate))] : []),
       ...(reply.modelConnections?.channels.length ? [make("h3", "Model connections"), ...reply.modelConnections.channels.map(row =>
         button(channelLabel(row.channel) + " · " + row.label, () => showModelConnection(owner, reply.modelConnections, row)))] : []),
       ...(reply.googleWorkspaceSignIn ? [make("h3", "Connected apps"),
         button("Request Google Workspace sign-in in Studio", () => requestGoogleWorkspace(owner, reply.googleWorkspaceSignIn))] : []),
+      ...(reply.mcpConnectionNames?.servers.length ? [make("h3", "MCP connection names"), ...reply.mcpConnectionNames.servers.map(row =>
+        button("Manage " + row.label + " · " + mcpScope(row.scope), () => showMcpRename(owner, reply.mcpConnectionNames, row)))] : []),
       ...(credentials.length ? [make("h3", "Model provider keys"), ...credentials.map(row =>
         button(row.label + (row.configured ? " · Replace key" : " · Save key"), () => showCredential(owner, row)))] : []),
       make("h3", "Installed plugins"), plugins, make("h3", "This brain’s tool permissions"), list);

@@ -80,8 +80,8 @@ TARGET_PINS = {
         "numpy": "1.26.4",
         "pyarrow": "17.0.0",
     },
-    # The Windows ARM64 Electron shell intentionally packages this x64 worker
-    # under emulation until the whole binary dependency closure ships ARM64 wheels.
+    # Windows ARM64 uses the separate hash-locked native source-build recipe,
+    # including its locally compiled and sealed PyArrow wheel.
     "windows-x86_64": {
         "torch": "2.10.0+cpu",
         "numpy": "2.2.6",
@@ -249,8 +249,8 @@ def current_target() -> str:
             return "windows-x86_64"
         if abi == "win-arm64":
             raise RuntimeError(
-                "Native Windows ARM64 is not a locked worker target; use the release "
-                "matrix's x64 CPython worker under Windows emulation."
+                "Native Windows ARM64 uses scripts/prepare-windows-arm64-runtime.py "
+                "to provision the pinned native closure and source-built PyArrow wheel."
             )
         raise RuntimeError(f"Unsupported engine lock target: {system}/{abi}")
 

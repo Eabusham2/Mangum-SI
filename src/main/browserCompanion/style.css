@@ -41,6 +41,15 @@ audio,video,#gallery-preview img{display:block;max-width:100%;max-height:16rem;m
 .map-graph-canvas button{text-align:start;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding-block:calc(.35rem * var(--map-graph-scale,1));font-size:calc(1em * var(--map-graph-scale,1))}
 .map-graph-canvas button[aria-pressed=true]{background:color-mix(in srgb,#5882eb 24%,Canvas)}
 .map-graph-canvas .map-graph-fired{border-color:#4877e0;font-weight:650}
+.map-graph-dimensions{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem;margin-bottom:.35rem}
+.map-graph-dimensions[hidden]{display:none}
+.map-graph-dimensions button[aria-pressed=true]{background:color-mix(in srgb,#5882eb 24%,Canvas);font-weight:650}
+.map-graph-spatial{display:block;width:max(100%,calc(26rem * var(--map-graph-scale,1)));height:calc(23rem * var(--map-graph-scale,1));padding:0}
+.map-graph-spatial svg{width:100%}
+.map-graph-spatial svg path{vector-effect:non-scaling-stroke}
+.map-graph-spatial button{position:absolute;transform:translate(-50%,-50%);min-height:36px;max-width:9rem;border-radius:1rem;background:Canvas}
+.map-graph-spatial button:hover,.map-graph-spatial button:focus-visible,.map-graph-spatial button[aria-pressed=true]{z-index:205!important}
+.map-graph-spatial-dense button:not(:hover):not(:focus-visible):not([aria-pressed=true]){color:transparent;width:28px;min-height:28px;padding:0;border-radius:50%}
 .map-graph-selection ul{margin:.2rem 0 .5rem;padding-inline-start:1.3rem}
 .map-graph-selection button{margin-bottom:.5rem}
 #reply[data-tail=true]::before{content:"Earlier output is available in Studio when saved.";display:block;color:GrayText;margin-bottom:.45rem}

@@ -28,26 +28,30 @@ def is_mini_descriptor(value):
 
 
 def require_mini_working_memory_selection(mode, extended, *, memory_offload_bytes,
-                                          context_offload_bytes, device_resources, allow_primary_kv=False):
+                                          context_offload_bytes, device_resources, allow_primary_kv=False,
+                                          allow_model_spill=False):
     """Extended format-8 is a resident selection, not storage or device authority."""
     if (type(mode) is not str or mode not in {"auto", "extended", "manual"}
             or type(extended) is not bool or extended != (mode == "extended")):
         raise ValueError("Mini working memory requires Extended mode and a true boolean together; Auto/Manual require false")
     if not extended:
-        if allow_primary_kv:
+        if allow_primary_kv and context_offload_bytes not in (None, 0):
             raise ValueError("Mini primary KV requires its reviewed Extended configuration")
-    elif allow_primary_kv:
+        if (memory_offload_bytes not in (None, 0) or context_offload_bytes not in (None, 0)) and not allow_model_spill:
+            raise ValueError("Mini model spill requires its original Main handoff")
+    elif allow_primary_kv and context_offload_bytes not in (None, 0):
         if (type(memory_offload_bytes) is not int or type(context_offload_bytes) is not int
-                or not 0 < memory_offload_bytes <= context_offload_bytes):
+                or context_offload_bytes <= 0 or memory_offload_bytes < 0
+                or not allow_model_spill and not 0 < memory_offload_bytes <= context_offload_bytes):
             raise ValueError("Mini primary KV needs its reviewed Extended spill byte selection")
-    elif (type(memory_offload_bytes) is not int or memory_offload_bytes != 0
+    elif not allow_model_spill and (type(memory_offload_bytes) is not int or memory_offload_bytes != 0
             or context_offload_bytes is not None and (type(context_offload_bytes) is not int or context_offload_bytes != 0)):
         raise ValueError("Mini Extended working memory is resident-only without its reviewed primary KV spill handoff")
     if device_resources is not None:
         from .device_resources import validate_device_resource_settings
 
         settings = validate_device_resource_settings(device_resources)
-        placed = bool(settings["storageDirectories"] and allow_primary_kv and settings["allowStorageSpill"])
+        placed = bool(settings["storageDirectories"] and (allow_primary_kv or allow_model_spill) and settings["allowStorageSpill"])
         if ((settings["storageDirectories"] and not placed) or (settings.get("regionalExecution") or {}).get("enabled")
                 or any((row["deviceId"] == "ram:system" and not row["enabled"])
                        or (row["deviceId"] != "ram:system" and row["enabled"] and

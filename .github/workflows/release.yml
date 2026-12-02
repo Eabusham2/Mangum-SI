@@ -68,40 +68,8 @@ jobs:
           VERIFIED_RELEASE_COMMIT: ${{ steps.release.outputs.commit }}
         run: node scripts/windows-arm64-release-mode.mjs
 
-  windows-arm64-cuda-sidecar:
-    needs: verify
-    if: needs.verify.outputs.use_native_arm64 == 'false'
-    runs-on: windows-2022
-    timeout-minutes: 15
-    steps:
-      - name: Preserve tagged source line endings on Windows
-        shell: pwsh
-        run: git config --global core.autocrlf false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.verify.outputs.commit }}
-          persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.11.9"
-          architecture: x64
-      - name: Compile RTX Spark Mini CUDA for the x64 worker
-        uses: ./.github/actions/stage-mini-cuda-sidecar
-        with:
-          profile: windows-arm64-spark
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: mini-cuda-worker-for-windows-arm64
-          path: ${{ runner.temp }}/omni-mini-cuda-sidecar
-          if-no-files-found: error
-          compression-level: 0
-
   windows:
-    needs: [verify, windows-arm64-cuda-sidecar]
-    if: >-
-      ${{ !cancelled() && needs.verify.result == 'success' &&
-      ((needs.verify.outputs.use_native_arm64 == 'true' && needs.windows-arm64-cuda-sidecar.result == 'skipped') ||
-      (needs.verify.outputs.use_native_arm64 == 'false' && needs.windows-arm64-cuda-sidecar.result == 'success')) }}
+    needs: verify
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -140,7 +108,14 @@ jobs:
           node -e 'const fs=require("node:fs"),cp=require("node:child_process"),crypto=require("node:crypto");const path="licenses/ffmpeg-runtime-policy.json";const expected=cp.execFileSync("git",["show","HEAD:"+path]);const actual=fs.readFileSync(path);if(!actual.equals(expected)){if(!Buffer.from(actual.toString("utf8").replace(/\r\n/g,"\n")).equals(expected))throw new Error("FFmpeg policy differs from the verified source commit.");fs.writeFileSync(path,expected)}if(!fs.readFileSync(path).equals(expected))throw new Error("FFmpeg policy bytes were not restored.");console.log("FFmpeg policy source SHA-256:",crypto.createHash("sha256").update(expected).digest("hex"));'
 
       - run: npm ci
+      - name: Prepare native Windows ARM64 runtime and CUDA sidecar
+        if: matrix.worker_arch == 'arm64'
+        shell: pwsh
+        run: |
+          python -I scripts/prepare-windows-arm64-runtime.py --output-directory (Join-Path $env:RUNNER_TEMP 'omni-arm64-runtime')
+          if ($LASTEXITCODE -ne 0) { throw 'Native Windows ARM64 runtime preparation failed.' }
       - name: Install hash-locked CPU brain runtime
+        if: matrix.worker_arch == 'x64'
         run: |
           python scripts/install-engine-lock.py
           python -m pip check
@@ -157,19 +132,6 @@ jobs:
       - name: Build direct Mini CUDA worker sidecar
         if: matrix.arch == 'x64'
         uses: ./.github/actions/stage-mini-cuda-sidecar
-
-      - name: Download same-run Mini CUDA sidecar for Windows ARM64
-        if: matrix.arch == 'arm64'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: mini-cuda-worker-for-windows-arm64
-          path: ${{ runner.temp }}/omni-mini-cuda-sidecar
-
-      - name: Select the x64 Mini CUDA stage for the ARM64 package
-        if: matrix.arch == 'arm64'
-        shell: pwsh
-        run: |
-          "OMNI_MINI_CUDA_SIDECAR_STAGE=$(Join-Path $env:RUNNER_TEMP 'omni-mini-cuda-sidecar')" >> $env:GITHUB_ENV
 
       - name: Prepare Mini Vulkan build inputs
         shell: pwsh

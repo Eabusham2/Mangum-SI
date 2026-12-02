@@ -27,6 +27,8 @@ _FIELDS = {"format", "version", "requestId", "brainId", "storageDirectory", "fil
     "selectedRootSha256", "nativeArchitectureSha256", "contextTokens", "coldPageBudgetBytes", "primaryStoragePoolBytes",
     "mainPid", "mainSession", "ramEpoch", "ramBudgetBytes"}
 _SELECTED_STORAGE_FIELD = "selectedStoragePolicySha256"
+_TRAINING_FIELD = "trainingSpill"
+_TRAINING = {"workingRamBytes", "privateStorageBytes", "activationStorageBytes", "allocationUnitBytes"}
 _WIRE = {"brainId", "storagePath", "config"}
 _REQUEST = ContextVar("mini_primary_kv_load_request", default=None)
 
@@ -35,7 +37,11 @@ def requests_primary_kv(raw, saved=None):
     return ((isinstance(raw, Mapping) and any(raw.get(key) not in (None, 0)
              for key in ("contextOffloadBudgetBytes", "memoryOffloadBytes")))
             or (isinstance(saved, Mapping) and any(saved.get(key) not in (None, 0)
-                for key in ("working_attention_scratch_budget_bytes", "memory_offload_bytes"))))
+                for key in ("working_attention_scratch_budget_bytes", "memory_offload_bytes")))
+            or isinstance(raw, Mapping) and isinstance(raw.get("deviceResources"), Mapping)
+                and raw["deviceResources"].get("allowStorageSpill") is True
+            or isinstance(saved, Mapping) and isinstance(saved.get("device_resource_settings"), Mapping)
+                and saved["device_resource_settings"].get("allowStorageSpill") is True)
 
 
 @dataclass
@@ -96,18 +102,27 @@ def _grant(db, launch, value):
 
 def _descriptor(raw, epoch, launch, storage, engine):
     value = _json(raw)
-    if (type(value) is not dict or value.keys() not in (_FIELDS, _FIELDS | {_SELECTED_STORAGE_FIELD})
+    if (type(value) is not dict or set(value) - {_SELECTED_STORAGE_FIELD, _TRAINING_FIELD} != _FIELDS
             or _SELECTED_STORAGE_FIELD in value and not _text(value[_SELECTED_STORAGE_FIELD], _HASH)
             or value["format"] != "omni-main-mini-primary-kv-load-handoff"
             or type(value["version"]) is not int or value["version"] != 1
             or (value["brainId"], value["mainPid"], value["mainSession"], value["requestId"]) != launch[:4]
             or type(value["mainPid"]) is not int or value["storageDirectory"] != str(storage)
             or any(not _text(value[key], _HASH) for key in ("selectedRootSha256", "nativeArchitectureSha256"))
-            or any(not _int(value[key]) for key in ("contextTokens", "coldPageBudgetBytes", "primaryStoragePoolBytes",
+            or any(not _int(value[key]) for key in ("contextTokens", "primaryStoragePoolBytes",
                                                     "ramEpoch", "ramBudgetBytes"))
+            or type(value["coldPageBudgetBytes"]) is not int or value["coldPageBudgetBytes"] < 0
             or not _int(epoch) or value["ramEpoch"] != epoch or value["contextTokens"] < 8
             or value["coldPageBudgetBytes"] > value["primaryStoragePoolBytes"]):
         raise ValueError(_NO_HANDOFF)
+    if _TRAINING_FIELD in value:
+        training = value[_TRAINING_FIELD]
+        if (type(training) is not dict or set(training) != _TRAINING or any(not _int(n) for n in training.values())
+                or training["allocationUnitBytes"] < 65536 or training["allocationUnitBytes"] % 4096
+                or training["workingRamBytes"] > value["ramBudgetBytes"]
+                or training["privateStorageBytes"] + training["activationStorageBytes"] > value["primaryStoragePoolBytes"]
+                or any(training[key] % training["allocationUnitBytes"] for key in ("privateStorageBytes", "activationStorageBytes"))):
+            raise ValueError("Mini model/training spill exceeds its reviewed allocation")
     if (value["filesystemDeviceId"], value["engineDirectoryInode"]) != tuple(map(str, engine)):
         raise ValueError("Mini primary KV Load selected another primary engine directory")
     unit = 4096
@@ -127,21 +142,69 @@ def _require_review(config, runtime, value):
 
     require_mini_working_memory_selection(config.working_memory_mode, config.extended_working_memory,
         memory_offload_bytes=config.memory_offload_bytes, context_offload_bytes=config.working_attention_scratch_budget_bytes,
-        device_resources=config.device_resource_settings, allow_primary_kv=True)
-    if (config.working_memory_mode != "extended" or config.extended_working_memory is not True
-            or runtime.get("workingMemoryMode") != "extended" or runtime.get("extendedWorkingMemory") is not True
+        device_resources=config.device_resource_settings, allow_primary_kv=True, allow_model_spill=True)
+    cold = value["coldPageBudgetBytes"]
+    if (cold > 0 and (config.working_memory_mode != "extended" or config.extended_working_memory is not True
+            or runtime.get("workingMemoryMode") != "extended" or runtime.get("extendedWorkingMemory") is not True)
             or config.device.lower() not in {"auto", "cpu", "cpu:0"} or runtime.get("device", config.device) not in {"cpu", "cpu:0", "auto"}
             or config.disk_state_offload is not True
             or (config.device_resource_settings is not None and config.device_resource_settings["allowStorageSpill"] is not True)
             or any(type(runtime.get(key)) is not int or runtime[key] != expected for key, expected in (
                 ("contextWindowTokens", config.max_seq_len), ("contextOffloadBudgetBytes", config.working_attention_scratch_budget_bytes),
                 ("memoryOffloadBytes", config.memory_offload_bytes), ("storagePoolBytes", config.storage_pool_bytes)))
-            or not 0 < config.memory_offload_bytes <= value["coldPageBudgetBytes"]
+            or type(config.memory_offload_bytes) is not int or config.memory_offload_bytes < 0
+            or config.memory_offload_bytes > value["primaryStoragePoolBytes"]
             or (config.max_seq_len, config.working_attention_scratch_budget_bytes, config.storage_pool_bytes) != (
                 value["contextTokens"], value["coldPageBudgetBytes"], value["primaryStoragePoolBytes"])
             or config.native_architecture["sha256"] != value["nativeArchitectureSha256"]
             or selected_mini_storage_policy_sha256(config.device_resource_settings) != value.get(_SELECTED_STORAGE_FIELD)):
         raise ValueError("Mini primary KV Load differs from its exact reviewed Extended CPU configuration")
+
+
+def _require_resident_reopen(request, launch, storage, metadata, config):
+    """Reopen former spill DATA without inheriting it as live allocation authority."""
+    from .connected_execution import validated_connected_executions
+    from .execution_checkpoint import ExecutionCheckpointStore
+    from .mini_native_architecture import require_mini_working_memory_selection
+
+    if (config.memory_offload_bytes != 0 or config.working_attention_scratch_budget_bytes != 0
+            or config.device.lower() not in {"auto", "cpu", "cpu:0"}):
+        raise ValueError("Mini resident reopen needs an explicit CPU selection with both spill budgets off")
+    require_mini_working_memory_selection(config.working_memory_mode, config.extended_working_memory,
+        memory_offload_bytes=config.memory_offload_bytes, context_offload_bytes=config.working_attention_scratch_budget_bytes,
+        device_resources=config.device_resource_settings)
+
+    engine = storage / "engine"
+    root = engine / "brain.json"
+    engine_identity, root_identity = _engine_stamp(storage), _identity(root.lstat())
+    ledger = Path(os.environ.get("OMNI_SHARED_RESOURCE_LEDGER", ""))
+    ledger_identity = _ledger_identity(ledger)
+    try:
+        with _open_ledger(ledger, ledger_identity, "ro") as db:
+            row = db.execute("SELECT epoch,budget FROM active_runtime_ram WHERE owner=? AND pid=? AND session=?", launch[:3]).fetchone()
+            if row is None or not all(_int(value) for value in row):
+                raise ValueError("Mini resident reopen needs its current Main CPU resource grant")
+            grant = {"ramEpoch": row[0], "ramBudgetBytes": row[1], "storagePoolBytes": config.storage_pool_bytes}
+            _require_current_grant(db, launch, grant)
+        payer = ResourcePolicy(engine, shared_resource_owner_id=launch[0], shared_storage_pool_bytes=config.storage_pool_bytes,
+            hardware_tier=config.hardware_tier, ram_reserve_bytes=config.ram_reserve_bytes,
+            disk_reserve_bytes=config.disk_reserve_bytes, system_ram_share_percent=config.system_ram_share_percent,
+            storage_bytes_per_second=config.storage_bytes_per_second, execution_device="cpu", include_accelerator_memory=False)
+        with _load_record(engine, "brain.json", payer, row[1]) as (selected, _digest):
+            if selected != metadata or selected["brain_id"] != launch[0]:
+                raise ValueError("Mini resident reopen selected another saved Root")
+        execution = ExecutionCheckpointStore(engine, launch[0], policy=payer).current()
+        inherited = validated_connected_executions(metadata.get("connected_executions"))["entries"]
+        if (execution is not None and execution["status"] == "suspended"
+                or any(entry["status"] in {"queued", "suspended"} for entry in inherited)):
+            raise ValueError("Finish or stop the retained Mini turn before switching off storage-backed context")
+        if (_launch_identity(request.worker, storage, request.request_id, request.lease) != launch
+                or _engine_stamp(storage) != engine_identity or _identity(root.lstat()) != root_identity):
+            raise ValueError("Mini resident reopen lost its original Load request or saved Root")
+        with _open_ledger(ledger, ledger_identity, "ro") as db:
+            _require_current_grant(db, launch, grant)
+    except sqlite3.Error as error:
+        raise ValueError("Mini resident reopen needs its current Main CPU resource grant") from error
 
 
 class _Owner:
@@ -178,7 +241,7 @@ class _Owner:
         if (self.brain is None or self.brain() is not brain or brain._mini_primary_kv_owner is not self
                 or brain.resource_policy is not self.payer or brain.storage_path != self.storage
                 or worker.brains.get(self.launch[0]) is not brain and (request is None or request.owner is not self)
-                or brain.config.working_memory_mode != "extended" or brain.config.extended_working_memory is not True
+                or self.capacity > 0 and (brain.config.working_memory_mode != "extended" or brain.config.extended_working_memory is not True)
                 or (brain.config.native_architecture["sha256"], brain.config.memory_offload_bytes,
                     brain.config.max_seq_len, brain.config.working_memory_slots) != self.config
                 or brain.config.working_attention_scratch_budget_bytes != self.capacity
@@ -189,7 +252,7 @@ class _Owner:
         self.require_brain(brain)
         config = brain.config
         for key, current in (("contextWindowTokens", self.context), ("workingMemorySlots", config.working_memory_slots),
-                ("workingMemoryMode", "extended"), ("extendedWorkingMemory", True), ("contextOffloadBudgetBytes", self.capacity),
+                ("workingMemoryMode", config.working_memory_mode), ("extendedWorkingMemory", config.extended_working_memory), ("contextOffloadBudgetBytes", self.capacity),
                 ("memoryOffloadBytes", config.memory_offload_bytes), ("storagePoolBytes", self.pool),
                 ("deviceResources", config.device_resource_settings), ("memoryResidentItems", config.memory_resident_items)):
             if key in raw and (type(raw[key]) is not type(current) or raw[key] != current):
@@ -200,7 +263,7 @@ class _Owner:
         self.require_selected_root()
         pager = brain.working_attention_pager
         placement = "selected-drives" if _SELECTED_STORAGE_FIELD in self.value else "primary-volume"
-        if (pager.retained_kv_storage_placement != placement or pager.scratch_budget_bytes != self.capacity
+        if (self.capacity > 0 and pager.retained_kv_storage_placement != placement or pager.scratch_budget_bytes != self.capacity
                 or pager.resource_policy is not self.payer):
             raise ValueError("Mini retained KV Load did not adopt its exact reviewed pager capacity")
         return {"selectedRootSha256": self.value["selectedRootSha256"],
@@ -209,6 +272,15 @@ class _Owner:
 
 def adopt_selected_primary_kv(storage, metadata, config, runtime):
     request, launch = require_primary_kv_request(storage, runtime)
+    # The authenticated Root may record a former allocation. Only a complete
+    # explicit zero selection can reopen it without a live spill owner; an
+    # omitted/partial selection follows the original positive-handoff path.
+    if ((runtime.get("deviceResources") or {}).get("allowStorageSpill") is not True
+            and requests_primary_kv(None, metadata["config"]) and all(
+            type(runtime.get(key)) is int and runtime[key] == 0
+            for key in ("memoryOffloadBytes", "contextOffloadBudgetBytes"))):
+        _require_resident_reopen(request, launch, storage, metadata, config)
+        return
     engine = _engine_stamp(storage)
     ledger = Path(os.environ.get("OMNI_SHARED_RESOURCE_LEDGER", ""))
     identity = _ledger_identity(ledger)
@@ -238,11 +310,14 @@ def adopt_selected_primary_kv(storage, metadata, config, runtime):
             if (digest != value["selectedRootSha256"] or selected != metadata or selected["brain_id"] != launch[0]
                     or _identity(root.lstat()) != root_identity):
                 raise ValueError("Mini primary KV Load selected another saved Root")
-        if _SELECTED_STORAGE_FIELD in value:
+        if _SELECTED_STORAGE_FIELD in value and value["coldPageBudgetBytes"] > 0:
             payer.require_retained_kv_drive_placement()
         else:
             payer.require_disk(value["coldPageBudgetBytes"], "Mini primary retained KV Load cap")
         owner = _Owner(request, launch, value, payer, ledger, identity, engine, root_identity, config)
+        if _TRAINING_FIELD in value:
+            payer._mini_training_spill_budget = dict(value[_TRAINING_FIELD])
+            payer._mini_training_spill_require_current = owner.require_current
         if _launch_identity(request.worker, storage, request.request_id, request.lease) != launch:
             raise ValueError(_NO_HANDOFF)
         with _open_ledger(ledger, identity, "rw") as db, db:

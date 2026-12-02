@@ -54,6 +54,25 @@ _EVENT_IS_SET_CODE = _EVENT_IS_SET.__code__
 _EVENT_GETATTRIBUTE = threading.Event.__getattribute__
 
 
+@contextmanager
+def without_exact_prefix_authority():
+    """Do not lend an owner-thread prefix request to copied worker contexts.
+
+    This neither closes the owner's entries nor grants another cache. A
+    private lane runs its original forward without publishing into shared
+    request hints, counters, pending deliveries or ordinary-prefix state.
+    """
+    request = _REQUEST.set(None)
+    wave = _WAVE.set(None)
+    ordinary = _ORDINARY.set(None)
+    try:
+        yield
+    finally:
+        _ORDINARY.reset(ordinary)
+        _WAVE.reset(wave)
+        _REQUEST.reset(request)
+
+
 def _instance_method(cls, field):
     # getattr(Class, '__call__') can manufacture a metaclass-bound wrapper
     # even when instances are not callable. Observe the actual instance MRO.

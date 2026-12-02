@@ -152,8 +152,22 @@ def admit_mini_connected_app_observation(worker, brain, params, *, cancelled):
             "regionalAdmissions": []}
         try:
             if approved.disposition == "observe":
+                inherited_lifecycles = bool(getattr(brain, "_mini_connected_regional_lifecycles", None))
+                if inherited_lifecycles:
+                    from .mini_connected_lifecycle_runtime import require_regional_lifecycle_sources, settle_regional_admissions
+
+                    require_regional_lifecycle_sources(brain, brain._mini_connected_cortex._descriptor)
                 source = "reviewed-mcp-app:" + record["source"]["serverId"] + "/" + record["artifactId"]
                 learned = brain.memory._learn_admitted_app_text(approved.text, source_label=source, cancelled=cancelled)
+                if inherited_lifecycles:
+                    cue = brain.memory.vector_for_text(approved.text)
+                    if brain.config.vector_symbolic_memory:
+                        _, hits = brain.memory.recall_vector(cue, workspace_slots=brain.config.working_memory_slots,
+                            record_activity=False, cancelled=cancelled)
+                    else:
+                        hits = ()
+                    experience = brain._preview_chat_experience(approved.text, cue, hits)
+                    settle_regional_admissions(brain, learned, experience, source="mcp-app", importance=.7, cancelled=cancelled)
                 state["regionalAdmissions"] = [{"regionId": row["regionId"], "assemblyId": row["assembly_id"]} for row in learned]
                 before = state["experienceCount"]
                 state["experienceCount"] += 1

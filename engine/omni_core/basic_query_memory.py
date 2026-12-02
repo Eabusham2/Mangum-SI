@@ -147,10 +147,15 @@ class _Run:
             view = source[..., :WIDTH].detach().contiguous()
             digest.update(repr((tuple(view.shape), view.dtype)).encode("ascii"))
             digest.update(view.view(torch.uint8).numpy())
-        identity = digest.digest()
-        if self.last_fit is None or self.last_fit[0] != identity:
-            self.last_fit = identity, fit(parent, key, value)
-        return self.last_fit[1]
+        identity = parent, digest.digest()
+        cached = self.last_fit
+        if cached is not None and cached[0] == identity:
+            return cached[1]
+        factors = fit(parent, key, value)
+        # The memo is only a hint. Another private lane can replace it;
+        # never reread it to obtain this call's factors.
+        self.last_fit = identity, factors
+        return factors
 
 
 @contextmanager

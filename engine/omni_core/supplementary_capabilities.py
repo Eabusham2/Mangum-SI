@@ -49,9 +49,9 @@ def validate_pack(brain, value):
                 or not isinstance(row["utterance"], str) or not row["utterance"].strip()
                 or row["kind"] not in ACTION_KINDS or not isinstance(row["arguments"], Mapping)):
             raise ValueError("invalid declared capability trajectory")
-        if row["toolId"] is None and row["action"] is None and row["kind"] == "learn":
+        if row["toolId"] is None and row["action"] is None and row["kind"] in ("learn", "ponder"):
             if row["arguments"]:
-                raise ValueError("an admitted-experience action cannot grant another source")
+                raise ValueError("an internal no-route action cannot grant arguments or another source")
             continue
         schema = by_id.get(row["toolId"])
         if schema is None or row["action"] not in schema["actions"]:
@@ -159,7 +159,12 @@ def teach_supplementary_capabilities(brain: Any, pack, *, steps=2, cancel_check=
         by_id = {row["id"]: row for row in schemas}
         routes, arguments = [], []
         for index, row in enumerate(rows):
-            if row["toolId"] is None: continue
+            if row["toolId"] is None:
+                if row["kind"] == "ponder":
+                    # A disabled cognition control means ordinary Ponder,
+                    # not another toggle or an outward host-tool request.
+                    routes.append((index, 0))
+                continue
             target = heads["tool_route_head"].register_route(row["toolId"], row["action"]) + 1
             heads["action_argument_head"].register_route(row["toolId"], row["action"])
             features = heads["action_argument_head"].schema_features(row["toolId"], row["action"], by_id[row["toolId"]])

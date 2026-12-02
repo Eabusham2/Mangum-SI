@@ -33,6 +33,8 @@ import { canonicalNativeJsonMember, omitNativeJsonObjectMember, rewriteNativeJso
 import { planWorkingMemory, type ResourceSnapshot, type StorageBenchmark } from "./resourcePlanner";
 import { demandAllocationIncrease } from "./demandAllocation";
 import { authorizedSpillCapacity, minimumPrimarySpillBytes } from "./authorizedSpillCapacity";
+import { combineMiniPagingCensus, miniPagingCensus, miniOwnerOperatorKind, miniTrainingGraphBytes, miniTrainingSpillPlan,
+  type MiniPagingCensus, type MiniPagingOwnerCensus, type MiniTrainingSpillPlan } from "./miniTrainingSpillPlan";
 import type { SavedMiniRuntimeShape } from "./savedRuntimeShape";
 import { sqliteFilename } from "./sqliteFilename";
 import { admitWholeBrainCatalogMemory, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
@@ -560,7 +562,21 @@ interface Tensor { dtype: string; shape: number[]; start: number; end: number }
 interface TensorIndex { metadata: Row; headerBytes: number; offset: number; entries: Map<string, Tensor> }
 interface Payload {
   packedLearnedStateBytes: number; trainingMasterBytes: number; controlsBytes: number; verificationScratchBytes: number;
+  pagingCensus: MiniPagingCensus;
   normalized?: NormalizedMiniLearnedPayload;
+}
+
+function tensorPagingCensus(index: TensorIndex, operators: ReadonlyMap<string, MiniPagingOwnerCensus["operator"]>): MiniPagingCensus {
+  const owners = new Map<string, { streamBytes: number[]; masterBytes: number; operator?: MiniPagingOwnerCensus["operator"] }>();
+  for (const [name, tensor] of index.entries) {
+    const match = /^(.*)\.(_mini_(?:packed_weights|packed_bias|fp16_values|fp32_masters))$/.exec(name);
+    if (!match) continue;
+    const owner = owners.get(match[1]!) ?? { streamBytes: [], masterBytes: 0, operator: operators.get(match[1]!) }, bytes = tensor.end - tensor.start;
+    owner.streamBytes.push(bytes);
+    if (match[2] === "_mini_fp32_masters") owner.masterBytes = bytes;
+    owners.set(match[1]!, owner);
+  }
+  return miniPagingCensus([...owners.values()]);
 }
 
 async function tensorIndex(files: JournalFiles, file: FileHandle, bytes: number, maximumHeader = 100_000_000): Promise<TensorIndex> {
@@ -637,18 +653,21 @@ async function linkBank(files: JournalFiles, selected: Receipt, descriptor: Desc
     const { owners, controls } = hostSeals(index, BANK, descriptor.sha256), seals = new Map<string, string>();
     if (!keys(owners, descriptor.roles.map(role => role.name)) || Object.keys(controls).length) throw new Error("Connected Mini link bank changed its exact owner census.");
     let packedLearnedStateBytes = 0, trainingMasterBytes = 0;
+    const pagingOperators = new Map<string, MiniPagingOwnerCensus["operator"]>();
     const paths = { "action-argument": "argument_exchange", workspace: "workspace_exchange", cortical: "cortical_exchange" };
     for (const role of descriptor.roles) {
       const prefix = role.kind === "regional-recall" ? `recall.${role.target}` : role.kind === "modality-selector" ?
         role.name === "modalities.selector" ? "modality_selector" : `inherited_modality_selectors.${role.name.split(".").at(-1)}` :
         `${paths[role.kind]}.bridges.r${role.source}_to_r${role.target}`;
       const expected = sizes(role.rows, role.columns, role.bias);
+      const layout = miniFactorLayout(role.rows, role.columns);
+      pagingOperators.set(prefix + ".owner", { rows: role.rows, columns: role.columns, ranks: Array(layout.parts).fill(layout.rank), kind: "linear" });
       streams(index, seals, role.name, owners[role.name], prefix + ".owner", expected);
       packedLearnedStateBytes = plus(packedLearnedStateBytes, role.payloadBytes);
       trainingMasterBytes = plus(trainingMasterBytes, expected._mini_fp32_masters!);
     }
     await verifyStreams(files, fd, index, seals, "link bank");
-    return { packedLearnedStateBytes, trainingMasterBytes, controlsBytes: 0,
+    return { packedLearnedStateBytes, trainingMasterBytes, controlsBytes: 0, pagingCensus: tensorPagingCensus(index, pagingOperators),
       ...(normalize ? { normalized: normalizedMiniLearnedPayload(index.entries, seals) } : {}),
       verificationScratchBytes: plus(times(index.headerBytes, 3), 4 * WINDOW, times(descriptor.roles.length, 4096)) };
   });
@@ -698,7 +717,10 @@ function depthOverlayOwners(descriptor: MiniNativeArchitectureDescriptor, select
   for (let layer = layers; layer < selectedDepth; layer++) for (const [i, suffix] of suffixes.entries()) {
     const name = `decoder.blocks.${layer}.${suffix}`;
     if (!added.delete(name)) throw new Error("Connected Mini regional depth has a gap or foreign owner.");
-    result.push({ name, prefix: `forest.${name}${dense.has(suffix) ? "" : ".owner"}`, expected: streamsByRole[i]! });
+    const role = block.owners[i]!, layout = layouts.get(prefix + suffix);
+    result.push({ name, prefix: `forest.${name}${dense.has(suffix) ? "" : ".owner"}`, expected: streamsByRole[i]!,
+      operator: { rows: role.rows, columns: role.columns, ranks: layout ? Array(layout.parts).fill(layout.rank) : [],
+        kind: dense.has(suffix) ? "gain" as const : "linear" as const } });
   }
   return result;
 }
@@ -767,6 +789,7 @@ async function overlayHost(files: JournalFiles, selected: Receipt, descriptor: M
       declared.set(name, { rows: 64, columns: 64, bias: false });
     }
     let packedLearnedStateBytes = experts.packedBytes, trainingMasterBytes = experts.masterBytes;
+    const pagingOperators = new Map<string, MiniPagingOwnerCensus["operator"]>();
     for (const [name, role] of declared) {
       const expected = sizes(role.rows, role.columns, role.bias, dense.has(name), routerLayouts.get(name) ?? layouts.get(name));
       const base = name.startsWith("memory.") ? name : `forest.${name.replace(/\.bias_values\.owner$/, ".bias_owner")}`;
@@ -774,12 +797,19 @@ async function overlayHost(files: JournalFiles, selected: Receipt, descriptor: M
       if (prefixes.length !== 1 || name.startsWith("router.growth.") && prefixes[0] !== `${base}.owner`)
         throw new Error("Connected Mini regional overlay has a missing or aliased learned owner stream.");
       streams(index, seals, name, owners[name], prefixes[0]!, expected);
+      const layout = dense.has(name) ? undefined : routerLayouts.get(name) ?? layouts.get(name) ?? miniFactorLayout(role.rows, role.columns);
+      pagingOperators.set(prefixes[0]!, { rows: role.rows, columns: role.columns, ranks: layout ? Array(layout.parts).fill(layout.rank) : [],
+        kind: miniOwnerOperatorKind(descriptor, name) });
       trainingMasterBytes = plus(trainingMasterBytes, expected._mini_fp32_masters!);
       packedLearnedStateBytes = plus(packedLearnedStateBytes, ...Object.entries(expected).filter(([name]) => name !== "_mini_fp32_masters").map(([, size]) => size));
     }
-    for (const [name, expert] of experts.owners) streams(index, seals, name, owners[name], expert.tensorPrefix, expert.streams);
-    for (const { name, prefix, expected } of depth) {
+    for (const [name, expert] of experts.owners) {
+      streams(index, seals, name, owners[name], expert.tensorPrefix, expert.streams);
+      pagingOperators.set(expert.tensorPrefix, expert.operator);
+    }
+    for (const { name, prefix, expected, operator } of depth) {
       streams(index, seals, name, owners[name], prefix, expected);
+      pagingOperators.set(prefix, operator);
       trainingMasterBytes = plus(trainingMasterBytes, expected._mini_fp32_masters!);
       packedLearnedStateBytes = plus(packedLearnedStateBytes, ...Object.entries(expected).filter(([key]) => key !== "_mini_fp32_masters").map(([, size]) => size));
     }
@@ -815,7 +845,7 @@ async function overlayHost(files: JournalFiles, selected: Receipt, descriptor: M
       throw new Error("Connected Mini regional overlay changed its associated learned route controls.");
     }
     await verifyStreams(files, fd, index, seals, "regional core");
-    return { packedLearnedStateBytes, trainingMasterBytes, controlsBytes,
+    return { packedLearnedStateBytes, trainingMasterBytes, controlsBytes, pagingCensus: tensorPagingCensus(index, pagingOperators),
       ...(parameters ? { normalized: normalizedMiniLearnedPayload(index.entries, seals, parameters) } : {}),
       verificationScratchBytes: plus(times(index.headerBytes, 3), times(topologyBytes, 64), 2 * WINDOW) };
   });
@@ -933,11 +963,14 @@ export interface SavedMiniConnectedRuntimePlan {
   readonly trainingMasterBytes: number;
   readonly nonpackedControlBytes: number;
   /** Existing CPU mount minima; data only, not a Worker allocation. */
-  readonly pagerFloor: Readonly<{ cpuHotBytes: number; residentBytes: number; tileBytes: number; pageTokens: number }>;
+  readonly pagerFloor: Readonly<{ cpuHotBytes: number; residentBytes: number; tileBytes: number; pageTokens: number;
+    regionCpuHotBytes?: readonly number[]; regionResidentBytes?: readonly number[] }>;
   readonly minimumSplitPagerReservationBytes: number;
   readonly requiredCurrentRamBytes: number;
   readonly ramPreference?: MiniConnectedRamPreference;
   readonly kvPlacement?: MiniConnectedKvPlacement;
+  readonly trainingSpill?: MiniTrainingSpillPlan;
+  readonly trainingStorage?: DeviceResourceSettings;
   readonly regionalProjection?: MiniRegionalProjection;
   /** CPU Load records intended regional routes only; Chat prices and qualifies them separately. */
   readonly cudaProjectionCohort?: readonly MiniRegionalProjection[];
@@ -959,20 +992,40 @@ export function priceMiniConnectedRegionalKv(regions: readonly Readonly<Pick<Reg
   const activity = regions.map(region => plus(
     times(tokens, plus(96, Math.ceil(times(4096, region.layers) / pageTokens))),
     times(4, region.workspaceSlots, plus(times(2, region.width), 1))));
-  const perRegion = Math.max(...activity, Math.ceil(selectedContextResidentBytes / regions.length));
-  let largestColdPageBytes = 0;
-  const map = regions.map((region, index) => {
-    const kv = times(tokens, 8, region.width, region.layers);
-    const cold = Math.max(0, kv - (perRegion - activity[index]!));
-    const payloadPageBytes = times(4, region.width, pageTokens);
-    const allocatedPageBytes = times(Math.ceil(payloadPageBytes / allocationUnit), allocationUnit);
-    const layerFiles = times(2, region.layers);
-    const scratchBytes = times(Math.ceil(cold / times(layerFiles, payloadPageBytes)), layerFiles, allocatedPageBytes);
-    if (scratchBytes > 0) largestColdPageBytes = Math.max(largestColdPageBytes, allocatedPageBytes);
-    return { regionId: `mini-region-${index}`, scratchBytes };
+  const kvBytes = regions.map(region => times(tokens, 8, region.width, region.layers));
+  const totalKv = plus(...kvBytes);
+  const available = Math.min(totalKv, Math.max(0, selectedContextResidentBytes - plus(...activity)));
+  const divisor = BigInt(totalKv);
+  // Reserve each original region's immutable activity first. Apportion only
+  // the remaining RAM for K/V, with deterministic integer remainder custody.
+  const shares = kvBytes.map((bytes, index) => {
+    const ideal = BigInt(available) * BigInt(bytes);
+    return { index, bytes: Number(ideal / divisor), remainder: ideal % divisor };
   });
-  return { residentBytes: times(perRegion, regions.length), scratchBytes: plus(...map.map(region => region.scratchBytes)),
-    largestColdPageBytes, regions: map };
+  const remainderOrder = [...shares].sort((left, right) =>
+    left.remainder === right.remainder ? left.index - right.index : left.remainder > right.remainder ? -1 : 1);
+  const unassigned = available - plus(...shares.map(share => share.bytes));
+  for (let index = 0; index < unassigned; index += 1) remainderOrder[index]!.bytes += 1;
+  const priced = (regionResidentBytes: number[]) => {
+    let largestColdPageBytes = 0;
+    const map = regions.map((region, index) => {
+      const cold = Math.max(0, kvBytes[index]! - (regionResidentBytes[index]! - activity[index]!));
+      const payloadPageBytes = times(4, region.width, pageTokens);
+      const allocatedPageBytes = times(Math.ceil(payloadPageBytes / allocationUnit), allocationUnit);
+      const layerFiles = times(2, region.layers);
+      const scratchBytes = times(Math.ceil(cold / times(layerFiles, payloadPageBytes)), layerFiles, allocatedPageBytes);
+      if (scratchBytes > 0) largestColdPageBytes = Math.max(largestColdPageBytes, allocatedPageBytes);
+      return { regionId: `mini-region-${index}`, scratchBytes };
+    });
+    return { residentBytes: plus(...regionResidentBytes), regionResidentBytes,
+      scratchBytes: plus(...map.map(region => region.scratchBytes)), largestColdPageBytes, regions: map };
+  };
+  const split = priced(shares.map((share, index) => plus(activity[index]!, share.bytes)));
+  const uniformRegion = Math.max(...activity, Math.ceil(selectedContextResidentBytes / regions.length));
+  const uniform = priced(activity.map(() => uniformRegion));
+  // Retain the previously available fit if rounding pages per region would
+  // otherwise increase its storage footprint or largest required allocation.
+  return split.scratchBytes <= uniform.scratchBytes && split.largestColdPageBytes <= uniform.largestColdPageBytes ? split : uniform;
 }
 
 function freezeData<T>(value: T): T {
@@ -1131,6 +1184,7 @@ async function inspectSavedMiniConnectedFiles(brainDirectory: string, brainId: s
     const payload: Payload = role ? await overlayHost(files, role.core, original.descriptor, selectedExperts, layers,
       routerGrowth?.regions[i]?.populations ?? [], normalizeLearned) : {
       packedLearnedStateBytes: original.packedLearnedStateBytes, trainingMasterBytes: original.trainingMasterBytes,
+      pagingCensus: original.pagingCensus,
       controlsBytes: original.hostNonweightPayloadBytes, verificationScratchBytes: plus(times(original.hostNonweightPayloadBytes, 64), 2 * WINDOW),
       ...(inherited.normalized ? { normalized: inherited.normalized } : {})
     };
@@ -1889,7 +1943,8 @@ async function requireIndependentLearnedReturnBirths(files: JournalFiles, descri
       await admitWholeBrainCatalogMemory(files.options, plus(WINDOW, times(24, extent)), "Connected Mini retained replay queue");
       const raw = db.prepare("SELECT payload FROM mini_connected_replay_queue WHERE singleton=1").get()?.payload;
       if (typeof raw !== "string" || Buffer.byteLength(raw, "utf8") !== extent) throw new Error("Connected Mini selected replay queue changed during its proof read.");
-      for (const replayEvidence of checkedMiniConnectedReplayEvidence(json(raw), descriptor.graphId, descriptor.inheritedModalitySelectors)) {
+      for (const replayEvidence of checkedMiniConnectedReplayEvidence(json(raw), descriptor.graphId,
+          descriptor.inheritedModalitySelectors, descriptor.regions)) {
         files.options.signal?.throwIfAborted();
         if (evidence.has(replayEvidence))
           throw new Error("Finish the parent's pending replay before returning this expert-birth evidence. Both brains were preserved.");
@@ -2206,33 +2261,52 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
     savedMini: { selectedRoleBytes, trainingMasterBytes, contextTokens, contextFloorTokens: contextTokens },
     modelContextGeometry: geometry, modelContextLimitTokens: contextTokens, modelHiddenSize: descriptor.width,
     modelWorkspaceSlots: plus(...regions.map(region => region.workspaceSlots)), fixedWorkingMemoryItems: workingMemoryItems,
-    effectiveSystemRamBudgetBytes, miniPrimaryKvSpill: Boolean(storage), spillStorage: storage,
+    effectiveSystemRamBudgetBytes, miniPrimaryKvSpill: Boolean(storage), miniTrainingSpill: trainingEstimate, spillStorage: storage,
     minimumStoragePoolBytes: policy.minimumStoragePoolBytes, acceleratorAvailable: false, allowStorageSpill: false, admissionScope: "existing-runtime" });
+  const trainingEstimate = policy.settings?.allowStorageSpill ? miniTrainingSpillPlan(combineMiniPagingCensus([links.pagingCensus,
+    ...regions.map(region => region.pagingCensus)]), {
+    graphBytes: miniTrainingGraphBytes(contextTokens, regions.map(region => ({ width: region.width, feedForward: region.feedForward,
+      vocabSize: descriptor.wire.shape.vocabSize, workspaceSlots: region.workspaceSlots }))),
+    allocationUnitBytes: Math.max(allocationUnit, resources.diskBlockSizeBytes ?? 4096), operatorSamples: contextTokens }) : undefined;
+  const fullRegionCpuHotBytes = Object.freeze(regions.map(region => plus(region.packedLearnedStateBytes, region.trainingMasterBytes)));
   const evaluate = (budget?: number) => {
     const rcc = price(budget);
     const memory = rcc.context.evidence;
+    const trainingSpill = trainingEstimate && rcc.offload.modelOffloadScratchBytes ===
+      plus(trainingEstimate.modelStorageBytes, trainingEstimate.privateStorageBytes, trainingEstimate.activationStorageBytes) ? trainingEstimate : undefined;
+    const regionCpuHotBytes = trainingSpill ? regions.map(region => plus(region.pagingCensus.maximumOwnerBytes,
+      region.pagingCensus.unpageableOwnerBytes, times(4096, region.pagingCensus.owners.length))) : fullRegionCpuHotBytes;
     const ordinaryDemand = plus(rcc.resources.residentFoundationBytes, memory.selectedContextResidentBytes,
       times(workingMemoryItems, memory.estimatedResidentMemoryItemBytes), memory.reservedTrainingTransferBytes);
     const pageTokens = memory.pageTokens;
     if (!count(pageTokens, 1)) throw new Error("Connected Mini RCC must measure the existing paging geometry.");
     // The Worker divides its second set of budgets across the regional
     // owners and separately owns its root pagers.
-    const hotFloor = Math.max(plus(links.packedLearnedStateBytes, links.trainingMasterBytes), times(regions.length,
-      Math.max(...regions.map(region => plus(region.packedLearnedStateBytes, region.trainingMasterBytes)))));
-    const ordinaryResidentFloor = Math.max(memory.selectedContextResidentBytes, times(regions.length, Math.max(...regions.map(region => plus(
+    const rootHot = trainingSpill ? plus(links.pagingCensus.maximumOwnerBytes, links.pagingCensus.unpageableOwnerBytes,
+      times(4096, links.pagingCensus.owners.length)) : plus(links.packedLearnedStateBytes, links.trainingMasterBytes);
+    const hotFloor = Math.max(rootHot, plus(...regionCpuHotBytes));
+    const exactRegionResident = regions.map(region => plus(
       times(contextTokens, plus(times(8, region.width, region.layers), 96, Math.ceil(times(4096, region.layers) / pageTokens))),
-      times(4, region.workspaceSlots, plus(times(2, region.width), 1)))))));
+      times(4, region.workspaceSlots, plus(times(2, region.width), 1))));
     const mapped = storage ? priceMiniConnectedRegionalKv(regions, contextTokens, pageTokens, allocationUnit, memory.selectedContextResidentBytes) : undefined;
-    const residentFloor = mapped?.scratchBytes ? Math.min(ordinaryResidentFloor, mapped.residentBytes) : ordinaryResidentFloor;
+    // The chosen drive layout and the resident map must describe the same
+    // exact regions; the Worker receives both or neither.
+    const regionResidentBytes = mapped?.scratchBytes ? mapped.regionResidentBytes : exactRegionResident;
+    const residentFloor = mapped?.scratchBytes ? mapped.residentBytes
+      : Math.max(memory.selectedContextResidentBytes, plus(...exactRegionResident));
     // The full prompt has real per-region logits/hidden and a joined row.
     const fullOutputBytesPerToken = plus(times(48, descriptor.width), ...regions.map(region => times(4, plus(
       times(32, region.width), times(8, region.feedForward), times(2, descriptor.wire.shape.vocabSize),
       times(8, Math.max(1, Math.min(256, region.workspaceSlots)), region.width)))));
-    const tileFloor = Math.max(WINDOW, times(16, pageTokens, Math.max(...regions.map(region => region.width))),
-      times(contextTokens, fullOutputBytesPerToken));
+    const immediateOutputBytes = times(contextTokens, plus(times(48, descriptor.width), ...regions.map(region =>
+      times(8, plus(region.width, descriptor.wire.shape.vocabSize)))));
+    const tileFloor = Math.max(WINDOW, trainingSpill ? plus(trainingSpill.workingRamBytes, trainingSpill.maximumOperatorRamBytes) : 0,
+      times(16, pageTokens, Math.max(...regions.map(region => region.width))),
+      trainingSpill ? immediateOutputBytes : times(contextTokens, fullOutputBytesPerToken));
     const minimumSplitPagerReservationBytes = plus(times(2, plus(hotFloor, residentFloor)), tileFloor);
     const requiredCurrentRamBytes = Math.max(ordinaryDemand, plus(rcc.resources.runtimeOverheadBytes, minimumSplitPagerReservationBytes));
-    return { rcc, hotFloor, residentFloor, tileFloor, pageTokens, mapped, minimumSplitPagerReservationBytes, requiredCurrentRamBytes };
+    return { rcc, hotFloor, residentFloor, tileFloor, pageTokens, mapped, regionResidentBytes, regionCpuHotBytes, trainingSpill,
+      minimumSplitPagerReservationBytes, requiredCurrentRamBytes };
   };
   let selectedRam = evaluate();
   const startingBudget = selectedRam.rcc.resources.systemRamBudgetBytes, safeBudget = selectedRam.rcc.resources.safeRamPoolBytes;
@@ -2255,11 +2329,13 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
         "RAM auto-increase raised the allocation for the same saved Connected Mini geometry; the current Main grant still gates Load."];
     }
   }
-  const { rcc, hotFloor, residentFloor, tileFloor, pageTokens, mapped, minimumSplitPagerReservationBytes, requiredCurrentRamBytes } = selectedRam;
+  const { rcc, hotFloor, residentFloor, tileFloor, pageTokens, mapped, regionResidentBytes, regionCpuHotBytes, trainingSpill,
+    minimumSplitPagerReservationBytes, requiredCurrentRamBytes } = selectedRam;
   const blockers = [...rcc.blockers];
   // Existing immutable images already occupy measured disk. Charge only the
   // new mutable copies in addition to the normal saved-runtime write demand.
-  const coldBytes = mapped?.scratchBytes ?? 0;
+  const trainingBytes = trainingSpill ? plus(trainingSpill.modelStorageBytes, trainingSpill.privateStorageBytes, trainingSpill.activationStorageBytes) : 0;
+  const coldBytes = plus(mapped?.scratchBytes ?? 0, trainingBytes);
   const storagePool = rcc.resources.sharedStoragePoolBytes;
   const operationWriteBytes = plus(rcc.diskSpace.operationWriteBytes, applicationStateRestoreBytes);
   const primaryRequiredBytes = plus(rcc.diskSpace.modelBytes, rcc.diskSpace.checkpointBytes, rcc.diskSpace.futureGrowthBytes, operationWriteBytes);
@@ -2288,7 +2364,8 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
     if (!coldBytes) return true;
     const capacity = authorizedSpillCapacity(snapshot, { selectedPoolBytes: storagePool, primaryRequiredBytes });
     return !diskReport(snapshot).paused && plus(primaryRequiredBytes, coldBytes) <= storagePool &&
-      capacity.currentlyAvailableBytes >= coldBytes && capacity.largestSingleAllocationBytes >= mapped!.largestColdPageBytes;
+      capacity.currentlyAvailableBytes >= coldBytes && capacity.largestSingleAllocationBytes >= Math.max(mapped?.largestColdPageBytes ?? 0,
+        trainingSpill?.maximumOwnerBytes ?? 0);
   };
   if (storage && !drivesFit(storage)) blockers.push("The selected drives cannot hold the exact regional KV caps alongside the primary checkpoint.");
   const kvPlacement = policy.configuredStorage && mapped?.scratchBytes ? {
@@ -2306,7 +2383,7 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
     suitableRange: { minimumItems: workingMemoryItems, autoItems: workingMemoryItems, maximumItems: workingMemoryItems, extendedItems: workingMemoryItems },
     context: { ...rcc.context, autoTokens: contextTokens, extendedTokens: contextTokens,
       suitableMinimumTokens: contextTokens, suitableMaximumTokens: contextTokens,
-      evidence: { ...rcc.context.evidence, contextOffloadBudgetBytes: coldBytes } } } satisfies WorkingMemoryResourcePlan;
+      evidence: { ...rcc.context.evidence, contextOffloadBudgetBytes: mapped?.scratchBytes ?? 0 } } } satisfies WorkingMemoryResourcePlan;
   await files.current();
   const result = freezeData({ format: "omni-saved-mini-connected-rcc", version: 1, brainId, storageDirectory: root, filesystemDeviceId,
     architectureSha256: descriptor.sha256, eligibilityScope: "cpu-rcc-only", installationSourceFencesVerified: false,
@@ -2314,16 +2391,18 @@ export async function planSavedMiniConnectedRuntime(brainDirectory: string, brai
     eligible, blockers, contextTokens, minimumContextTokens, workingMemoryItems,
     retainedRegionBytes, ...(applicationState ? { applicationState } : {}), applicationStateRestoreBytes, ...(resume ? { resume } : {}),
     selectedRoleBytes, packedLearnedStateBytes, trainingMasterBytes, nonpackedControlBytes,
-    pagerFloor: { cpuHotBytes: hotFloor, residentBytes: residentFloor, tileBytes: tileFloor, pageTokens },
+    pagerFloor: { cpuHotBytes: hotFloor, residentBytes: residentFloor, tileBytes: tileFloor, pageTokens, regionCpuHotBytes,
+      ...(regionResidentBytes ? { regionResidentBytes } : {}) },
     minimumSplitPagerReservationBytes, requiredCurrentRamBytes,
     ...(policy.ramPreference ? { ramPreference: policy.ramPreference } : {}),
     ...(kvPlacement ? { kvPlacement } : {}),
+    ...(trainingSpill ? { trainingSpill, ...(policy.configuredStorage ? { trainingStorage: policy.configuredStorage } : {}) } : {}),
     ...(regionalProjection ? { regionalProjection } : {}),
     ...(cudaProjectionCohort ? { cudaProjectionCohort } : {}),
     linkBank: links, regions, geometry, rcc: lockedRcc } satisfies SavedMiniConnectedRuntimePlan);
   const physicalGroups = (snapshot: AuthorizedSpillStorageSnapshot) => JSON.stringify(snapshot.groups.map(group =>
     [group.physicalGroup, group.primaryVolume, group.allocationUnitBytes]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
-  issued.set(result, { files, ...(kvPlacement && selectedStorage ? { requireStorage: async () => {
+  issued.set(result, { files, ...((kvPlacement || trainingSpill) && selectedStorage ? { requireStorage: async () => {
     const current = await selectedStorage.requireCurrent();
     if (physicalGroups(current) !== physicalGroups(selectedStorage.snapshot) || !drivesFit(current))
       throw new Error("Connected Mini retained KV volume or available capacity changed after review.");

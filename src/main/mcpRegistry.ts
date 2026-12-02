@@ -60,6 +60,12 @@ export interface LegacyMcpServer {
 const MAX_REGISTRY_BYTES = 64 * 1024 * 1024;
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
+/** A paired display label is not a field for addresses, paths, or credentials. */
+export function isCompanionMcpLabel(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 120 && value === value.trim() &&
+    !/[\\/\p{C}\p{Zl}\p{Zp}]/u.test(value);
+}
+
 export function requireMcpId(value: unknown, label: string): string {
   if (typeof value !== "string" || !SAFE_ID.test(value)) throw new Error(`Invalid MCP ${label}.`);
   return value;

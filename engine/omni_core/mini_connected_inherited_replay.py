@@ -43,6 +43,12 @@ def _group(descriptor, identity):
     if not is_mini_connected_id(identity) or not isinstance(descriptor, dict):
         raise ValueError("Connected Mini replay scope needs its original retained graph")
     matches = [row for row in descriptor.get("inheritedModalitySelectors", ()) if row["sourceGraphId"] == identity]
+    if not matches:
+        # A saved solo job owns exactly its retained leaf. A synthetic
+        # modality selector would change routing just to name this scope.
+        matches = [{"sourceGraphId": identity, "sourceRootSha256": row["rootSha256"],
+                    "firstRegion": index, "regionCount": 1}
+                   for index, row in enumerate(descriptor.get("regions", ())) if row["sourceId"] == identity]
     if len(matches) != 1:
         raise ValueError("Connected Mini replay scope is not one exact retained group")
     return matches[0]
@@ -168,10 +174,14 @@ def require_inherited_job_identity(job, scopes, descriptor, owner):
     _origin_group(origin, descriptor, pending=True)
     if (origin["sourceGraphId"] not in scopes["streaks"] or job.get("evidenceRole") not in _TEXT_ROLES
             or (job["evidenceRole"] == "mcp-app") != ("inputProvenance" in job)
-            or job.get("afterimageId") != "" or job.get("candidateCheckpoint") != "last-atomic-neural-generation"
+            or job.get("candidateCheckpoint") != "last-atomic-neural-generation"
             or origin["sourceJobId"] != _hash(origin["sourceGraphId"], job["turnId"], job["inputSha256"], "chat-slow-learning-v1")
             or job["jobId"] != inherited_job_id(owner, origin)):
         raise ValueError("Connected Mini inherited replay job lost its original scope or exact native checkpoint")
+    if job.get("afterimageId") != "" or "afterimagePinState" in job:
+        from .mini_connected_replay_afterimage import inherited_replay_afterimage_reference
+
+        inherited_replay_afterimage_reference(job, descriptor)
     return origin
 
 

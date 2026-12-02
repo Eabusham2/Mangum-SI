@@ -117,6 +117,7 @@ def _validate_state(brain, tokens, raw_activity, current, count):
 
 def write_mini_connected_controller_state(brain, stores, *, cancelled=None):
     """Stage the current bounded ring in the mutable image before Root selection."""
+    from .mini_connected_lifecycle_runtime import regional_lifecycles_for_dialogue, stage_regional_lifecycles
     from .mini_connected_resident_working import stage_mini_connected_resident_working
 
     mount = _require_controller(brain, stores)
@@ -125,6 +126,7 @@ def write_mini_connected_controller_state(brain, stores, *, cancelled=None):
     tokens, current = brain.recent_token_context, brain.current_context
     if type(tokens) is not list or len(tokens) > brain.config.max_seq_len:
         raise ValueError("Connected Mini controller state exceeds the selected bounded ring")
+    regional_lifecycles_for_dialogue(brain, brain.recent_token_activity)
     with stores.policy.reserve_ram(65536 + 384 * len(tokens), "Connected Mini controller state stage"):
         count = brain.counters["inference_count"]
         activity = brain.recent_token_activity.metadata(tokens)
@@ -141,6 +143,7 @@ def write_mini_connected_controller_state(brain, stores, *, cancelled=None):
             db.execute("INSERT OR REPLACE INTO mini_connected_controller_state VALUES (1,1,?,?,?,?,?,?)",
                 (brain.brain_id, brain.config.max_seq_len, count, data, spans, metadata))
     stage_mini_connected_resident_working(brain, stores, cancelled=cancelled)
+    stage_regional_lifecycles(brain, stores, cancelled=cancelled)
 
 
 def restore_mini_connected_controller_state(brain, stores):

@@ -292,7 +292,8 @@ class OmniConfig:
             if is_mini_descriptor(self.native_architecture):
                 from .mini_adaptive_application import mini_application_config_admitted
                 from .mini_native_architecture import validate_mini_native_architecture
-                if not _selected_mini_build and not mini_application_config_admitted(self):
+                from .mini_build_training_spill_authority import mini_build_training_spill_config_allowed
+                if not _selected_mini_build and not mini_application_config_admitted(self) and not mini_build_training_spill_config_allowed(self):
                     require_mini_runtime()
                 descriptor = validate_mini_native_architecture(self.native_architecture)
             elif self.hardware_tier == "ultra-workstation":
@@ -457,8 +458,10 @@ class OmniConfig:
             raise ValueError("Mini descriptor and planned context selection disagree")
         raw = mini_cpu_runtime_config(raw)
         mode, extended = raw.get("workingMemoryMode", "auto"), raw.get("extendedWorkingMemory", False)
+        from .mini_build_training_spill_authority import mini_build_training_spill_config_allowed
         require_mini_working_memory_selection(mode, extended, memory_offload_bytes=raw.get("memoryOffloadBytes", 0),
-            context_offload_bytes=raw.get("contextOffloadBudgetBytes"), device_resources=raw.get("deviceResources"))
+            context_offload_bytes=raw.get("contextOffloadBudgetBytes"), device_resources=raw.get("deviceResources"),
+            allow_model_spill=mini_build_training_spill_config_allowed(raw))
         if extended and raw.get("contextOffloadBudgetBytes") is None:
             raw = {**raw, "contextOffloadBudgetBytes": 0}
         config = cls._from_external_selected_profile(raw, tier=tier, descriptor=descriptor)

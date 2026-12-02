@@ -467,7 +467,7 @@ private actor FakeGateway: CompanionGateway {
         try await withCheckedThrowingContinuation { completions[turnID] = $0 }
     }
     func savedTurn(brainID: String) throws -> SavedTurnInspection { throw unexpected() }
-    func requestSavedTurnFileReview(brainID: String, reviewID: String) throws -> Bool { throw unexpected() }
+    func requestSavedTurnStudioReview(brainID: String, review: SavedTurnStudioReview) throws -> Bool { throw unexpected() }
     func resumeTurn(brainID: String, saved: SavedTurnResume,
         onFrame: @escaping @Sendable (ChatFrame) async -> Void) throws { throw unexpected() }
     func steerBestWork(brainID: String, turnID: String, episodeID: String, branchIndex: Int?, text: String) throws { throw unexpected() }
