@@ -8,6 +8,7 @@ import nativeCurriculumSource from "../../engine/omni_core/native_curriculum.py?
 import groundUpSource from "../../engine/omni_core/ground_up.py?raw";
 import { declaredDocumentationCurriculumPack } from "./documentationCurriculumPack";
 import { initialCapabilityCurriculumPacks } from "./initialCapabilityCurriculum";
+import type { WeightLessonFormat } from "./weightSpaceCapabilityPack";
 import type { InitialLearningMaterialsSummary } from "./initialLearningDevelopment";
 
 export interface InitialBakedMaterial {
@@ -76,15 +77,16 @@ const nativeSources = Object.freeze({
   "engine/omni_core/native_curriculum.py": nativeCurriculumSource,
   "engine/omni_core/ground_up.py": groundUpSource
 });
-let baked: readonly InitialBakedMaterial[] | undefined;
+const baked = new Map<WeightLessonFormat, readonly InitialBakedMaterial[]>();
 
 /** Immutable, shipped initial source content only. Derived views, repeated
  * training epochs, schema/wrapper metadata and readiness tests add no bytes.
  */
-export function initialBakedMaterialInventory(): readonly InitialBakedMaterial[] {
-  if (baked) return baked;
+export function initialBakedMaterialInventory(format: WeightLessonFormat = "ternary"): readonly InitialBakedMaterial[] {
+  const cached = baked.get(format);
+  if (cached) return cached;
   const result = [...validateNativeOriginMaterialInventory(originInventory, nativeSources)];
-  for (const pack of initialCapabilityCurriculumPacks()) {
+  for (const pack of initialCapabilityCurriculumPacks(format)) {
     const payload = pack.records.map(record => JSON.stringify(canonical(record))).join("\n");
     result.push(Object.freeze({ id: pack.id, kind: "capability-pack", records: pack.records.length,
       bytes: Buffer.byteLength(payload, "utf8"), sha256: sha256(payload) }));
@@ -100,8 +102,9 @@ export function initialBakedMaterialInventory(): readonly InitialBakedMaterial[]
   if (new Set(result.map(record => record.id)).size !== result.length) {
     throw new Error("The initial-learning material inventory repeats an identity.");
   }
-  baked = Object.freeze(result);
-  return baked;
+  const inventory = Object.freeze(result);
+  baked.set(format, inventory);
+  return inventory;
 }
 
 export function initialLearningMaterialsSummary(selectedBytes: number, selectedEstimate = true): InitialLearningMaterialsSummary {

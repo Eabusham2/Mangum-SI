@@ -26,6 +26,11 @@ import { declaredLinkedVaultCapabilityPack } from "./linkedVaultCapabilityPack";
 import { declaredStudioSettingsCapabilityPack } from "./studioSettingsCapabilityPack";
 import { declaredBestWorkCapabilityPack } from "./bestWorkCapabilityPack";
 import { declaredVoiceTranscriptCapabilityPack } from "./voiceTranscriptCapabilityPack";
+import { declaredModelToolCapabilityPack } from "./modelToolCapabilityPack";
+import { declaredWeightSpaceCapabilityPack, type WeightLessonFormat } from "./weightSpaceCapabilityPack";
+import { declaredContinuedWorkCapabilityPack } from "./continuedWorkCapabilityPack";
+import { declaredAgentLifecycleCapabilityPack } from "./agentLifecycleCapabilityPack";
+import { declaredSubstrateInspectionCapabilityPack } from "./substrateInspectionCapabilityPack";
 
 const factories: readonly (() => DeclaredCapabilityPack)[] = Object.freeze([
   declaredLearningCapabilityPack, declaredClockCapabilityPack, declaredWorkspaceControlCapabilityPack,
@@ -35,9 +40,11 @@ const factories: readonly (() => DeclaredCapabilityPack)[] = Object.freeze([
   declaredClipboardCapabilityPack, declaredWebImageCapabilityPack, declaredFileCapabilityPack,
   declaredTeacherStatsCapabilityPack, declaredLocalTeacherCapabilityPack, declaredProcessMemoryCapabilityPack,
   declaredHtmlArtifactCapabilityPack, declaredAdobeCapabilityPack, declaredLinkedVaultCapabilityPack, declaredStudioSettingsCapabilityPack,
-  declaredBestWorkCapabilityPack, declaredVoiceTranscriptCapabilityPack
+  declaredBestWorkCapabilityPack, declaredVoiceTranscriptCapabilityPack,
+  declaredModelToolCapabilityPack
 ]);
 
-export function initialCapabilityCurriculumPacks(): readonly DeclaredCapabilityPack[] {
-  return factories.map(factory => factory());
+export function initialCapabilityCurriculumPacks(format: WeightLessonFormat = "ternary"): readonly DeclaredCapabilityPack[] {
+  return [...factories.map(factory => factory()), declaredWeightSpaceCapabilityPack(format),
+    declaredAgentLifecycleCapabilityPack(), declaredSubstrateInspectionCapabilityPack(), declaredContinuedWorkCapabilityPack()];
 }

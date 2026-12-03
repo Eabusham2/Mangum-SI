@@ -1,8 +1,8 @@
-# Measured decoder Auto: exact isolated-prefill source slice
+# Measured decoder Auto: isolated prefill
 
-This is an incremental R1 implementation, **not R1 completion**. No brain,
-Load, training, generation, hardware benchmark or neural calibration was run
-for this source slice. The user-deferred merged/native test remains deferred.
+This reference covers placement of one isolated decoder prefill. Its
+source-level checks do not establish performance on a running brain,
+hardware calibration, or successful resumption after a merge.
 
 ## Callable production path
 

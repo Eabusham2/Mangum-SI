@@ -104,10 +104,10 @@ and other owners keep their established semantics and lifetimes. Training
 and media benefit where their computations use the routed operators. Manual
 regional execution and whole-operation profiling remain complementary.
 
-Closed operator checks are not trained-brain throughput evidence. Actual reply
-speed depends on shapes, model state, other work and physical hardware. A
-finite set of trials cannot establish a universally fastest schedule: measure
-the actual workload before making performance claims.
+The timing shown for a projection measures that operation, not an entire reply.
+A GPU can win a large projection while CPU is faster for a short message.
+Compare reply speed on your own workload; model size, active tasks and the
+hardware in use all affect it.
 
 Only actually available, compatible runtimes can participate together. Some
 vendor SDKs compete for Torch's same private-device registration slot; naming

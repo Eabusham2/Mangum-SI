@@ -1,9 +1,9 @@
 # Retained API teaching and host statistics in chat
 
-October20 source/focused-contract record. These are two genuine gaps found
-after the earlier documentation reconciliation, not a repeat of finished UI
-or trained-model tests. No application, provider, brain, Load, training or CI
-was run for this slice.
+Chat can use the same API-teaching service as the teacher panel and can
+request a snapshot of host statistics. The two tools have separate
+permissions. The checks below cover their host interfaces, not live provider
+calls or decisions made by a trained model.
 
 ## API teacher
 

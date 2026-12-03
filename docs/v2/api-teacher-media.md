@@ -154,6 +154,6 @@ uses the actual host sealer/coordinator with a metadata-only assembler, never a
 native model. Only affected cases were repeated; the closed19-case slice and
 old51/11-case slices were not rerun.
 
-No real provider, key/account, model, Load, training, media decoder/FFmpeg,
-neural-quality or hardware-performance evaluation ran. The full trained-brain
-test remains user-deferred and is not claimed passed here.
+These checks did not use a live provider or account, load or train a model,
+or run a media decoder such as FFmpeg. They do not measure trained-brain
+quality or hardware performance.

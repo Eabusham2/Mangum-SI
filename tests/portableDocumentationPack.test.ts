@@ -12,14 +12,14 @@ const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(
 
 it("binds the current public portable instructions and exact ordinary manuals without private authority or executed outcomes", () => {
   const pack = declaredDocumentationCurriculumPack();
-  expect(pack).toMatchObject({ format: "omni-ordinary-document-curriculum", version: 48, id: "omni-v2-user-documentation-35",
+  expect(pack).toMatchObject({ format: "omni-ordinary-document-curriculum", version: 50, id: "omni-v2-user-documentation-35",
     ordinaryNeuralLearning: true, hiddenPrompt: false, behavioralPersona: false, preferenceLabels: false, rewardModel: false,
     executedHostActions: false, sourceKind: "project-authored-user-documentation" });
   expect(pack.records.map(row => row.path)).toEqual([
     "docs/v2/USER_GUIDE.md", "docs/v2/INTEGRATIONS.md", "docs/v2/plugins.md", "docs/v2/app-settings.md", "docs/v2/html-artifacts.md",
     "docs/v2/executable-training-parsers.md", "docs/v2/managed-environments.md", "docs/v2/clipboard.md",
     "docs/v2/api-teacher-model-discovery.md", "docs/v2/adobe-connected-apps.md", "docs/v2/administrator-access.md", "docs/v2/model-catalog.md",
-    "docs/v2/brain-abilities.md", "docs/TRAINING.md", "docs/v2/learning.md", "docs/v2/navigation.md", "docs/v2/skill-learning.md",
+    "docs/v2/brain-abilities.md", "docs/TRAINING.md", "docs/v2/learning.md", "docs/v2/navigation.md", "docs/v2/portable-workspaces.md", "docs/v2/skill-learning.md",
     "docs/v2/USER_PROFILE.md", "docs/v2/agent-forks.md", "docs/v2/agents-and-model-connections.md", "docs/v2/remote-hosting.md",
     "docs/v2/google-cloud-tpu.md", "docs/v2/integrated-accelerators.md", "docs/v2/calendars.md", "docs/v2/everyday-utilities.md",
     "docs/v2/mobile-companions.md", "docs/v2/trusted-backend-addons.md", "docs/v2/full-app-plugins.md",
@@ -36,9 +36,10 @@ it("binds the current public portable instructions and exact ordinary manuals wi
   const guide = records.find(row => row.id === "user-guide")!.content, integrations = records.find(row => row.id === "integrations")!.content;
   for (const phrase of ["Backups and exports", "Current brain", "Local reference", "private",
     "separately", "destination"]) expect(guide.includes(phrase), phrase).toBe(true);
+  const portable = integrations.split("### Portable workspace interface")[1]?.split("\n### ")[0] ?? "";
   for (const phrase of ["window.omni.portable", "prepare({ requestId })", "reviewDestination()",
     "approveDestination({ reviewId, reviewSha256 })", "Tool access is separate",
-    "not a padded 20 GB download", "logical shared pool", "device-owned",
-    "Copied pending work remains inactive", "not portable"])
-    expect(integrations.includes(phrase), phrase).toBe(true);
+    "shared capacity, not empty space added to the portable copy", "credentials and host permissions stay on the original device",
+    "Copied pending work remains inactive", "a brain archive, not a portable application folder"])
+    expect(portable.includes(phrase), phrase).toBe(true);
 });

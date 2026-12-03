@@ -2,7 +2,7 @@
 
 ## Implementation status
 
-OmniCortex is a research architecture. Its Basic, Standard and Ultra choices are normally available without an experimental opt-in. Source, operator and component checks are not evidence of AGI, consciousness, biological equivalence, frontier-model quality or a passed whole-brain lifecycle. Unsupported device/format combinations and actual resource or ownership failures still refuse before proceeding.
+OmniCortex is a research architecture. Its Mini, Basic, Standard and Ultra choices are normally available without an experimental opt-in. Source, operator and component checks are not evidence of AGI, consciousness, biological equivalence, frontier-model quality or a passed whole-brain lifecycle. Unsupported device/format combinations and actual resource or ownership failures still refuse before proceeding.
 
 External models are not used to create or answer for a new brain. Every new
 Build starts from recorded random OmniCortex initialization. Import is a
@@ -50,18 +50,19 @@ The renderer has no direct Node.js, filesystem, process, or credential access. E
 
 ## Build initialization and hardware selection
 
-Hardware sizing is separate from the brain's architecture. Auto configures the
-chosen architecture; it must not silently switch Basic, Standard or Ultra.
+Hardware sizing is separate from the brain's architecture. Auto allocates
+resources for the chosen architecture; it does not switch between them.
 These are architecture/storage choices, not fixed intelligence levels or
 hardware tiers. Existing saved brains load their recorded learned geometry;
 supported learning-driven growth is separate from resource settings. Runtime
 RAM, context and spill settings can change only within supported
 resource and retained in-use context limits.
 
-The choices also have different storage contracts: Basic uses plain grouped
-ternary codes with shared scales, whereas Standard and Ultra retain learned
-connection-strength and resistance state. A ternary sign alphabet is not an
-all-in 1.58-bit storage or RAM claim. See the [model card's storage disclosure](MODEL_CARD.md#weight-representation-and-storage)
+The choices also have different storage contracts: Mini stores LittleBit
+projection factors and scales; Basic uses grouped ternary codes with shared
+scales; Standard and Ultra store per-contact strength and resistance. A ternary
+sign alphabet is not an all-in 1.58-bit storage or RAM claim. See the
+[model card's storage disclosure](MODEL_CARD.md#weight-representation-and-storage)
 for the exact distinctions and verification scope.
 
 Basic's canonical connections use bit-contiguous radix-3 groups of 128 values
@@ -85,9 +86,10 @@ and Electron GPU status:
 - Micro otherwise.
 
 Those thresholds select a resource baseline, not a fixed parameter-count or
-transformer-width ceiling. Basic retains its resource-derived sizing. Fresh
-Standard and Ultra instead use the versioned initial-material developmental
-seed policy: built-in origin lessons, supplementary capability lessons,
+transformer-width ceiling. A fresh Mini starts with a fixed six-layer,
+192-channel cortex; its BPW preset selects the packed factor layout. Fresh
+Basic, Standard and Ultra use the versioned initial-material seed policy:
+built-in origin lessons, supplementary capability lessons,
 documentation and selected initial-source byte estimates determine a modest
 nonzero starting width, depth and workspace table. This is an explicit
 engineering volume heuristic, not a biological conversion, semantic capacity
@@ -243,10 +245,13 @@ tensors.
 
 Slow-learning protection is format-specific. Native weighted paths retain
 their discrete resistance/metaplastic history; older supported anchor-based
-paths also have their own stability state. Basic updates its actual packed
-owners through a bounded gradient journal, without a floating master model
-or per-contact strength/resistance mirror. Rejected work restores the same
-transaction's supported neural, protection, RNG and host state; this is not
+paths also have their own stability state. Basic updates its packed ternary
+weights through a bounded gradient journal, without a floating master model
+or per-contact strength/resistance mirror. Its separate, persistent fast-weight
+banks can retain reference values and per-weight importance estimates. Later
+updates resist moving the more important weights away from those references;
+they are not frozen. Rejected work restores the same transaction's supported
+neural, protection, RNG and host state; this is not
 a guarantee of non-forgetting or proof that every recovery/device path passed.
 
 ## Memory recipes
@@ -259,11 +264,11 @@ a guarantee of non-forgetting or proof that every recovery/device path passed.
 
 Total Recall's retained text is available for explicit source-selected training and private archival export. The worker never silently retrieves it into chat prompts. Both modes prepend only the bounded, persisted recent human/brain role-boundary token ring. In `parameter-only` mode, all older knowledge enters through learned parameters, semantic/VSA recall, fast weights, and liquid state. In `working-memory` mode it additionally blends a bounded, recency-weighted recurrent activity vector. The trace reports recent-token occupancy, hashes and eviction count separately from hidden/long-term injection, which remains absent.
 
-For a new ground-up Build, hardware profiling and the live RAM/storage envelope
-derive active token capacity and recurrent/paged memory items. The selected
-item population also determines the learned global-workspace latent count, so
-the preflight planner recalculates and reports the exact native parameter total
-instead of applying a fixed external-model size. Versioned baseline memory
+For a new ground-up Build, the planner checks how much active context and
+paged memory fit the selected RAM and storage. That working budget is distinct
+from the neural shape: for Basic, Standard and Ultra the initial-material
+seed sets the starting workspace table. Preflight reports the exact parameter
+total for the selected descriptor. Versioned baseline memory
 counts and storage assumptions, rather than current new-build size ceilings,
 are recorded in
 `architecture/omnicortex-ground-up-v1.json`.

@@ -6,6 +6,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { BrainRepository } from "../src/main/brainRepository";
 import { BrainService, RuntimeJobManager } from "../src/main/brainService";
 import { BuildResourceSelectionStore } from "../src/main/buildResourceSelections";
+import catalog from "../tools/catalog.json";
+import { initialCapabilityCurriculumPacks } from "../src/main/initialCapabilityCurriculum";
+import { initialBakedMaterialInventory } from "../src/main/initialLearningMaterialInventory";
+import { validateNativeWeightPatch } from "../src/shared/weightSpace";
 import {
   BuildInitializationPlanStore,
   type InitialFoundationPlan
@@ -28,6 +32,25 @@ const foundation: InitialFoundationPlan = {
   modalities: [],
   origin: "ground-up",
 };
+
+it.each(["ternary", "mini", "connected-mini"] as const)("includes current action lessons in Build's material inventory (%s)", format => {
+  const packs = initialCapabilityCurriculumPacks(format);
+  const inventory = initialBakedMaterialInventory(format).filter(x => x.kind === "capability-pack");
+  expect(inventory.map(x => [x.id, x.records])).toEqual(packs.map(p => [p.id, p.records.length]));
+  const rows = packs.flatMap(p => p.records);
+  const spawns = rows.filter(r => r.toolId === "agent.fork" && r.action === "spawn");
+  expect(spawns.map(r => [r.kind, r.arguments.backend ?? "native"])).toEqual([["agent", "native"], ["agent", "helper"]]);
+  for (const id of ["agent.fork", "brain.substrate", "brain.weights", "studio.tools", "data.distill-local"]) {
+    const covered = new Set(rows.filter(r => r.toolId === id).map(r => r.action));
+    // agent.fork/start is already taught by the frozen native origin.
+    const expected = Object.keys(catalog.tools.find(t => t.id === id)!.actions).filter(a => id !== "agent.fork" || a !== "start");
+    expect(expected.filter(a => !covered.has(a)), id).toEqual([]);
+  }
+  const edit = rows.find(r => r.toolId === "brain.weights" && r.action === "propose")!;
+  const patch = validateNativeWeightPatch(edit.arguments.weightPatch, "example-brain");
+  expect(patch.format).toBe(format !== "ternary" ? "omni-mini-factor-patch" : "omni-weight-patch");
+  if (patch.format === "omni-mini-factor-patch") expect(patch.target.startsWith("mini.region.")).toBe(format === "connected-mini");
+});
 
 const request = (selectionId?: string): CreateBrainRequest => ({
   config: { ...DEFAULT_CONFIG, name: "Recovery fixture" },

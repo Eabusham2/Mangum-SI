@@ -1,10 +1,10 @@
 # Current-owner operation Auto: perception, retained steps and native media artifacts
 
-This is an incremental R1 implementation, **not R1 closure**. No brain, Load,
-initialization, training, generation, neural calibration, hardware comparison,
-provider call or device capture was run for this slice. The user's deferred
-new-brain/merged-resume proof remains deferred. Existing prefill and one-shot
-cached-decoder interfaces remain separate and working; they were not replaced.
+Operation Auto evaluates placement for specific operations on an already
+loaded owner. Prefill and the one-shot cached decoder have separate
+interfaces. The source checks described here did not create, load or train
+a brain, compare devices, contact a provider, or capture a device input.
+They do not establish successful resumption after a merge.
 
 [Retained-context storage](retained-context-storage.md) records
 the actual required retained-page ownership/admission/Manual-rebalance consumer

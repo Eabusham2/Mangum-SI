@@ -143,11 +143,8 @@ Additional candidate backends require supported execution and whole-path
 evidence; see [optional execution frameworks](../../RESEARCH.md#v2-optional-execution-frameworks).
 A local sample never authorizes a distributed reorder or a globally optimal
 schedule.
-Do not reopen the completed ordinary reply or outer-learning consumers.
 
-Missing evidence, rather than automatically another code gap: real native
-memory/learning quality, actual accelerator/drive/transfer performance, complete
-hardware latency/pressure comparisons, large-state throughput and packaged
-platform behavior. No model construction, Load, neural forward/backward,
-training, actual GPU or benchmark ran. The user-deferred full training and
-merged-resume learned proof remain deferred.
+The focused checks did not load or train a brain, exercise a GPU, or
+benchmark a device. They do not establish memory or learning quality after a
+merge, accelerator and drive transfer times, end-to-end latency under
+pressure, large-state throughput, or behavior in packaged applications.

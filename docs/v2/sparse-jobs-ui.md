@@ -59,8 +59,8 @@ explicit conflict until complete live-reference proof exists.
 
 ## Numbered synthetic Electron walkthrough
 
-Root reports the following accepted observations in
-`test-results/sparse-jobs-ui-2026-10-15/`. The fixture used the real mounted
+The walkthrough recorded the following observations in
+`test-results/sparse-jobs-ui-2026-10-15/`. The fixture used the mounted
 React presentation with synthetic transport and state. It did not use the
 production preload/IPC path, create or Load a brain, invoke a provider, or
 perform a real native effect.
@@ -114,8 +114,7 @@ preview, apply, Stop, and inverse semantics.
 Still open are a real service/preload/IPC walkthrough with an actual instance,
 broader theme/window/accessibility qualification, packaged Windows/macOS/Linux
 acceptance, meaningful resource-pressure behavior, and trained usefulness.
-Actual native execution is deferred under the current no-new-brain instruction;
-that evidence boundary must not be filled with synthetic output.
+The synthetic walkthrough does not exercise native execution.
 
 The source-wired native candidate proposal route is documented separately in
 [native-candidate-tools.md](native-candidate-tools.md). It connects an explicit

@@ -84,5 +84,5 @@ This implements actual outer owner-phase orchestration and current prepared-
 wave route consumption. It does **not** claim private qualification or relocation
 of an entire mutable modality/replay/evolution pipeline, concurrent/cross-rank
 execution, measured speedup, learned quality, or packaged-device evidence.
-Phases without a real private closure remain explicitly owner-pinned. The
-user-deferred trained-capability and full-folder proof remain deferred.
+Phases that cannot run in isolation remain on their original owners. These
+fixtures do not evaluate trained capabilities or learning from a full folder.

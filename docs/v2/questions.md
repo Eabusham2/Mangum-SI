@@ -76,9 +76,14 @@ Writes sync a private temporary file and atomically replace the owned destinatio
 
 Copied/imported records are suspended. Startup recovery and listing do not expire them, deliver old resolutions, or start a brain. Explicit instance Load/Resume should call `questions.resume(brainId)`. Parents are unchanged. Repository fork/export/recovery integration must include this subtree and call the rekey helper only on the staged destination.
 
-## Native `user.ask` integration contract
+## Asking from a native action
 
-The main integration should register the typed question schema with the native capability curriculum. The native action provides a prompt, mode, options, bounds, Other setting, and an optional suggested response. Main supplies instance/turn/action ownership and derives the idempotent request ID from its actual action receipt. The native schema does not expose timeout preferences, resolution acknowledgment, or approval fields.
+Use the [catalog](../../tools/catalog.json) tool `studio.question` with action
+`ask` to create a question or `status` to look it up by ID. An `ask` supplies
+a prompt, mode, options, selection bounds, Other setting, and optional
+suggested response. The host attaches the instance, action and available
+turn identity. Timeout preferences, delivery acknowledgments and tool
+approvals are not question arguments.
 
 The request returns its durable pending ID immediately so independent work can continue. On a resolution, the host records the exact chosen options/text, provenance (`user`, `timeout`, or `cancellation`), question ID, and resolution ID through the normal durable conversation/action result path. It must deduplicate by resolution ID, then call `acknowledge`. On restart, it drains `undelivered` through that same path. An assumed answer must remain labeled as an assumption during learning and continuation; it is never relabeled as a human instruction.
 
@@ -92,7 +97,8 @@ The CSS is imported by the component. Place it outside the composer form; indivi
 
 `onResolved` receives new durable resolution records once per resolution ID while mounted. It is not called for historical answers loaded from disk, and is a presentation callback rather than the durable learning/delivery mechanism. The host owns continuation through the acknowledged result flow above.
 
-IPC/preload, app placement, native `user.ask`, and repository lifecycle hooks belong to the main integration lane. Stop should cancel a current wait or task as appropriate without deleting saved requests.
+Stopping work and deleting a saved question are separate operations. A saved
+answer never grants permission to run another tool.
 
 ## Focused evidence
 

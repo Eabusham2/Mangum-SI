@@ -1,12 +1,15 @@
 # Native retention research and comparison gate
 
-## Decision and authority
+## Scope
 
-Retention methods must be compatible with native packed signs, individual
-integer strengths, plasticity, ordinary experience, replay, and one connected
-multimodal brain. A research method name is not a requirement to stack every
-algorithm. No foreign foundation, floating learned weight master, preference
-or reward model, RLVR, or RLCD loop is introduced by this reference.
+This comparison concerns the strength-bearing packed connections in Standard
+and Ultra. Basic has plain ternary connections. It separately uses
+[bounded importance estimates](../../engine/omni_core/basic_weight_protection.py)
+to protect its small floating fast-weight memories, including
+[query adapters](../../engine/omni_core/basic_query_memory.py). These are not
+per-contact strength fields, a floating copy of the packed core, or imported
+LoRA weights. See [ongoing learning](../TRAINING.md#how-ongoing-learning-uses-experience)
+for how Basic uses and retains those memories.
 
 The [comparison harness](../../engine/omni_core/retention_comparison.py)
 evaluates the packed projection's resistance and rehearsal tradeoffs. A
@@ -17,11 +20,9 @@ whole-brain knowledge retention.
 
 The compatibility judgments below are engineering inferences from the cited
 papers and the named repository mechanisms. “Related” does not mean that Omni
-implements the paper or inherits its reported guarantees. Sources were checked
-October 7, 2026. Paper-page lookup was unavailable for some older papers; original
-papers, author material, and proceedings were used instead.
+implements the paper or inherits its reported guarantees.
 
-| Suggestion / primary source | Actual mechanism and compatibility decision |
+| Method / primary source | Mechanism and compatibility with the packed core |
 | --- | --- |
 | **PNN** — [Rusu et al., Progressive Neural Networks](https://arxiv.org/abs/1606.04671) | New columns read frozen older columns through lateral connections. Freezing/routing is part of the paper's preservation argument; capacity grows with tasks. Omni's `OmniDecoder.grow_expert` / `grow_depth` and connected `RegionExchange` already provide native growth and cross-region connections, but shared routing/readouts remain plastic. **Retain the useful growth/connectivity idea; do not claim literal PNN or a no-forgetting guarantee.** A frozen-column variant needs its own retention, routing, growth-cost comparison before adoption. The paper's RL experiments do not authorize a reward loop here. |
 | **LwF** — [Li and Hoiem, Learning without Forgetting](https://arxiv.org/abs/1606.09282) | Preserve old outputs on new-task inputs using distillation while learning the new task. It avoids requiring old training examples, not the cost of old-function targets. A frozen **own native packed checkpoint**, streamed targets, and output-consistency objective could be compatible; no external foundation is needed. Existing replay is related but is not LwF. **Defer** until a new-only-data comparison measures acquisition, retention outside the new distribution, teacher-pass cost, and checkpoint residency. |
@@ -34,7 +35,7 @@ papers, author material, and proceedings were used instead.
 | **FIM** — [Amari, Natural Gradient Works Efficiently in Learning](https://doi.org/10.1162/089976698300017746), [Amari et al., Fisher Information and Natural Gradient Learning](https://proceedings.mlr.press/v89/amari19a.html) | Fisher information is a statistical metric/importance tool, not a stand-alone continual-learning feature. Full matrices have quadratic storage; diagonal/block/sketched estimates change the approximation. Integer native resistance is **not measured Fisher information**. **Defer as a separately budgeted estimator**, or as part of an EWC/OGD candidate, rather than layering redundant penalties by name. |
 | **LoRA-style adaptation** — [Hu et al.](https://arxiv.org/abs/2106.09685) | Freeze a base and learn low-rank updates. A small packed regional adapter on Omni's own state might reduce update cost, but native connection strengths, repeated contacts, and new bridges are not automatically low-rank updates. **Defer literal LoRA**; do not import a foundation or silently freeze the shared brain. A packed adapter needs acquisition/retention, rank/capacity, composition, export, and actual resident-byte measurements. |
 | **Attention improvements** — [Vaswani et al.](https://arxiv.org/abs/1706.03762), [Dao et al., FlashAttention](https://arxiv.org/abs/2205.14135) | Attention supplies contextual communication; FlashAttention improves exact attention's memory traffic using tiling. `exact_causal_attention` already has bounded query/key tiles, online softmax, recomputed derivatives, and paging; connected decoding uses a shared token frontier. **Retain compatible exact tiling**, not a new retention regularizer. Backend speed claims still require matching outputs/gradients and measured end-to-end device/I/O behavior. This experiment does not benchmark attention. |
-| **CLMR** — [Spijkervet and Burgoyne, Contrastive Learning of Musical Representations](https://arxiv.org/abs/2103.09410) | The request gives only an acronym. This is a documented primary-source interpretation, **not confirmation of the intended expansion**. The paper learns music representations from augmented raw audio without labels. A same-brain audio contrastive objective could complement existing reconstruction, but augmentation must preserve relevant sounds and must not silently replace shared modality learning. **Deferred pending acronym confirmation and audio ablations**; no pretrained CLMR weights imported. |
+| **CLMR** — [Spijkervet and Burgoyne, Contrastive Learning of Musical Representations](https://arxiv.org/abs/2103.09410) | The paper learns music representations from augmented raw audio without labels. Omni uses audio reconstruction, not this contrastive objective. A comparison would need to test whether the augmentations preserve relevant sounds and how the objective affects shared modality learning. No pretrained CLMR weights are used. |
 
 Rehearsal also has a direct continual-learning precedent in
 [Rolnick et al., Experience Replay for Continual Learning](https://arxiv.org/abs/1811.11682).
@@ -42,15 +43,11 @@ The implementation here uses supervised constructed fixtures, not that paper's
 reinforcement-learning setup. Replaying observed training records does not create
 a reward model or imply that generated self-reports are true.
 
-## Recorded dispositions and current source reconciliation — October 13
+## Packed-core comparison: implementation and alternatives
 
-These are **research decisions**, not claims that every named paper was
-implemented, compared experimentally, or shown to improve a trained brain. The
-approved plan allows an adapted, redundant, rejected, or deferred decision.
-Only the existing resistance/rehearsal policies were compared in the retained
-24-trial experiment below; that is not an ablation of the other algorithms.
-No learning objective, native representation, runtime default, or user setting
-changed in this reconciliation.
+The default comparison has 24 trials: four resistance/rehearsal policies,
+two data conditions and three seeds. The other entries describe how published
+methods relate to the implementation; they are not results for those methods.
 
 | Method | Recorded disposition | Existing source and deliberately unclaimed boundary |
 | --- | --- | --- |
@@ -61,28 +58,23 @@ changed in this reconciliation.
 | CLS | **Related fast/slow mechanism retained; another subsystem is redundant.** | `OrganicMemoryLifecycle`, ordinary fast changes, pending observed replay, `DurableReplayBuffer`, capability rehearsal and `_latent_rehearsal_step` already provide complementary acquisition/integration paths. They do not require a rigid one-way memory-stage pipeline, a second answer store, or every observation becoming permanent immediately. Biological equivalence and production retention quality remain unproven. |
 | Predictive coding | **Related prediction objectives retained; full error-unit hierarchy deferred.** | Corpus prediction, modality reconstruction/denoising and prediction-error-based retention are present. They are not Rao and Ballard's top-down/error-unit architecture. Replacing the current rule without recurrent convergence, packed-update, acquisition/retention and resource evidence is not adopted. |
 | MAML | **Deferred; current learning is not literal MAML.** | Packed backward changes native contacts in place; packed embedding and tiled attention backward are explicitly first-order (`once_differentiable`). No differentiable inner/outer meta-optimizer or task distribution is implemented. A discrete/first-order variant would be a new measured method, not a rename of growth, ordinary replay or Best Work. |
-| Gradient projection / OGD; request's “OGP” | **OGD-inspired candidate deferred; “OGP” expansion unconfirmed.** | Orthogonality of a continuous gradient need not survive stochastic individual sign/strength transitions. A bounded direction sketch, resource accounting and actual post-transition retention checks would be necessary. The request's acronym is not silently converted into an implemented algorithm. |
+| Orthogonal gradient descent (OGD) | **Not implemented in the packed core.** | Projecting a continuous gradient does not guarantee that later discrete sign or strength changes preserve previous outputs. A packed variant would need a bounded way to store directions and a retention test after the discrete update. |
 | LoRA-style adaptation | **Floating learned-delta variant rejected by the storage contract; packed candidate deferred.** | Existing native strengths, repeated contacts and zero-initialized packed regional bridges are not a low-rank optimizer. A compatible packed adapter needs composition, rank/capacity, acquisition/retention, persistence and resident-byte evidence. No imported base, silent whole-brain freeze or learned floating adapter is added. |
 | Attention | **Existing exact tiled mechanism retained; another retention feature is redundant.** | `exact_causal_attention` has online softmax, bounded tiles, recomputed derivatives and paging. This is contextual computation, not SI/EWC or an independent memory database. No attention speed or whole-Load claim follows from the retention experiment. |
-| CLMR | **Acronym unconfirmed; music-contrastive interpretation deferred.** | The cited musical-representation paper supplies one possible meaning, not evidence of the user's intended expansion. Current shared audio reconstruction is not that augmentation/contrastive objective. No CLMR weights, labels, augmentation rule or new objective are introduced without resolving the meaning and evaluating native audio effects. |
+| Contrastive learning of musical representations (CLMR) | **Not implemented.** | Shared audio reconstruction does not use the paper's augmented pairs or contrastive objective. |
 
-### FIM has two materially different primary-source interpretations
+### Fisher information and Fill-in-the-Middle
 
-The earlier survey used **Fisher information matrix**, a possible importance or
-natural-gradient estimator. The original `Fim? ogp?` request does not expand
-either acronym. **Fill-in-the-Middle** is also a language/code-training method:
-the original [Bavarian et al. paper](https://arxiv.org/abs/2207.14255) trains
-infilling by rearranging document spans. This is a data/objective choice, not a
-Fisher estimator or a synonym for gradient projection.
+The acronym **FIM** covers two unrelated ideas in the literature. The **Fisher
+information matrix**, discussed above, can inform parameter-importance
+estimates or natural-gradient updates. **Fill-in-the-Middle** is a training
+objective: [Bavarian et al.](https://arxiv.org/abs/2207.14255) rearrange
+document spans so a model learns to predict missing text. It is not a Fisher
+estimator or a form of gradient projection.
 
-Both interpretations are recorded rather than choosing one by assumption.
-Fisher estimation remains the separately budgeted candidate above. Infilling
-would require an explicitly approved native training contract, preserved
-document/span provenance, objective weights and paired acquisition/retention
-evidence before default use. The paper's reported results do not establish
-benefit or absence of harm for Omni. **Neither FIM interpretation is newly
-implemented or enabled.** The incomplete Hugging Face Markdown response was not
-used as evidence; the original arXiv paper page supports this distinction.
+Neither method is part of this packed-core comparison. Evaluating infilling
+would require preserving the origin of each span, specifying the objective's
+weight, and measuring both new learning and retention.
 
 ### Learned state versus permitted activity/control — source review only
 
@@ -217,5 +209,5 @@ test unfriendly orders, contradictions and longer sequences; compare equal new
 exposure as well as equal compute; measure paired repeated timings, paging,
 storage and transfer cost; verify restart/fork/merge/export and replay cursors;
 include regional/repeated-connection growth and stop rollback. Only then review
-whether no regression was detected in that broader declared scope. The future
-user-corpus training/learned-capability task remains separate.
+whether a regression was detected in that broader scope. Results on the
+constructed fixtures do not establish performance on a user's own corpus.

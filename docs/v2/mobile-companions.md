@@ -100,7 +100,12 @@ The **Acceleration** control in the same panel shows and changes the host's mast
 
 On a paired browser, iPhone, or Android device, use **Draft a plugin** or open an installed manual plugin and choose **Draft a new version**. Edit, paste, import or export the complete [Omni plugin package](plugins.md), including its installed source. A version draft retains the package ID and needs a new version number. Review every source page on the companion. Approval saves a new package disabled or a new version inactive; it does not run code or change grants. Larger packages use metadata RAM admission rather than a separate small-draft limit. Keep credentials out of package source.
 
-Under **Model provider keys**, save, replace or remove a key for a supported provider, including endpoint-scoped keys. The companion never receives an existing key. Removing a stored key does not revoke it at the provider. These reviewed app-wide changes neither enable a model nor call it.
+Under **Model provider keys**, save, replace or remove a key for a supported
+provider, including endpoint-scoped keys. Key changes and provider sign-in
+require HTTPS or a same-machine loopback connection with LAN access disabled.
+The companion cannot read back an existing key. Removing a stored key does not
+revoke it at the provider. These reviewed app-wide changes neither enable a model
+nor call it.
 
 Under **Model connections**, configure Assistant and Reviewer models, including local servers, CLI presets, model paths, executable paths, local RAM reservations and context sharing. Save a new provider or endpoint disabled first, then review enabling it separately. Saving a connection neither runs a CLI nor calls the model; existing RCC and permission checks still apply.
 

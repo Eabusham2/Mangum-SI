@@ -104,6 +104,6 @@ first slice does not claim regional training or enable a new default backend.
 
 Main/preload/IPC/advanced UI composition is now source-integrated; its separate
 focused host/control tests and bounded synthetic Electron flow are recorded in
-`manual-regional-host-ui.md`. This does not supply native hardware proof. The
-new-brain/merged-resume proof remains deferred by the user. See
+[manual regional controls](manual-regional-host-ui.md). These checks do not
+cover native hardware or resuming a newly merged brain. See
 [device resources](device-resources.md) for the resource and device contracts.

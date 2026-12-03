@@ -5,12 +5,6 @@ persistent AI brains. A brain keeps its conversation, learned state, files,
 settings and learning tasks together. Run it on your computer or connect Studio
 to a server that hosts it.
 
-Optional [full application plugins](full-app-plugins.md) can extend cloud
-hosting, inference, tools, windows and UI through trusted app-level code. The
-existing [device controls](device-resources.md) also support compatible
-[cooperative projection routes](cooperative-projection.md); this is not a
-guarantee that every device or workload runs faster together.
-
 A new OmniCortex brain starts from scratch. The material you teach it shapes
 what it can do; finishing setup does not mean it already has the knowledge or
 fluency of a pretrained assistant. Text, image, audio and video learning belong
@@ -63,7 +57,6 @@ learning and activity records still match.
 
 The title-bar **Personalization** button opens About you without the tutorial.
 
-Open **Personalization → MCP Library** to browse recommended connectors by category, or switch to **All servers** to search the official MCP Registry, the Docker MCP Catalog, and connections already saved for this installation. You can open the same library from **Connected apps**. Results appear while the catalogs sync, and matching listings are merged. **Find with helper model** uses your configured app-wide helper and shares only your search and shortlisted public catalog details. Adding a supported endpoint saves a disabled connection app-wide; you decide which brains may connect and use its tools. Browsing and adding catalog entries do not teach a brain or run a local package.
 Choose **Exports from other AI interfaces…** to add multiple ChatGPT or other
 supported ZIP, JSON, Markdown or text exports to your personal-context draft.
 Review the conversations and choose **Save about you** before using them for
@@ -254,24 +247,18 @@ refinement pass when the first comparison isn't decisive. Best Work can use
 more time and memory and does not guarantee a correct answer. Change the
 setting between replies.
 
-With **Acceleration** on, eligible Best Work branches can run together.
-On a qualified dedicated NVIDIA CUDA or AMD ROCm device, RCC admits the
-number of private streams that fit, then starts waiting branches as streams
-free up. The ROCm path also charges the reviewed runtime's BLAS workspaces.
-Shared or unqualified devices keep their existing scheduling path. Private
-forwards still have to match the original results and win the timing comparison.
+With **Acceleration** on, a qualified dedicated NVIDIA CUDA or AMD ROCm
+device can run several private drafts together when the results match and
+the measured route is faster. Available memory limits how many run at once;
+the remaining drafts wait. See [device controls](device-resources.md) for
+hardware settings and [cooperative projection routes](cooperative-projection.md)
+for supported work across devices.
 
-An independent helper or a typed learning job can return its real submission
-receipt to the current reply. A selected asynchronous native self-fork can also
-return its queue receipt, including in an inherited reply. Omni saves the reply,
-checks the action's normal permissions, and starts the child from the committed
-root state without giving it a runnable copy of the parent's pending turns.
-The original reply then continues. If Omni restarts with a saved result, it
-can use that receipt without sending the fork again. A queued receipt is not
-finished work. Selected weight proposals and neural practice proposals can also
-return a queue receipt; evaluating the candidate waits for the original reply
-to finish and save. Synchronous forks and actions that directly change the
-parent's learned state still use their existing commit boundaries.
+If a reply delegates to a helper, starts a learning job or launches a child
+agent in the background, its action card can say **Queued** while the original
+reply continues. Open the job or agent to see whether it finished. When a
+reply proposes a weight change or practice run, the candidate's evaluation
+waits for that reply to finish and save.
 
 The brain can also request Best Work from inside Ponder when it has learned
 that control. Calling it again ends that search; finishing or leaving Ponder
@@ -294,13 +281,13 @@ It does not run the tool again or learn a late or unpaired result.
 **Fresh attention** in Settings clears supported transient attention while
 preserving learned state and visible conversation history.
 
-Ordinary chat learning stays enabled for saved brains. Resource safeguards
-and Stop still apply. Basic also has a small, additive query adapter in its
-final attention layer. During a reply, short causal blocks of the existing
-key/value history train temporary query weights; the keys and values are not
-changed. Existing chat replay can update the saved low-rank adapter alongside
-the ordinary packed learning path. This does not replace Basic's learning or
-discard context.
+Ordinary chat learning stays enabled for saved brains, even with **Active
+mode** off. Resource safeguards and Stop still apply. Basic can use the text
+you just sent to adjust its next-byte predictions for this reply. Its final
+attention layer can also adjust queries using earlier keys and values without
+changing those keys or values. Eligible saved chat replay can update the
+low-rank query adapter for later replies alongside ordinary packed learning.
+See [what Basic learns during a reply](../TRAINING.md#what-basic-learns-during-a-reply).
 
 ### Answer questions and approve actions
 
@@ -319,23 +306,61 @@ does not grant tool access.
 
 ## Training & Evolution
 
-For a merged Mini brain, use **Encode** for supported text, structured
-documents, and media. For example, Parquet can supply text or ordered
-user/assistant messages. Eligible reviewed plug-in parsers can supply material
-for the same native Encode pipeline. Repeating a source uses the saved dataset
-and its original content checks; it does not replace previous learning receipts.
+### Teach from material
+
+1. Paste into **Text to learn**, add **Web sources** one URL per line, or choose
+   **Add source → Files & media** or **Folder / Obsidian vault**. You can also
+   choose **Starter learning materials** here after setup.
+2. Optionally enter **Instructions or improvement goal**. For websites, use
+   **Web scope and dates** to choose allowed sites, date limits and whether
+   to follow links.
+3. Choose **Learn**. Select the saved task under **Tasks** and open **Source
+   coverage and saved scope** for processed and rejected records.
+
+**Training log** shows progress. **Pause**, **Resume** and **Stop** keep
+committed learning and the saved source position. Choose **Steer this task**
+to change the instructions. If a file moved, provide the matching original
+bytes before resuming. Completion tells you what was processed, not how well
+the brain understood it. To investigate a claim before teaching a correction,
+ask for a [fact check](learning.md#check-selected-facts) in Conversation.
+
+Build's **Paste text → Add text** and later Learn accept the same supported
+source material. Selecting an Obsidian vault teaches a snapshot of its notes,
+Canvas/Base files and media, excluding vault settings and plugins. It does
+not create a profile or enable live vault access. A `SKILL.md`, skill folder,
+ZIP or `.skill` package teaches from its files without running its scripts;
+include supporting references and examples. See [learning from skills](skill-learning.md).
+
+A merged Mini can encode supported text, media and structured files, including
+Parquet text or ordered user/assistant messages and output from reviewed
+plug-in parsers. Requested repeat passes use the saved dataset and resume at
+completed file boundaries without repeating a committed pass. Web URLs in
+**Learn** are learning sources; ask in chat for **quarantine** to collect
+without teaching. The separate direct crawler defaults to quarantine. If
+retention disallows source files, quarantine keeps only a receipt. Site/date
+limits apply either way.
+
+Use **Start improvement run** with an improvement goal to evaluate a
+candidate instead of starting ordinary source learning. Review results and
+any required installation approval in Evolution. See [learning tasks and
+fact checking](learning.md) and [training, source formats and larger jobs](../TRAINING.md).
 
 ### Autonomous practice
 
-A loaded Basic, Standard, Ultra, or eligible Mini brain can choose
-whole-task practice during its existing autonomous activity. It works on private file/data jobs, checks the actual deliverables,
-rewrites successful attempts into reusable plans, and tests those plans again
- in a fresh workspace. This needs no new button, manual grading, or task setup.
-The default tasks cover JSON ledger processing, CSV repair, and writing a
-Markdown handover from actual status files. A launch owner can also supply
-independent tasks using private text files. The verifier checks finished files
-and submitted answers;
-it never runs code produced by the brain.
+A loaded Basic, Standard, Ultra or eligible Mini brain can practice during
+autonomous activity without a task from you. For example, it can repair a CSV
+in a private workspace, check the delivered file, and try the resulting plan
+on a different case. Other built-in jobs cover JSON ledgers and Markdown
+handovers. Practice can't read your original files, run generated code, use
+the network or sign in to your accounts.
+
+The run card in Evolution lets you stop a practice run or review its
+candidate. Installation requires better results on independent tasks and the
+applicable retention checks; a failed or interrupted attempt isn't a completed
+job. One passing evaluation doesn't predict performance on every task.
+
+<details>
+<summary>Advanced: supply a private practice pack for a brain</summary>
 
 To use your own tasks, keep a private JSON pack outside the brain directory
 and any filesystem roots you grant the brain. Set
@@ -426,32 +451,22 @@ The worker freezes the pack for the evaluation, and refuses any edit that
 doesn't match the launch pin. The isolated acting model doesn't receive the
 expected files; private verification records retain the frozen case.
 
-Verified outcomes can teach the existing decision weights across the whole
-attempt, including earlier inspection and planning choices. No critic, new
-neural component, or separate deployed model is added. Ordinary chat, learning,
-Nap, and source-code improvement keep their existing paths.
+Practice data must not reuse registered evaluation text or values. Forgetting
+exclusions apply to source text, decoded JSON, TOML or CSV values, TOML
+comments, and known deleted spans inside longer practice text. Private rules
+can require excluded text to stay out of the result. If exclusions change
+during a run, its earlier attempts cannot teach the brain.
 
-During a practice task the brain can read only that attempt's private copies
-and cannot access your original files, network, shell, or accounts. It respects
-RCC and existing Self-improvement permissions. Exact sources excluded by
-Forgetting cannot be reused through practice, including decoded JSON, TOML,
-or CSV values, TOML comments, and known deleted spans embedded in longer
-practice text. Private negative rules can still require those spans to stay
-out of the result. Practice material also cannot reuse text or decoded file
-values from the registered evaluation. If exclusions change
-while a practice run is in progress, the stale attempts cannot teach the brain.
-Independent held-out jobs and
-retention checks gate promotion; failed or interrupted attempts do not count as
-completed jobs. Standalone Mini requires its original CPU-resident decision
-projections and an unchanged saved brain. With Auto or Full permission, its
-verified candidate can install after the practice task releases the brain.
-Connected Mini practices using its full joined policy on a private copy. Each
-candidate may update decision projections in one original region, leaving other
-regions and connections unchanged. A passing candidate needs registered retention
-checks as well as better independent task outcomes. Auto or Full permission can
-install that proved candidate when the practice task releases the writer; other
-eligible candidates wait for review. Existing run cards provide Stop and rollback. Passing these
-bounded checks does not guarantee better performance on every real-world task.
+</details>
+
+Practice can change the same decision weights that guided earlier inspection
+and planning, within the brain's resource and **Self-improvement** permissions.
+Standalone Mini requires its original CPU-resident decision projections and an
+unchanged saved brain. Connected Mini practices on a private copy of the joined
+brain; a candidate can update one original region's decision projections. With
+**Auto** or **Full** permission an eligible Mini candidate can install after the
+practice task releases the brain. Other eligible candidates wait for review.
+Use the run card for rollback.
 
 ### Nap
 
@@ -580,74 +595,15 @@ You can also ask it to use the configured local or API assistant/reviewer for
 weight editing. Enable that helper in the existing model settings first. This
 dedicated session can send selected learned weights to the provider, so consider
 personal information the brain has learned. Normal helper chats remain advice-only.
-No separate image, speech or reasoning model replaces the brain.
-
-To teach from material, open **Training & Evolution**:
-
-1. Paste into **Text to learn**, add **Web sources** one URL per line, or choose
-   **Add source → Files & media** or **Folder / Obsidian vault**. Optional starter
-   learning materials use the same source queue.
-2. Optionally enter **Instructions or improvement goal**.
-3. For websites, review **Web scope and dates**, allowed and excluded sites,
-   link-following and publication-date bounds.
-4. Choose **Learn** and follow the saved task.
-
-Initial learning and later Learn accept the same supported source materials.
-Connected Mini can repeat supported local files for the selected number of
-Encode passes. It resumes at a completed-file boundary and restores a committed
-pass without training it again.
-Connected Mini keeps web sources in quarantine by default without changing the
-brain. If your retention settings disallow source files, it keeps only the
-quarantine receipt. To learn from supported built-in text or media, choose **Encode** without
-quarantine. Web scope and date limits apply either way. An interrupted Encode
-keeps the original downloaded bytes and resumes its saved learning receipt.
-During setup, **Paste text → Add text** adds text to the initial source list.
-Choose a vault's folder to learn its supported notes, Canvas/Base files and
-media as a snapshot. Vault settings and plugins are excluded. This does not
-save the vault as your personal profile or enable live access; those are
-separate choices in About you and the brain's personalization settings.
-
-The task shows the source being processed, its phase and available progress.
-Open **Source coverage and saved scope** for processed and rejected records.
-**Training log** provides saved progress events. Remaining time may be estimating
-when there is not enough timing information.
-
-**Pause**, **Resume** and **Stop** retain already committed learning and the
-saved source position. Use **Steer this task** to revise instructions. If source
-files have moved, Studio may ask for the matching original bytes before resuming.
-Completion records which material was processed; it is not a score for how well
-the brain understood it.
-
-Skills can be learned from `SKILL.md`, a skill folder, ZIP or `.skill` package.
-Include supporting references and examples. These files are learning material;
-uploading them does not install or run their scripts. See
-[learning from skills](skill-learning.md).
-
-The same goal field can be used with **Start improvement run**. Review candidate
-results and any required promotion approval in the Evolution area. Available
-learning and improvement actions follow the brain's current permissions.
-Recovery and rollback controls apply to the state identified by the operation.
-For a connected Mini, a local Recovery Point can keep a paused turn with no
-tool use, or an ordinary pause after calculator or offline conversion results
-have already been used. You can restore the exact pause, or restore it after
-the reply finishes only when Omni verifies that no new actions ran and the
-completion is still current. **Private archive** includes eligible paused
-Recovery Points. **Current** and **Private archive** can both carry the current
-pause if tools were off, or if only calculator and offline conversion were
-enabled and any results were already used. Unresolved tool activity and other
-live grants are not portable. Import where the original brain identity is
-unused; import neither activates the brain nor transfers live permissions.
-
-For full instructions, see [learning tasks and fact checking](learning.md) and
-[training, source formats and larger jobs](../TRAINING.md).
 
 ### Teachers and optional advice
 
-You can teach from your own logs or ask a configured external teacher for lesson
-material. Supported connections include OpenAI, Anthropic, Gemini, OpenRouter
-and installed local Ollama models. Hosted services use your own account and key;
-provider charges may apply. Choose the model explicitly, using **Refresh model
-list** or a saved model ID when available.
+You can teach from your own logs or ask a teacher to generate lessons. In
+**Teacher learning**, choose a hosted provider, a supported local server or a
+custom compatible HTTPS API. Use **Refresh model list** where available or
+enter the model ID. Your provider may charge for requests. The [teacher
+connection reference](api-teacher-model-discovery.md#connection-reference)
+lists available backends; Groq and CLI connections are for advice, not lessons.
 
 **Learn with a local teacher** in Training & Evolution accepts a supported
 installed runtime and GGUF. Review the files and resource plan, then enter
@@ -683,14 +639,13 @@ Architecture and resource allocation are separate choices:
   per-contact strength or resistance streams. Groups of 128 values use a
   203-bit radix-3 code and a shared FP16 scale, with padding and other state
   counted separately.
-  Basic's existing learning and fast-weight memories remain active. Request-local
-  adaptation can learn from admitted context for the current reply, then discard
-  its temporary weights when the reply ends. A paused reply retains only its
-  exact continuation state. Separate importance estimates protect established
-  fast-weight memories against unnecessary changes during later learning; they
-  do not add strength fields to Basic's packed ternary connections. These
-  additions use the current RCC allocation and do not replace ordinary learning.
-- **Standard** keeps the existing native16 weighted architecture (16 strength
+  A temporary update made from the current human message ends with the reply;
+  a supported pause can retain it to resume that exact reply. Separate
+  importance estimates help protect Basic's saved fast-weight memories during
+  later learning. They neither freeze those memories nor add strength fields
+  to Basic's ternary connections. Both kinds of learning use the current RCC
+  allocation.
+- **Standard** uses native16 weighted connections (16 strength
   levels). It combines two-way regional feedback, adaptive attention, differing response dynamics
   and activity histories, local/delayed/replay learning, same-brain sensory
   feedback and completion-driven responses. Compact branching is controlled
@@ -699,23 +654,18 @@ Architecture and resource allocation are separate choices:
   state, including 26 strength levels and its 23-mechanism design. Its extra
   connection and activity state must fit the selected allocation.
 
-These choices are not intelligence ratings. Training, available capacity and
-the task affect results. These are normal choices; no experimental opt-in
-is required. A saved brain loads its recorded architecture and learned geometry;
-changing RAM or context settings does not convert its connections. Supported
-learning-driven growth is separate from these settings. Actual
-format, ownership, permissions, resource and supported-device checks still
-apply. Availability is not a claim that unrun full-brain or device integration
-checks have passed.
+These choices describe how a brain stores and uses its connections, not its
+intelligence. A saved brain loads with its recorded architecture. Changing RAM
+or context does not convert its connections. Select **Load / review fit** to
+check whether a saved brain fits your host and allocation.
 
 **Auto** plans from the available hardware and the saved brain. For manual
 control, adjust the RAM, accelerator and storage choices shown for your device.
 For new Basic, Standard, and Ultra brains, the built-in lessons and selected initial
-material determine the starting-size estimate. It is a small untrained
-scaffold, not a simulated baby brain or a count of facts already learned.
-Unknown web material uses an estimate. Different RAM/context settings do not
-change this starting target. If it cannot fit, increase RCC rather than expect
-the model to become smaller.
+material determine the starting-size estimate. This is the space for the
+initial untrained brain, not a count of facts it already knows. Unknown web
+material uses an estimate. Different RAM/context settings do not change this
+starting target. If it cannot fit, review the RAM and storage allocation.
 Auto does not switch the architecture you selected. New Auto and Extended
 plans use at least a 2,048-token working window; this does not silently enlarge
 an older saved window or override its allocation. If the selected window cannot
@@ -737,8 +687,9 @@ percent of a selected RAM/storage allocation. **Review allocation** opens
 Settings; increase the indicated allocation to continue. Drafts, queued
 messages and existing learned state are retained. Stop and allocation controls
 remain available. Merely reclaiming a cache does not clear an allocation lock.
-Supported growth and architecture evolution remain subject to permissions and
-retention checks; enabled width/head resizing has not been lifecycle-tested.
+Growth and architecture changes, such as changing the width or number of
+attention heads, require their own permissions and retention checks. Raising
+the memory allocation is not approval for an architecture change.
 
 If storage spill is enabled, **Select spill drives or folders** grants the
 locations Studio may use. Spill can make larger work possible but is slower than
@@ -845,17 +796,42 @@ duplicate complete retained state can share a region while the original parent
 histories remain preserved. A merged Basic brain uses a distinct saved layout;
 merging does not convert or rewrite the original parents. This route remains
 subject to the actual source, format, ownership and resource checks used by
-creation and loading. Preserve the original parents and backups; availability
-does not establish completed whole-merge, cross-device or archive testing.
+creation and loading. Keep the original parents and a private backup until
+you've opened the destination and checked the history and work you need.
 
 You can also ask in chat to prepare a merge and use **Review merge settings**
 on its result. RAM and context changes can likewise be reviewed through chat.
 A queued settings change is applied only when its status confirms it.
 
-Use Settings' recovery controls to save or restore a recovery point. **Unload**
+Use Settings' recovery controls to save or restore a recovery point. Restoring
+replaces the saved neural state and history of that same brain; it doesn't
+create a second brain. Export a private backup first if you need to keep the
+current state too. While a full merge is in progress, **Pause** lets you
+resume the same merge later. **Stop & discard…** removes the incomplete
+merged output, not its parents.
+
+**Unload**
 can wait for running work to reach a supported save point. After loading again,
 camera, microphone, screen sharing, remote processes and connected sessions may
 need to be reconnected.
+
+On Connected Mini, a local Recovery Point can preserve an ordinary paused
+turn when no tools ran or only calculator or offline conversion results
+were already used. After a reply finishes, restoration also requires that
+the completion is still current and no further actions ran. **Current** and
+**Private archive** can both carry the current pause when tools were off, or
+when only calculator and offline conversion were enabled and their results
+were already used. **Private archive** also includes eligible paused Recovery
+Points. Unresolved tool activity and other live grants don't transfer. Import
+where the original brain identity is unused; importing does not load the brain.
+
+To take the desktop app as well as one ready, unloaded brain to another
+computer, open **Portable workspace → Create a portable copy** on Home, select
+the brain and choose **Create portable folder**. Choose a runtime for the
+destination's operating system and CPU architecture. On first launch, use
+**Prepare saved files → Review destination** before approving the fit and
+loading the brain. See [portable workspaces](portable-workspaces.md) for the
+Windows, macOS and Linux requirements.
 
 ### Keep private exports private
 
@@ -920,6 +896,15 @@ Ask for everyday operations in Conversation. Common tools cover:
 
 ### Connect an app
 
+Open **Personalization → MCP Library**, or **Browse MCP Library** under
+**Add an app or integration**, to find a connector. **Recommended** searches
+curated entries; **Show all** searches the official MCP Registry, Docker MCP
+Catalog and saved app-wide entries. **Find with helper model** shares only
+your search and shortlisted public catalog details with your configured helper.
+Adding a supported endpoint from the library saves it disabled; enable and
+authorize it under **Connected apps** before use. Browsing does not teach a
+brain or install a package. See the [connector library](mcp.md#connector-library).
+
 Choose **Add connected app**, find a service and choose **Set up**, or use
 **Custom connection** for your own supported service. Review its address and
 connection details before **Add connection**. **Add for all instances** is on by
@@ -934,6 +919,10 @@ explicit environment or supported OAuth/OIDC authentication. Review remote forms
 sampling and connected-App requests in Studio when asked. Long-running remote
 tasks have their own status and cancellation; **Stop waiting** only stops the
 local wait.
+
+For Gmail, Drive, Docs, Sheets, Slides and Calendar, **Connect Google Workspace**
+uses one sign-in. Only approved services can connect, and each retains its own
+tool permissions. See [Google Workspace setup](mcp.md#connect-google-workspace).
 
 **Adobe Creative Cloud** is available when the host's backend is configured.
 Its panel links your Adobe account. See [connected apps and integrations](INTEGRATIONS.md)
@@ -953,7 +942,9 @@ inference and learning directly and run with the app's OS access, so use trusted
 code and keep a backup before experimentation.
 
 Start with the [plugin guide](plugins.md), [backend add-ons](trusted-backend-addons.md)
-and [custom training formats](executable-training-parsers.md).
+and [custom training formats](executable-training-parsers.md). Trusted
+[full application plugins](full-app-plugins.md) can also extend cloud hosting,
+inference, tools and the Studio interface.
 
 ## Temporary side chats
 
@@ -1031,23 +1022,19 @@ it does not reconstruct output that was never retained. See
 
 ## Use a companion
 
-Android and iOS companions connect to the brain hosted by Studio. Pair them with
-the gateway connection shown by the host, then choose an available brain. You
-can read recent and older messages, chat, queue messages, stop a turn, resume
-a detached saved reply, and send material through **Learn**. During a reply
-you start or resume on your phone, you can inspect and steer its Best Work
-branches.
+Pair an Android or iOS companion with the gateway shown by Studio, or choose
+**Open browser companion** on the pairing screen. The selected brain still runs
+on its Studio host. You can read chat history, queue messages, stop a turn,
+resume an eligible saved reply, or inspect and steer Best Work branches in a
+reply you started or resumed on that device. Build, Merge, Learn, backups, and
+supported Training & Evolution operations also use the host.
 
-Keep the host available. On a phone, you can answer ordinary task questions
-and review an eligible one-time tool request. You can also Build, Merge, manage
-backups and review basic RAM and context settings on Studio. Training &
-Evolution lets you start supported improvement runs and review saved results.
-Advanced setup and sensitive confirmations still use Studio.
-
-Choose **Open browser companion** from a new pairing screen to connect in a
-browser. Chat, branch steering, Learn, Build, Merge, recovery points, and
-Training & Evolution use the same Studio host. See the
-[companion guide](mobile-companions.md) for pairing and platform requirements.
+The paired device can answer saved questions, review an eligible tool request,
+and change settings such as acceleration or plugin access. For a change with
+several review pages, confirm each page of the exact proposal. Pairing alone
+does not authorize it. Host operating-system prompts still require the host.
+See the [companion guide](mobile-companions.md) for pairing, supported controls
+and platform requirements.
 
 ## Troubleshooting
 

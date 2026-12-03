@@ -1,12 +1,11 @@
-# Actual reply-level placement consumer
+# How the reply planner selects native operations
 
-This source slice composes the thirteen already supported complete native
-operations into the real reply path. It does not create a fourteenth work
-kind, a new model, a hidden prompt, a second learned weight copy or a measured
-whole-reply speed claim. Full training and learned-capability qualification
-remain deferred as requested.
+The reply planner selects among thirteen existing native operations during
+generation. It does not create another model or copy its learned weights.
+The checks described here cover routing and ownership, not whole-reply
+latency or the capabilities of a trained brain.
 
-## Real execution, not a summary-only wrapper
+## Where the planner runs
 
 `reply_execution_planner.py` is composed into `AdaptiveBrain.chat` and the
 actual sampling frontier in `OmniDecoder._generate_scoped_iter`:
@@ -106,26 +105,24 @@ seams as AST/source. Coverage includes:
   without repeating the body or reporting the committed request as failed.
 
 The clock values exercise the selector contract; they are not neural or
-hardware speed evidence. No model/brain/decoder constructor, Load, neural
-forward/backward, training, hardware benchmark or CI dispatch ran. Closed
-operation and host suites were not repeated. Changed Python sources compile.
+hardware speed measurements. These cases do not construct or load a model,
+run neural computation, or benchmark a device.
 
 ## Remaining implementation versus qualification
 
-This implements the previously missing *ordinary real reply orchestration*
-consumer, including fixed owner phases and once-only external boundaries. It
-does not privately compare a complete conversation with repeated world I/O or
-claim an optimal global schedule from per-operation measurements. Real
-whole-reply latency/pressure and learned behavior remain missing evidence, not
-another request to build/train a brain now.
+The planner accounts for stages that must run on their original owner and
+for external operations that must run only once. It does not replay a
+conversation's external effects to compare schedules. Measurements of
+individual operations do not establish the fastest whole-reply schedule,
+its memory pressure, or learned behavior.
 
 The separately implemented mixed sequential consumer now covers six text kinds
 only, and outer media/replay/evolution learning orchestration now accounts for
 actual pinned phases and once-only publication. See
-mixed-region-complete-operations.md and outer-learning-pipeline.md. These are
+[mixed-region operations](mixed-region-complete-operations.md) and the
+[outer learning pipeline](outer-learning-pipeline.md). These are
 not concurrent execution or private migration of an entire mutable pipeline.
-R1 breadth still needing compatible source includes concurrent/cross-rank
-execution and collective custody, retained device-cache/context subtree
-migration, unsupported direct accelerators and mixed consumers outside those
-six text kinds where such routes are supported. Native equality, ownership and
-resource gates remain unchanged; complete hardware/quality evidence is separate.
+These consumers do not cover concurrent or cross-rank scheduling, migration of
+live device-cache or context subtrees, unsupported direct accelerators, or
+mixed-device operations beyond those six text kinds. The usual equality,
+ownership and resource checks still apply.

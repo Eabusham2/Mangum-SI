@@ -52,7 +52,10 @@ Twenty distinct new host checks passed across three short targeted runs:
 - `steerDirectionController.test.ts`: five cases covering accepted inherited attachment IDs, genuine predecessor yield with the original task and published prefix preserved, Stop during direction persistence, acknowledged detach, and early yield without invented receipts.
 - `steerDirectionPreload.test.ts`: one case covering the typed read and display-only bridge and removable event subscription.
 
-The final Node TypeScript check and scoped whitespace check passed. These checks used synthetic native boundaries and small real host databases; they do not claim a new model run, neural recall proof, complete desktop end-to-end run, packaged release, or real device test. The repository fork, recovery, and `.omni` entry points are wired to the verified shared workspace helpers; those entire repository workflows were not rerun as part of this slice. The renderer integration and its visual evidence are owned separately by the main integration lane.
+These checks used synthetic native interfaces and small host databases.
+They cover the shared workspace helpers used by fork, recovery and `.omni`
+operations, not each full repository workflow. They do not establish neural
+recall, end-to-end desktop behavior, or packaged-device results.
 
 ## Suspended host disposition
 

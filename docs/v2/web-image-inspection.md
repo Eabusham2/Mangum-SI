@@ -118,16 +118,11 @@ understanding the image.
   identity, and refusal to claim incomplete learning.
 - One further constructor-free animation/CAS-container/temporal-window case
   passed in **33 ms**, without rerunning the previous five native cases.
-- The new helper-scoped strict/noUnchecked TypeScript check passed. Seven
-  touched integration/test files passed syntax-only transpilation, not a
-  whole-project semantic compile. Changed Python sources compiled. The shared
-  project compiler is owned by the parent integration lane after source freeze.
-- The parent's one coordinated Node compiler identified one fixture-only
-  widened boolean; it was corrected to literal `true as const` without a
-  production change or rerunning closed tests/compiler. Public user and
-  integration manuals now describe this route in ordinary documentation
-  curriculum **v13**. One new declaration/manual-byte/hash case passed in
-  **2 ms** with no host action or neural construction.
+- The strict TypeScript check covered the helper; seven integration and test
+  files were checked for syntax, not whole-project types. The changed Python
+  sources compiled. A separate documentation-pack fixture checked the
+  declaration, manual bytes and content hash without running a host action
+  or a brain.
 - These are source/control-contract tests, **not** actual trained visual
   comprehension, a model load, remote/provider call, media/codec run, UI
   demonstration, packaged-platform test, CI or release evidence. Previously

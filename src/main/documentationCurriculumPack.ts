@@ -15,6 +15,7 @@ import brainAbilities from "../../docs/v2/brain-abilities.md?raw";
 import training from "../../docs/TRAINING.md?raw";
 import learning from "../../docs/v2/learning.md?raw";
 import navigation from "../../docs/v2/navigation.md?raw";
+import portableWorkspaces from "../../docs/v2/portable-workspaces.md?raw";
 import skillLearning from "../../docs/v2/skill-learning.md?raw";
 import userProfile from "../../docs/v2/USER_PROFILE.md?raw";
 import agentForks from "../../docs/v2/agent-forks.md?raw";
@@ -33,7 +34,7 @@ import eventTriggers from "../../docs/v2/event-triggers.md?raw";
 import appSettings from "../../docs/v2/app-settings.md?raw";
 
 const PACK_ID = "omni-v2-user-documentation-35";
-const PACK_VERSION = 48;
+const PACK_VERSION = 50;
 const LICENSE = "PolyForm-Noncommercial-1.0.0-or-commercial-license";
 const REPOSITORY = "https://github.com/Eabusham2/Omni-AGI";
 
@@ -148,6 +149,12 @@ const documents = [
     name: "Omni AGI Studio v2 workspace navigation guide",
     path: "docs/v2/navigation.md",
     content: normalizedDocument(navigation)
+  },
+  {
+    id: "portable-workspaces",
+    name: "Omni AGI Studio portable workspace and update guide",
+    path: "docs/v2/portable-workspaces.md",
+    content: normalizedDocument(portableWorkspaces)
   },
   {
     id: "skill-learning",

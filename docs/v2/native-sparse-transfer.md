@@ -138,10 +138,10 @@ bytes fail. No first parent wins and no old plan is rewritten to look valid for
 the merged brain. The exported lineage resolver is inspection/source custody,
 not execution authority.
 
-Root wired exact-byte capture/adoption into learning-workspace copy/import,
-per-parent merge into full-merge assembly, and preserved-root recovery. One new
-shared clone-hook fixture with an inert SQLite bundle passed in 165 ms; it did
-not create or train a core/brain.
+Workspace copy and import preserve the exact captured bytes. Full merge
+handles each parent's workspace separately, and recovery retains the saved
+root. The shared clone-hook fixture used an inert SQLite bundle, not a
+running brain.
 
 ## Scoped evidence
 
@@ -160,8 +160,6 @@ These are reported focused runs, not a whole-suite or release claim:
 - The retired sparse-transfer portability fixture: three initial private-
   workspace cases passed in 269 ms. One later nested adoption-to-merge lineage
   case passed in 179 ms with the original three skipped.
-- Root reports the separate shared clone-hook case above and coordinated Node,
-  renderer and Python syntax checks passing. No CI/package run is inferred.
 
 Python tests use `RawVectors`/snapshot fixtures and synthetic atomic publication
 metadata. There is no actual `AdaptiveBrain`, decoder, Load, training, saved
@@ -169,10 +167,9 @@ production identity or quality evaluation in this evidence.
 
 ## Remaining acceptance
 
-- Deferred by the current no-new-brain instruction: if later authorized, run a
-  bounded actual loaded native owner through preview, reviewed detached apply,
-  checkpoint/restart and inverse receipt verification. Its absence is an
-  evidence boundary, not a blocker this documentation task should execute.
+- These fixtures do not cover a running native owner through preview,
+  reviewed detached application, checkpoint/restart, and inverse receipt
+  verification.
 - Prove trained usefulness and retention without claiming whole-cortex transfer.
 - Add complete live dependency/reference evidence before allowing deletion of
   rows introduced by append.

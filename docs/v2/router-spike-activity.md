@@ -86,8 +86,8 @@ No capture is serialized into neural checkpoints or treated as learned memory.
   runner): exact channel/owner/epoch/frame validation, explicit unavailable
   state, existing-child control and writer configuration that refuses a
   replaced process without starting another.
-- The root lane mounted `RouterSpikeView` as a third domain within the existing
-  Brain Map. It never projects these events onto semantic-neuron UUIDs or
+- The whole-brain map displays measured router activity alongside its other
+  records. It never projects these events onto semantic-neuron UUIDs or
   unknown contact links. Observation is off until an explicit click; changing
   owner or leaving the view retires only that capture. Exact ranges page across
   the real population rather than imposing a population cap.

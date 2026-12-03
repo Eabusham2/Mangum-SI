@@ -7,6 +7,8 @@ Connect services to Omni AGI Studio, choose what a brain may access, and use tho
 | You want to… | Use |
 | --- | --- |
 | Connect an online service or installed local bridge | **Connected apps** using MCP |
+| Find a connector by name or by the task you want it to do | [MCP Library](mcp.md#connector-library) |
+| Connect Gmail, Drive, Docs, Sheets, Slides and Calendar with one sign-in | [Connect Google Workspace](mcp.md#connect-google-workspace) |
 | Ask another AI for help or review proposed actions | **Assistant & reviewer** |
 | Learn from another model's responses | **Teacher learning** or **Local GGUF teacher** |
 | Check or edit your calendar | [Calendars](calendars.md) |
@@ -35,6 +37,20 @@ Approving one action applies to that exact request. A dialog answer, account log
 ## Connect an app with MCP
 
 MCP is a protocol that lets services expose tools and data to Omni. It supports both online services and bridges installed on your computer.
+
+If you don't know which connector you need, open **Personalization → MCP Library**
+or **Browse MCP Library** in the connection form. Start with **Recommended** or
+choose **Show all** for the full catalog. **Add app-wide** saves a supported
+remote endpoint disabled; it does not sign in or grant a brain access. See the
+[connector library](mcp.md#connector-library) for enabling it.
+
+For Google's six Workspace services, choose **Connect Google Workspace** under
+**Add an app or integration** and review the requested access in your browser.
+Only approved services can connect, and each keeps its own tool permissions.
+Switch off an individual service to leave the others connected; **Disconnect
+account** in **Google Workspace account** signs out the whole group.
+
+For another service you already know:
 
 1. Open **Tools & permissions → Connected apps & learning**.
 2. Under **Connected apps**, expand **Add an app or integration**.
@@ -78,7 +94,9 @@ For services that support background tasks, the initial reply can acknowledge a 
 
 ## Separate external advice
 
-Use **Assistant & reviewer** for help from OpenAI, Claude, Gemini, OpenRouter, Ollama or a supported local OpenAI-compatible server.
+Use **Assistant & reviewer** when you want a second model's advice about the
+current task, without asking Omni to learn a lesson. You can choose a hosted
+provider, an installed local model server, or a supported signed-in CLI.
 
 Open **Models** in the main app's top bar to link accounts, local servers or CLIs without opening a brain. The **Assistant** and **Action reviewer** tabs have separate app-wide model, context and output-budget settings. Each brain keeps its own activation, permissions and history.
 
@@ -104,10 +122,16 @@ Provider keys stay on the device, outside the brain and its exports. Requests ma
 
 ## API teachers
 
-Use **Teacher learning** to ask another model for material the brain can learn from. Supported providers are OpenAI, Claude, Gemini, OpenRouter and local Ollama.
+Use **Teacher learning** to ask another model for material the brain can learn
+from. The teacher picker lists hosted providers, local model servers and a
+custom compatible HTTPS API. Groq and CLI connections are available for
+assistant/reviewer advice, not as teachers. See the
+[teacher connection reference](api-teacher-model-discovery.md#connection-reference)
+for the provider list and which connections support model discovery.
 
 1. Choose the provider.
-2. For a hosted provider, enter your API key and choose **Store key**.
+2. For a configurable endpoint, enter its address. If the provider requires a
+   key, enter it and choose **Store key**.
 3. Enter a **Model** ID, use **Choose from provider models**, or select a maintained catalog entry.
 4. Write **Learning questions · one per line**.
 5. If available, select the generated media you want included in the lessons.
@@ -115,7 +139,11 @@ Use **Teacher learning** to ask another model for material the brain can learn f
 
 Model listings reflect the provider account or local inventory. A listed ID may still require different access or lack a requested output type. The manual field remains available. See [model discovery](api-teacher-model-discovery.md) and [model catalogs](model-catalog.md).
 
-Ollama teacher requests use the local server at `127.0.0.1:11434`, require no API key, and use an installed local model. Known cloud model entries are excluded from the local teacher choices. **Local GGUF teacher** uses a separately selected installed runtime and GGUF file; it creates attributable lessons for Omni rather than importing the GGUF as an Omni brain.
+Ollama uses an installed model on a local server (the default is
+`127.0.0.1:11434`) and needs no API key. Cloud model entries aren't local
+teachers. If you have a GGUF file instead of a running server, open **Training
+& Evolution → Learn with a local teacher**. This **Local GGUF teacher** uses
+the runtime and file you select; it supplies lessons, not an imported Omni brain.
 
 Use **Pause learning**, **Resume learning** and **Stop learning** to manage the job. If a provider request or learning update has an uncertain result, choose **Inspect uncertain questions**. The available review actions let you skip, recheck a received response, or permit another attempt. A retry can repeat provider billing or a learning update, so inspect the saved outcome first.
 
@@ -177,7 +205,7 @@ Image-category search needs a configured SearxNG-compatible provider. The RSS fa
 
 [Add-ons](plugins.md) can provide tools, panels, styling and training formats. **Make an integration** opens the authoring workflow. Review the package's permissions and activation controls. Trusted backend add-ons have broader access than sandboxed panels; their setup and behavior are covered in the add-on guide.
 
-The brain can also produce [saved HTML artifacts](html-artifacts.md) for interactive diagrams, small apps and other chat output. Tool requests from those artifacts use Studio's normal review controls.
+The brain can also produce [saved HTML artifacts](html-artifacts.md) for interactive diagrams, small apps and other chat output. A button or text field in an artifact can offer text for your next message. If you're already writing, **Add to chat draft** appends it without replacing your text. Review the draft and use the normal chat controls when you're ready; the artifact cannot send it for you. Tool requests use Studio's normal review controls.
 
 ## Hosting, agents and copied brains
 
@@ -213,7 +241,7 @@ The trusted renderer bridge is `window.omni`. Public types are in `src/shared/ty
 | `agent`, `agentForks` | Fork work, family policy, capacity and resume |
 | `evolution`, `substrate` | Improvement candidates and sparse-transfer job controls |
 | `remoteHosting`, `mobile` | Full-host connections and companion pairing |
-| `portable` | Portable Windows folder preparation and destination review |
+| `portable` | Portable app folder preparation and destination review |
 | `regionalExecution`, `nativeOperationAuto` | Advanced operation placement |
 | `trace` | Recorded operational activity |
 
@@ -415,10 +443,10 @@ and Ultra also accept their native strength and resistance values. Omitted
 strength/resistance values are retained. Shared scales, additional parallel
 contacts, arbitrary tensor files, executable code and topology changes are not
 operands of this interface. Patches
-are applied to the existing isolated candidate and evaluated without claiming
-gradient training occurred. A queued or completed proposal is not evidence of
-improvement or promotion. Current permission, resource and evaluation checks
-govern installation; the existing evolution rollback remains available.
+are applied directly to an isolated candidate, not by gradient training.
+Check the evaluation and promotion status before using the result: a queued
+or completed proposal need not be installed. Installation uses the current
+permission, resource and evaluation checks; Evolution provides rollback.
 Ultra's current native candidate evaluator requires the brain's supported CPU
 evaluation boundary. An active accelerator Ultra owner can be inspected, but
 the evaluator refuses a candidate rather than silently moving the live brain
@@ -534,18 +562,23 @@ Custom training formats use reviewed aliases, the import-free WASM ABI, or an ex
 `window.omni.portable` provides:
 
 ```ts
-create({ brainId, requestId, presentation })
+create({ brainId, requestId, presentation, updateVersion? })
 prepare({ requestId })
 status()
 reviewDestination()
 approveDestination({ reviewId, reviewSha256 })
 ```
 
-Creating a portable Windows workspace requires an unloaded ready brain, a compatible Windows application directory and a new destination folder. Its brain data and ordinary presentation settings stay folder-local. Credentials and host permissions remain device-owned.
+Creating a portable workspace requires a ready, unloaded brain, a compatible
+packaged app and a new destination folder. The runtime must match the
+destination OS and CPU architecture. The brain data and ordinary presentation
+settings stay in the workspace; credentials and host permissions stay on the original device.
+An approved portable workspace can use `updateVersion` to create a separate
+copy from a downloaded, verified update.
 
 On a destination, **Prepare saved files**, **Review destination** and **Approve this resource fit** prepare the saved data and its current allocation. Tool access is separate. Copied pending work remains inactive until the destination has the required authority.
 
-The storage reserve is a logical shared pool; it is not a padded 20 GB download. A Home `.omni` export is a brain archive, not a portable application folder. See [Windows portable workspaces](windows-portable-workspace.md).
+Reserved storage is shared capacity, not empty space added to the portable copy. A Home `.omni` export is a brain archive, not a portable application folder. See [portable workspaces by platform](portable-workspaces.md) and [Windows portable workspaces](windows-portable-workspace.md).
 
 ### Bundled program help
 

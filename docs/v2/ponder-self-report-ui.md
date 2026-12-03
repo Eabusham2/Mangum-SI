@@ -1,7 +1,8 @@
 # Optional Ponder publication and native-controls UI evidence
 
-October15, current source. This is a bounded source/component/synthetic Electron
-check, not a brain, learned capability, provider, hardware or package result.
+Studio can display text that a brain publishes during a voluntary Ponder
+action. This note describes that display and the synthetic Electron checks
+from October 15, 2026. The preview did not run a brain.
 
 ## Genuine publication path
 
@@ -13,11 +14,9 @@ identity, ordering, byte coverage and final checksum. Accepted partial text
 survives Stop/failure/detachment without an invented final hash or remainder.
 
 `PonderPresentationLedger` consumes only typed publication frames for a known
-same-turn Ponder action. The worker's32-hex action identity joins
-`ActionEvent.neuralActionId`; the host event UUID is separate. The initial
-renderer incorrectly joined those different identities; this was fixed and the
-affected cases now use distinct IDs. A `publishing` announcement without text
-is not displayed as prose or rejected as a false invalid-prefix error.
+same-turn Ponder action. The worker's 32-character hexadecimal action ID
+matches `ActionEvent.neuralActionId`, not the host event UUID. A
+`publishing` announcement without text is valid and adds no visible prose.
 
 `reconcilePonderPresentation` restores partial custody from saved action
 arguments and complete message reports. Longer accepted compatible prefixes
@@ -39,57 +38,40 @@ silent. Model-emitted prose is a self-report, not verified private thought.
 
 ## Focused source evidence
 
-- Native helper/protocol:5 new cases,1.20s; main normalization/controller:3 new
-  cases,6ms, recorded by the implementation lane. No model invocation.
-- Renderer:8 distinct new cases. The first4 passed34ms; after correcting the
-  real host/native ID join and saved partial custody,5 affected/new cases
-  passed9ms. The final announcement-only case passed2ms with the prior5 skipped.
-  Two later distinct custody/pacing cases passed8ms/6ms in scoped commands;
-  only the genuinely affected interruption case was repeated. Repeated checks
-  are not additional distinct coverage.
-- New native-operation Auto main/service/preload/fake-pipe checks:10/10 passed
-  in103ms total test time,1.15s command duration. No process/model started.
-- Auto component:2 new cases passed46ms; one additional acknowledged-Stop
-  status case passed2ms with the prior2 skipped.
-- The next internal operation API v2 adds a per-work-kind stage map and exact
-  cached frontier-layout range gate. Two new main cases plus the genuinely
-  affected5 earlier main cases and3 changed-label component cases passed in
-  the scoped10-case command (193ms tests,1.89s total). This does not establish
-  the new native cached consumer, which remains in flight. An exact TypeScript
-  map-typing diagnostic was fixed with an explicit exhaustive `satisfies` map.
+- Five native protocol cases and three main-process cases exercised the
+  publication and validation path without invoking a model.
+- Eight renderer cases covered the host/native ID distinction, empty
+  announcements, preserving accepted partial text, interruption and pacing.
+- The operation Auto host and component checks covered the stage map, cached
+  layout-range validation, and whether a late Prepare result could override
+  an acknowledged Stop. They did not run a device or measure cached decoding.
 
 ## Bounded native UI steps
 
-The existing Vite fixture server52944/5189 was reused. An isolated sandboxed
-Electron preview hosted the production controls with synthetic typed callbacks
-and zero neural/provider/calibration/training/host-effect operations. It was
-closed normally and its tracked process exited0.
+An isolated Electron preview hosted the production controls with synthetic
+callbacks. It did not invoke a model or provider, calibrate hardware, train a
+brain, or execute a host action.
 
 1. Review → Arm → waiting → Stop: healthy synthetic state transitions; enabling
    happens only on explicit click, not panel opening.
-2. Held Prepare → Stop → late result: exposed a real status bug where pending
-   text masked the acknowledged Stop. Fixed to show stopped while prior metadata
-   settles; only this affected path was retried. Late result did not restore
-   enable authority. `rejected-pending-stop.png` retains the original finding.
-3. Route pages16of17 then1of17: healthy Next removal at the final page. These are
+2. Held Prepare → Stop → late result: the control displayed the acknowledged
+   Stop while the earlier request settled. Its late result did not re-enable it.
+3. Route pagination: Next disappeared on the final page. These were
    synthetic records, not measured qualified hardware routes.
 4. Ponder prefix → readable display → second frame → Stop: UI showed a partial
    visible display while the complete synthetic delivery receipt already
    existed; Stop exposed all accepted text. Keyboard Return toggled the focused
    control. This does not prove model emission, live IPC or neural performance.
-5. Wide/light and360px-content/dark plus lower scroll: no observed overlap or
-   clipped text in these states. The fixture was corrected to use the actual
-   action-card body wrapper; no product layout redesign followed. The bottom
-   text and receipts remained reachable. No full theme/OS/WCAG audit is claimed.
+5. Wide light and 360-pixel dark layouts: the bottom text and receipts
+   remained reachable, with no observed overlap or clipped text in those
+   states. This was not a full theme, OS or accessibility audit.
 
-Accepted saved captures were reopened before acceptance:
+The historical preview recorded these captures:
 
 - `test-results/native-operation-ui-2026-10-15/01-wide-light.png`
 - `test-results/native-operation-ui-2026-10-15/02-compact-dark-controls.png`
 - `test-results/native-operation-ui-2026-10-15/03-compact-dark-ponder.png`
 - `test-results/native-operation-ui-2026-10-15/04-compact-dark-bottom.png`
 
-The later distinct host/native-ID join correction has focused source evidence;
-these screenshots prove unchanged component layout, not live brain-to-card
-delivery. Broader conversation/actual emission/platform/package acceptance stays
-open. No new brain, long training, GitHub CI or publication ran in this slice.
+The screenshots show component layout. They do not establish delivery from a
+running brain, use in a full conversation, or behavior in a packaged app.

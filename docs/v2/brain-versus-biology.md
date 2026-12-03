@@ -35,7 +35,7 @@ body, or lived experience of a biological brain.
 | User-facing term | Current software meaning | Important boundary |
 | --- | --- | --- |
 | Neuron | An indexed software unit with transient numeric state; the router uses `LIFPopulation` in `engine/omni_core/spiking.py`. | It is not a living cell and has no membrane, genes, organelles, or neurotransmitters. |
-| Synapse/parameter | A packed ternary sign plus discrete strength/resistance/timing state, with independently identified repeated contacts. See `docs/v2/weighted-substrate.md`, `docs/v2/weighted-memory.md`, and `engine/omni_core/sparse_router_state.py`. | `-1`, `0`, and `+1` are computational signs. They do not identify a biological receptor or transmitter. |
+| Synapse/parameter | Standard and Ultra weighted contacts have a sign, strength and resistance and may include repeated contacts. Basic uses grouped ternary values with shared scales; Mini uses packed LittleBit factors for projections. See the [model card](../MODEL_CARD.md#weight-representation-and-storage). | A software parameter need not represent one contact. Computational signs do not identify a biological receptor or transmitter. |
 | Spike | A thresholded LIF activity event used by the recurrent router. Exact captured spikes and contact transmissions are inspection evidence only when recorded at computation time. | A software spike is not an ion-driven action potential, and a nonzero connection is not proof that it fired. |
 | STDP/plasticity | Bounded eligibility/timing updates can change native sign, integer strength/resistance, or allocate an admitted repeated contact. | This adapts a digital rule inspired by experiments; it is not a complete model of biological synaptic plasticity. |
 | Working memory | Recent token and sensory activity, active vectors, paged workspace items, and recurrent liquid state in `engine/omni_core/brain.py`, `working_activity.py`, and `liquid.py`. | It has explicit machine capacities, paging and eviction; it is not a measured biological working-memory capacity. |
@@ -45,11 +45,11 @@ body, or lived experience of a biological brain.
 | Forgetting | Activity decay, interference, workspace eviction, stability/resistance, later learning and explicit deletion can change what remains active or saved. | Persistence is not guaranteed recall, and loss or change is not claimed to reproduce a particular human forgetting mechanism. |
 | Traceability | Studio can page exact recorded contacts, strengths, spikes, transmissions, actions, provenance and receipts. | Stored numbers do not reveal subjective experience, hidden intentions, a complete meaning map, or a guaranteed factual explanation. |
 
-The native sign plane uses two physical bits per logical ternary sign, but a
-complete contact and brain require strength/resistance bytes, repeated-contact
-endpoints, timing/control state, indexes, caches, activity, storage and runtime
-overhead. Neither this note nor the product assigns the biological brain an
-equivalent bit capacity.
+A two-bit sign in a Standard or Ultra weighted contact is only one part of
+its storage. Strength, resistance and any repeated-contact endpoints occupy
+space too. Basic and Mini have different encodings; no tier's packed weight
+size includes all activity, caches, indexes or runtime overhead. None of these
+figures estimates a biological brain's bit capacity.
 
 ## Primary biological evidence used for the comparison
 
@@ -91,8 +91,7 @@ OmniCortex:
 The current implementation can accurately say that it is:
 
 - brain-inspired and natively adaptive;
-- learned through packed ternary contacts with integer strength and repeated
-  connection state;
+- able to learn through the connections supported by its selected architecture;
 - equipped with LIF-style recurrent activity, timing-sensitive plasticity,
   working/liquid state, distributed assemblies and multimodal pathways;
 - designed as one interconnected software brain with overlapping regions;

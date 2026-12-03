@@ -116,10 +116,10 @@ selected file or other saved user data.
 [`architecture/omnicortex-ground-up-v1.json`](../../architecture/omnicortex-ground-up-v1.json)
 records versioned baseline assumptions. The table below preserves the
 historical fixed-profile calculations; it is not a current new-build parameter
-count, width limit, or maximum brain size. Basic retains resource-derived
-sizing; Standard and Ultra use a versioned initial-learning-material seed
-estimate, with RCC admission checked independently. These labels
-describe the baseline profile file, not separate intelligence levels or the
+count, width limit, or maximum brain size. Fresh Basic, Standard and Ultra
+use the initial-learning-material seed estimate; a new Mini starts with a
+fixed cortex and its selected factor preset. RCC checks whether each fits.
+The table's labels describe the baseline profile file, not intelligence levels or the
 current Auto RAM/context policy. Current preflight seals the selected shape
 and its exact inventory in the native descriptor.
 
@@ -130,13 +130,14 @@ and its exact inventory in the native descriptor.
 | GPU | 65,536 | 16,384 | 4,097,377 | 2,457,311 |
 | Workstation | 131,072 | 32,768 | 9,908,193 | 5,615,583 |
 
-New-build counts depend on the RAM/storage allocation, admitted width/depth,
-working-memory population, and scratch/reserve requirements. The native
-global-workspace latents are learned parameters too. Read the selected
-preflight descriptor and saved Runtime Card for the actual instance, not the
-historical table. The resource planner recalculates and separately reports:
+New-build counts come from the selected neural shape, including the learned
+global-workspace latents. RAM, storage, scratch and reserves are fit checks,
+not a measurement of learned knowledge. Read the preflight descriptor and
+saved Runtime Card for the actual instance. The resource planner separately
+reports:
 
-- the descriptor's packed sign bytes and separate strength/plasticity state;
+- the selected format's packed weight data and any separate scales or
+  strength/plasticity state;
 - descriptor-dependent nonweight controls, activity and transient training bytes;
 - bounded packed-update scratch and checkpoint headroom;
 - resident context, runtime overhead, cold-memory paging, scratch, reserves,

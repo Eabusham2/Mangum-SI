@@ -6,7 +6,7 @@ saved archive, including private saved history and state, plus ordinary appearan
 and tool preferences. It does not copy the installation's credential stores,
 browser session storage, device authority, or an empty storage reservation.
 
-Choose a new folder on a writable filesystem. The runtime must match the
+Choose **Create portable folder** and pick a new folder on a writable filesystem. The runtime must match the
 operating system and CPU architecture where it will run.
 
 | Platform | Application source | Open the copied workspace |
@@ -24,9 +24,10 @@ runtime requirements still apply; this feature does not bypass Gatekeeper
 or Linux's Electron sandbox requirements.
 
 On first launch, choose **Prepare saved files**, then **Review destination**.
-Preparation preserves the original brain identity and leaves copied execution
-grants dormant. After approving a current resource plan, load the brain when
-you are ready. After quitting Omni, move the whole folder together: a new
+Check the RAM, storage and context shown for this device. If they fit, choose
+**Approve this resource fit** and load the brain when you're ready. Preparation
+preserves the original brain identity and leaves copied tool access inactive.
+After quitting Omni, move the whole folder together: a new
 location requires fresh device review, but does not overwrite newer saved
 work with the original archive. Reconfigure device credentials separately.
 
@@ -50,7 +51,7 @@ matching authority.
 To install the verified download automatically in a new folder, save and
 unload the brain you want to take with you. In **Brain Library → Portable
 workspace → Create a portable copy**, select that brain and choose **Create
-with verified update**. Select a new folder outside the existing workspace.
+with verified [version] update**. Select a new folder outside the existing workspace.
 Studio extracts and checks the update, then publishes a new sealed workspace
 containing the selected saved brain. It does not move any other brains or change
 the original runtime or data. Review the new destination before loading.
@@ -61,7 +62,6 @@ extraction to a separate writable local folder, then **Create portable folder**
 with the extracted app. Do not overwrite the old workspace or extract the
 package into it.
 
-The packaged ZIP and tarball smoke checks verify the native applications'
-compiled portable protocol, package commit and ASAR digest. Those checks do
-not prove signed-bundle launch, portable brain inference, or device resource
-admission. The host tests use small inert archives and executable headers.
+An application update and a brain backup serve different purposes. Keep a
+separate private backup if you need to recover your saved work after losing the
+drive. See [Backups and exports](USER_GUIDE.md#backups-and-exports).

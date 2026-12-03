@@ -44,6 +44,12 @@ npm run dev
 
 Use a Python runtime and PyTorch distribution compatible with the target machine. The [release procedure](RELEASE.md) describes the platform dependency locks used for packaged workers.
 
+### Google Workspace sign-in for a custom build
+
+If you want the shared Google Workspace sign-in in a build you distribute, register a desktop OAuth client and configure the Workspace services using [Google's setup guide](https://developers.google.com/workspace/guides/configure-mcp-servers). The requested scopes are declared in `src/main/googleWorkspaceMcp.ts`. For the main-process build, set `MAIN_VITE_OMNI_GOOGLE_WORKSPACE_CLIENT_ID` and, if the registered desktop client requires it, `MAIN_VITE_OMNI_GOOGLE_WORKSPACE_CLIENT_SECRET`.
+
+When running locally, the main process also accepts `OMNI_GOOGLE_WORKSPACE_CLIENT_ID` and `OMNI_GOOGLE_WORKSPACE_CLIENT_SECRET`; each overrides its build-time counterpart. A desktop client is distributed with the app: don't supply a confidential web-app secret or commit credentials or user tokens. People using your packaged app sign in through [Connected apps](v2/mcp.md#connect-google-workspace), not through environment variables.
+
 ## Repository layout
 
 | Directory | Purpose |

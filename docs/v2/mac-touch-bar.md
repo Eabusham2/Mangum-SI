@@ -54,8 +54,6 @@ ownership.
 - After the final App integration, one new focused race/readiness case passed;
   renderer TypeScript and scoped whitespace checks also passed.
 
-No physical Touch Bar was available for this implementation lane, so button
-appearance, actual hardware presses, accessibility behavior on Touch Bar
-hardware, packaged macOS behavior, and cross-version Electron/macOS acceptance
-remain unverified. These focused checks are not CI, signing, notarization,
-packaging, or release evidence.
+These checks did not use a physical Touch Bar. They do not verify how the
+buttons look, respond to presses, or work with accessibility settings on the
+hardware, nor do they qualify a packaged app across Electron/macOS versions.

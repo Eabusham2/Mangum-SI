@@ -721,7 +721,7 @@
       "defaultGrant": "off",
       "actions": {
         "propose": {
-          "input": { "objective": "string", "candidateKind": "source|neural|data|substrate|architecture?", "addExperts": "number?", "architectureChange": "object?", "geometryHoldouts": "object?", "recursive": "boolean?", "parentCandidateId": "string?", "provenance": "object?", "tests": "string[]? (source only)", "sourceEdits": "object[]? (source only)", "texts": "string[]?", "sourceIds": "string[]?", "latentReplay": "boolean?", "nap": "boolean?", "practice": "boolean?", "epochs": "number?", "learningRate": "number?", "objectives": "string[]?" },
+          "input": { "objective": "string", "candidateKind": "source|neural|data|substrate|architecture?", "addExperts": "number?", "architectureChange": "object?", "geometryHoldouts": "object?", "recursive": "boolean?", "parentCandidateId": "string?", "provenance": "object?", "tests": "string[]?", "sourceEdits": "object[]?", "texts": "string[]?", "sourceIds": "string[]?", "latentReplay": "boolean?", "nap": "boolean?", "practice": "boolean?", "epochs": "number?", "learningRate": "number?", "objectives": "string[]?" },
           "output": { "format": "omni-native-candidate-tool-job? (native only)", "id": "string? (native job ID)", "state": "string? (native job state)", "runId": "string? (assigned by evaluator)", "candidateId": "string? (assigned by evaluator)", "worktree": "string? (source only)", "diff": "string? (source only)", "checks": "array? (source only)" }
         },
         "native-status": {

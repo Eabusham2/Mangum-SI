@@ -44,7 +44,7 @@ release acceptance.
 - Neural worker health now requires the bundled CPU packed library and reports
   actual CPU/Metal backend availability; it does not claim a CUDA kernel exists.
 - Native linear and convolution dispatch now consumes these kernels, including
-  weighted repeated contacts. The weighted-substrate lane's 96 affected tests
+  weighted repeated contacts. The 96 weighted-substrate tests
   include forward/backward with expanded-weight helpers patched to fail.
 - A small real native chat fixture passed: normal talk streams during its first
   decode, calls generation once, and does not privately rescore/redecode. This

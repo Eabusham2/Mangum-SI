@@ -1,10 +1,9 @@
 # MCP server-owned durable tasks
 
-This is the source-lane contract and focused evidence. The compact task panel
-and chat receipt view are mounted in the existing Electron interface. Native
-interactive acceptance and final coordinated compiler verification are separately
-recorded by the parent lane; this file alone does not establish complete
-MCP/provider/platform support.
+The task panel and chat receipts show the state reported by the MCP server.
+This reference describes the negotiated task protocol, how Studio tracks its
+results, and which behaviors the host fixtures cover. Those fixtures do not
+establish compatibility with every server or desktop platform.
 
 ## Dated protocol, not a blended draft
 

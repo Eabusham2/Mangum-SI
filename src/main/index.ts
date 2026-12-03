@@ -109,7 +109,7 @@ import { webImagePermissionRevision } from "./webImageReferences";
 import { declaredWebImageCapabilityPack } from "./webImageCapabilityPack";
 import { FileToolService } from "./fileToolService";
 import { declaredFileCapabilityPack } from "./fileCapabilityPack";
-import { declaredWeightSpaceCapabilityPack } from "./weightSpaceCapabilityPack";
+import { declaredWeightSpaceCapabilityPack, weightLessonFormat } from "./weightSpaceCapabilityPack";
 import { TaskContinuationAttachments } from "./taskContinuationAttachments";
 import { InheritedTaskFiles } from "./inheritedTaskFiles";
 import { executeAssembly } from "./assemblyRuntime";
@@ -2521,7 +2521,8 @@ async function bootstrap(): Promise<void> {
       const artifactTeaching = await service.teachSupplementaryCapabilities(brainId, declaredHtmlArtifactCapabilityPack(), signal);
       await service.teachSupplementaryCapabilities(brainId, declaredWebImageCapabilityPack(), signal);
       await service.teachSupplementaryCapabilities(brainId, declaredFileCapabilityPack(), signal);
-      await service.teachSupplementaryCapabilities(brainId, declaredWeightSpaceCapabilityPack(), signal);
+      const format = (await repository.get(brainId, false)).config.nativeArchitecture?.formatVersion;
+      await service.teachSupplementaryCapabilities(brainId, declaredWeightSpaceCapabilityPack(weightLessonFormat(format)), signal);
       await service.teachSupplementaryCapabilities(brainId, declaredUserProfileCapabilityPack(), signal);
       await service.teachSupplementaryCapabilities(brainId, declaredLinkedVaultCapabilityPack(), signal);
       await service.teachSupplementaryCapabilities(brainId, declaredLocationCapabilityPack(), signal);

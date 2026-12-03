@@ -21,12 +21,17 @@ modalities. Image, audio and video learning contribute to the saved brain's own
 regions and their shared idea space. Several learned regions can be active
 together; a region that is quiet for one input can become active for another.
 
-The neural substrate retains learned neurons, assemblies and connections.
-Native connections have discrete signs, individual strength and plasticity
-state. Parameters, neurons, assemblies and connections describe related but
-different parts of this representation. A single parameter is not necessarily
-one word, one complete idea or one visible brain-map point. The Brain map shows
-recorded structure and activity at the selected view scale.
+How connections are stored depends on the architecture. Mini represents its
+projection weights with packed LittleBit factors and scales. Basic stores
+ternary values (−1, 0 or +1) with a shared scale per group. Neither format
+stores a separate strength or resistance for each contact. Standard and Ultra
+weighted connections do record those fields: strength affects the contribution
+of a connection, while resistance influences how readily learning changes it.
+
+Parameters, neurons, assemblies and connections are different things. A single
+parameter is not one word, one complete idea or necessarily one visible
+brain-map point. The Brain map shows the structure or activity recorded by the
+selected view.
 
 Human senses, memory and movement are useful analogies for these relationships.
 Omni's components are software and learned numerical structures; the analogy
@@ -47,7 +52,7 @@ OmniCortex has learned routes for the following action kinds:
 | `imagine` | Use the brain's own image, audio or video generation regions. |
 | `learn` | Work with selected learning material and the ordinary learning pipeline. |
 | `tool` | Request a specific available operation from Studio or a connected service. |
-| `agent` | Delegate work to an admitted saved fork of this brain. |
+| `agent` | Delegate work to a saved fork of this brain or a configured helper-model agent. |
 | `evolve` | Request supported improvement work, subject to its access and promotion controls. |
 | `stop` | End the current activity through its supported stopping path. |
 
@@ -90,10 +95,13 @@ Voice calls offer native and platform routes. Native input brings raw audio
 into this brain's sensory and language activity. Platform input supplies a
 speech-recognition transcript. Native output produces a waveform through this
 brain; platform output reads its text using text-to-speech. The selected route
-and its current availability determine what is being used. In Auto, input uses
-the platform route; output uses native speech above 200 billion accounted neural
-parameters and platform speech through that threshold. Parameter count alone
-does not establish understandable speech.
+and its current availability determine what is being used. At the start of a
+desktop call, Automatic input uses raw audio only if the brain supports it,
+has more than 200 billion measured parameters and averaged at least 200
+generated tokens per second in the last 30 minutes. Otherwise it selects
+platform recognition. Automatic output selects the brain's voice above 200
+billion measured parameters and platform speech at or below that size. Size
+alone does not establish understandable speech.
 
 ## Current context and lasting learning
 
@@ -185,8 +193,11 @@ share the family's maximum simultaneous agents and resource allocation. Each
 child starts from a saved fork, has its own continuing state and returns its
 results. Completed children are not automatically merged into the main brain.
 Best Work is inherited unless the enabled override permits a per-task choice.
-An allocation hold can pause the family until settings or resources allow it
-to continue.
+A helper-model agent instead sends its delegated conversation to the selected
+local model, CLI or API. It can return messages and request permissioned tools;
+its weights are not merged into the parent. Both kinds of agent count toward
+the simultaneous-agent limit. An allocation hold can pause work until settings
+or resources allow it to continue.
 
 A server-hosted brain uses that server's memory, storage, files, tools and
 device permissions. The desktop is its client; local and server RAM are not

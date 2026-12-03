@@ -1,5 +1,16 @@
 # Studio settings
 
+## Desktop updates
+
+Open **Updates** in the desktop title bar to see the installed version and
+choose **Check for updates**. **Check for updates automatically** only checks:
+Studio waits for you to download or install anything. When a release is
+available for your installation, choose **Download update** and then the action
+shown for the verified download. **Install update** can restart Studio or open
+the system installer. If you're running a portable copy, see
+[Update a portable workspace](portable-workspaces.md#update-a-portable-workspace)
+for the in-place and separate-folder options.
+
 ## Acceleration
 
 In **Appearance → Performance**, **Acceleration** is an installation-wide
@@ -69,11 +80,16 @@ change settings, or click buttons inside a setup form.
 ## What it can configure
 
 The installed settings catalog includes interface preferences, the current
-brain’s editable configuration and RCC allocation, online learning, Active
-mode, Auto-load, agent limits, voice, question timeouts, tool policies, approval
+brain’s editable configuration and RCC allocation, Active mode, Auto-load,
+agent limits, voice, question timeouts, tool policies, approval
 timeouts, personalization, linked-vault switches, DMA, recording preferences,
 helper models, background residency, plugins, connection settings and the
 Advanced execution controls.
+
+Ordinary chat learning stays on for saved brains across all four architectures.
+Turning off **Active mode** stops idle activity; it does not disable learning
+from a conversation. The compatibility operation `brain.online-learning`
+cannot turn chat learning off for a saved brain.
 
 Plugins can be inspected, edited, enabled, disabled, version-selected and
 configured for the current brain or installation. The review includes source,

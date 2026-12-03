@@ -29,7 +29,9 @@ source access; a path mentioned in a message alone does not.
 You can also request learning in Conversation. The brain uses its available
 learning tools and permissions. **Learn** is deliberate source learning;
 **Attach** supplies material for the current task without starting a training
-job merely by selecting it.
+job merely by selecting it. For a single short fact, use [**Teach** or
+`/teach`](USER_GUIDE.md#teach-a-short-fact) to put it into current context and
+run ordinary weight learning without asking for a reply.
 
 ## Follow a saved task
 
@@ -43,6 +45,7 @@ rejected records, processed bytes and the scope used by the task.
 | Running | Source or learning work is active; the phase names the operation. |
 | Waiting | Read the task's question, approval or other dependency. |
 | Paused | Work has stopped at a supported boundary and can be resumed. |
+| Stopped | You confirmed **Stop task**. Its committed learning and saved position remain; choose **Resume** to continue. |
 | Failed | Read the source or task error before resuming. |
 | Complete | The selected work has settled; inspect coverage for rejections. |
 | **Pause** | Request a pause while preserving completed learning. |
@@ -95,10 +98,12 @@ Use **Only these sites** as well if those should be the only permitted domains.
 Keep **Respect robots.txt** enabled unless you have a reason and permission to
 use another access policy.
 
-A crawl saves visited pages and the remaining link frontier. It resumes that
-work instead of starting at the first page. A source marked **quarantined, no
-new learning** was collected for review without source learning from that task.
-Quarantine can be requested through Conversation.
+A crawl saves visited pages and the links still to visit. **Resume** continues
+from that list. A web URL submitted with **Learn** is a learning source. If you
+want to collect pages without teaching from them, ask in Conversation, for
+example: “Collect these URLs in quarantine without learning from them.” Check
+**Source coverage and saved scope** for **quarantined, no new learning**.
+Quarantine does not undo earlier learning.
 
 ## Check selected facts
 
@@ -109,12 +114,17 @@ conflicts.”
 
 The task retains collected evidence and findings. Open it under **Training &
 Evolution → Tasks** to review them. A finding can be **supported**,
-**contradicted**, **mixed** or **undetermined**. These are the brain's assessments
-of the cited evidence. Inspect the sources before relying on a conclusion.
+**contradicted**, **mixed** or **undetermined**. Expand **model proposal** to
+read the assessment and inspect its cited evidence. To record a different
+assessment, open **Add your review**, choose a conclusion, select the evidence
+and enter an explanation. **Undetermined** is available even when no evidence
+settles the claim.
 
-Conflicting evidence remains available. A proposed correction is separate from
-a learned correction: choose **Learn correction** after reviewing it to create
-an ordinary learning task. An unresolved claim remains unresolved.
+**Save review** records your assessment alongside the model's; it doesn't teach
+a correction. To teach one, enter it in **Correction to learn** when saving
+your review, or use a correction in an existing finding. Expand the finding
+and choose **Learn correction**. **Correction queued** means a separate
+learning task was created; open it under **Tasks** to follow its progress.
 
 Fact-checking and learning use their own tool permissions. Giving a source or
 answering a question does not override those permissions.

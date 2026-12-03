@@ -69,5 +69,5 @@ is not erased or replayed merely because Stop arrived afterward.
 
 These are scoped source/fake-host results, not actual model loading, training,
 native candidate evaluation, successful learned self-improvement, or packaged
-acceptance. The expressly deferred new-brain/merged-resume proof remains
-deferred. Full R243 integration and release qualification remain open.
+acceptance. They do not cover a new brain, resumption after a merge,
+or end-to-end integration.

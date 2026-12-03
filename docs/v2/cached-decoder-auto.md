@@ -182,9 +182,9 @@ run above. No missing result was silently inferred successful.
 
 ## Still open
 
-Actual same-brain cached neural/device performance and retention proof is
-unverified under the user's current deferral. Exact-cache cross-device equality
-can reject candidates. General reusable retained-KV placement, all-region and
+These checks do not establish cached performance or retention on a running
+brain. Exact-cache cross-device equality can reject candidates. General
+reusable retained-KV placement, all-region and
 connected execution, regional training, VRAM-backed context, whole-brain/media
 measured Auto and platform qualification remain distinct R1 work. This one-shot
 consumer must not be presented as their completion or as an automatic speedup.

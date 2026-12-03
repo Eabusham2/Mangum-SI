@@ -6,7 +6,7 @@ Omni AGI Studio lets you keep a list of model IDs for optional API teachers, ass
 
 1. Open the teacher, assistant, or reviewer settings.
 2. Select the provider and configure its connection.
-3. Choose **Choose from provider models** to request its available list, or open **Saved model catalog**.
+3. Open **Choose from provider models** if the connection returned a live list, or open **Saved model catalog**.
 4. Search the list and choose an ID.
 
 You can also enter an exact model ID manually. Choosing an ID fills the model field; sending a request or starting a learning job is a separate action.
@@ -19,7 +19,11 @@ Open **Maintain saved IDs** to add an ID and optional label, edit an entry, or r
 
 Successful complete provider discovery can retain IDs and their source information. Saved entries show when and where they were observed. They remain available even if a subsequent provider list omits them.
 
-Each catalog belongs to its provider and endpoint. Assistant and reviewer catalogs also belong to their brain and channel. For local servers, use the same address and path as the model connection.
+Each catalog belongs to its provider and, for configurable servers, the exact
+endpoint. IDs saved under the top-bar **Models** connection are app-wide, with
+separate lists for the assistant and reviewer. A brain's own advice catalog
+stays with that brain and channel. The teacher catalog is separate from both.
+Saving an ID does not turn on a teacher, assistant or reviewer for a brain.
 
 ## Import and export a catalog
 

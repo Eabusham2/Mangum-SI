@@ -10,15 +10,30 @@ tool documentation plus your chosen sources. Text, images, audio and video teach
 regions of the same brain. The amount of material processed is separate from
 how well a brain can use it.
 
+The built-in lessons pair requests with examples of the right tool, action,
+and inputs. For example, asking for an agent's findings uses its existing
+handle; it doesn't start another agent. A lesson about restoring data or
+proposing a weight edit doesn't perform that action or grant access. During
+chat, the brain must use the tools actually available to it and the IDs returned
+for your task. Tools from your connected servers are discovered separately:
+your private accounts, files, and credentials are not in the built-in lessons.
+
 ## Choose how to provide material
 
 | Your goal | Use |
 | --- | --- |
 | Give the current task a document, image, recording or folder | **Attach** in Conversation. |
+| Teach one short fact without asking for a reply | **Teach** in Conversation, or send `/teach` followed by the fact. |
 | Deliberately teach selected material | **Learn** in Conversation or **Training & Evolution**. |
 | Give a new brain a starting set of material | **Initial learning** during Build. |
 | Learn from generated lessons | An API teacher or **Learn with a local teacher**. |
+| Check a claim before teaching a correction | Ask for a [fact check](v2/learning.md#check-selected-facts) in Conversation; review the finding before choosing **Learn correction**. |
+| Have a brain practice and evaluate changes to what it already knows | Use [Nap](v2/USER_GUIDE.md#nap) with separate practice and final evaluation data. |
 | Combine complete native brains | **Merge** on Home; see [merging](v2/full-merge.md). |
+
+**Teach** adds a fact to the loaded brain's current context and runs ordinary
+weight learning. The entire fact must fit the remaining context and the
+500-character limit. Use **Learn** for longer text or a collection of sources.
 
 Attaching saves selected files for a task without starting a training job.
 Reading those attachments can still become ordinary experience. Source-learning
@@ -97,8 +112,9 @@ initial learning.
 
 Follow the downloading, checking and unpacking status on the selected card.
 **Ready** means the files have been prepared and added to the pending source
-list; it does not mean the brain has learned them. Learning starts with
-**Create**. Use **Cancel preparation** to stop the current operation. Completed
+list; it does not mean the brain has learned them. Choose **Create** during
+Build, or **Learn** in Training & Evolution, to start learning. Use **Cancel
+preparation** to stop the current download or unpacking operation. Completed
 selections stay available, while a failed or cancelled selection can be retried.
 
 For ZIP and Zstandard selections, allow room for both the compressed download
@@ -204,7 +220,7 @@ external process.
 Working context keeps current activity available while learning updates neural
 state over time. Timing, novelty, reuse, prediction error, interference and
 stability affect what strengthens or fades. These mechanisms can overlap and
-recur; they are not a fixed pipeline, and there is no manual consolidation step.
+recur; ordinary learning does not require you to run Nap or start a separate task.
 
 At a technical level, fast temporal and episodic synapses record immediate
 relationships, while replay can carry selected activity into slower learned-weight
@@ -216,17 +232,37 @@ into the current context. Ordinary human input, completed tool experience and
 corrections can contribute to learning. Be specific when correcting a mistake:
 include the corrected information and useful supporting material.
 
+### What Basic learns during a reply
+
+Ordinary chat learning is on for saved brains; there is no switch to enable it.
+Basic has an additional, temporary update. For example, if you type `ABAB`,
+Basic can use the byte pairs `AB`, `BA` and `AB` in that accepted message to
+adjust predictions for this reply. Earlier messages and the brain's guesses
+are not targets for this update. The temporary weights are discarded when the
+reply ends. A supported pause can save them to resume that exact reply.
+
+Separately, accepted text can update Basic's saved fast-weight memory. Replay
+of eligible saved chat can also update shared fast weights and small low-rank
+adapters that change what the brain attends to. Those updates can affect later
+replies. Importance estimates help protect established fast weights during
+later learning; they do not add strength fields to Basic's packed ternary
+connections or guarantee recall. Other architectures keep their own learning
+paths. None of this requires [Nap](v2/USER_GUIDE.md#nap): Nap recycles only
+its own temporary experts after transferring their learning.
+
 ## Teach with another model
 
 An external teacher generates lesson material for Omni to learn. It does not
 replace the brain's native state.
 
-Hosted teachers use your own provider key. Supported providers include OpenAI,
-Anthropic, Gemini and OpenRouter. Local Ollama uses an already running local
-server and installed model. Select a model explicitly; discovery lists may
-include models your account or chosen operation cannot use. See
-[teacher connections](v2/INTEGRATIONS.md) and
-[model selection](v2/api-teacher-model-discovery.md).
+In **Tools & permissions → Connected apps & learning → Teacher learning**,
+choose a hosted provider, a supported local model server, or a custom compatible
+HTTPS endpoint. Start the server yourself for a local connection; enter a key
+when the provider requires one. Pick a model or enter its ID. A listed model
+may not support the kind of lesson you want. Groq and signed-in CLI connections
+are for the assistant or action reviewer, not teacher jobs. See
+[teacher setup](v2/INTEGRATIONS.md#api-teachers) and the
+[teacher provider and model list](v2/api-teacher-model-discovery.md).
 
 For a local GGUF, open **Learn with a local teacher**, select a supported
 installed runtime and model, review the resource plan, and enter lesson prompts.

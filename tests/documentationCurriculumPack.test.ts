@@ -34,7 +34,7 @@ describe("versioned ordinary documentation curriculum", () => {
     const pack = declaredDocumentationCurriculumPack();
     expect(pack).toMatchObject({
       format: "omni-ordinary-document-curriculum",
-      version: 48,
+      version: 50,
       id: "omni-v2-user-documentation-35",
       ordinaryNeuralLearning: true,
       hiddenPrompt: false,
@@ -57,7 +57,7 @@ describe("versioned ordinary documentation curriculum", () => {
       "api-teacher-model-discovery",
       "adobe-connected-apps",
       "administrator-access",
-      "model-catalog", "brain-abilities", "training", "learning", "navigation", "skill-learning", "user-profile", "agent-forks", "agent-model-connections", "remote-hosting", "google-cloud-tpu", "integrated-accelerators", "calendars", "everyday-utilities", "mobile-companions", "trusted-backend-addons", "full-app-plugins", "cooperative-projection", "mcp", "event-triggers"
+      "model-catalog", "brain-abilities", "training", "learning", "navigation", "portable-workspaces", "skill-learning", "user-profile", "agent-forks", "agent-model-connections", "remote-hosting", "google-cloud-tpu", "integrated-accelerators", "calendars", "everyday-utilities", "mobile-companions", "trusted-backend-addons", "full-app-plugins", "cooperative-projection", "mcp", "event-triggers"
     ]);
     for (const record of pack.records) {
       expect(record.contentSha256).toBe(sha256(record.content));

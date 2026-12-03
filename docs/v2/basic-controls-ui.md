@@ -7,7 +7,7 @@ October 13 source and native Electron checks of the existing production
 `PluginThemeHost`, and `PluginThemeChooser` components. The isolated fixture
 supplies labeled synthetic events/catalog data. It does not create, load, train,
 quiz or replace a brain, call a provider, execute a tool, or access private files.
-The user's new-brain merged-resume deferral remains in force.
+These checks do not cover resuming a newly merged brain.
 
 ## Implemented contract
 

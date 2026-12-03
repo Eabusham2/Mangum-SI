@@ -22,10 +22,9 @@ limits, not limits on model replies or an assertion that an unread tail was read
 
 ## Internal file-service contract
 
-Internal source contract and focused evidence, October 15, 2026. This implements
-the file-tool portion of R053/R163, including the request to “search tool for file
-or read file all or segment or use imported file in cmd terminal.” It is not a
-model-training, native-learning, packaged-platform, UI, or performance result.
+The file service searches directories and file contents, reads complete files
+in pages or returns selected byte ranges, and can prepare a task attachment
+for a separate command. Preparing the file does not run the command.
 
 ## Source and integration seams
 
@@ -39,10 +38,9 @@ permissioned dispatch path. The service never starts or loads a neural worker.
 The main composition supplies the existing current-task attachment reader,
 current attachment policy, exact continued-task source validation, physical
 resource admission, brain workspace root, and disk reserve checks. These are
-trusted callbacks, not renderer arguments. Runtime installation, lifecycle
-retirement, and snapshot/adopt/full-merge/recovery composition are coordinated
-by the root lane; the focused tests below exercise the service and closure
-helpers directly, not the assembled Electron application.
+trusted callbacks, not renderer arguments. The focused tests below exercise
+the service and its snapshot, copy, merge and recovery helpers directly, not
+the assembled Electron application.
 
 ## Read and search actions
 

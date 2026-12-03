@@ -7,6 +7,26 @@ You choose which brains can use it and what each tool may do.
 Open a brain's **Tools & permissions** page, then find **Connected apps & learning
 → Connected apps**. Account credentials stay on the device running the connection.
 
+## Connector library
+
+Open **Personalization → MCP Library** on the desktop to browse connectors even
+without a brain open. **Browse MCP Library** under **Add an app or integration**
+opens the same app-wide library. **Recommended** searches curated listings;
+choose **Show all** to search the full indexed catalog. Filter by category or
+open a listing to review its source, endpoint and setup instructions.
+
+If you know the task but not the service name, enter a description and choose
+**Find with helper model**. This optional search sends your query and shortlisted
+public catalog entries to the global helper model selected in **Models**. It
+does not share your profile, sign in to the connector or install anything.
+Ordinary catalog search does not need a helper model.
+
+For an eligible HTTPS listing, **Add app-wide** asks you to confirm the
+endpoint. The saved connection starts disconnected and disabled. Open
+**Connected apps** to enable it, sign in if needed, refresh its tools and review
+which brains may use them. Package-only listings have no install button:
+follow the provider's setup instructions if you choose to use one.
+
 ## Add a connection
 
 1. Open **Add an app or integration**.
@@ -57,19 +77,11 @@ sign out the others. This is separate from previously added Gmail or Calendar
 connections. What the brain can do depends on the tools Google actually exposes,
 your consent, and any administrator policy.
 
-If the app reports that Google sign-in is not configured, the build needs a
-Google OAuth client before the button can open sign-in. Release maintainers must
-configure an authorized **Desktop app** client marked **Use this client for an
-AI-powered agent**, enable the six Workspace APIs and MCP services, and complete
-the consent, security, and verification requirements for the scopes in
-`src/main/googleWorkspaceMcp.ts`. Use the [Google Workspace MCP setup
-guide](https://developers.google.com/workspace/guides/configure-mcp-servers).
-Supply the registered desktop client to the main-process build via
-`MAIN_VITE_OMNI_GOOGLE_WORKSPACE_CLIENT_ID` and, if required for that desktop
-client, `MAIN_VITE_OMNI_GOOGLE_WORKSPACE_CLIENT_SECRET`. The native client
-configuration is not a confidential web-app secret. For local testing the main
-process can instead use `OMNI_GOOGLE_WORKSPACE_CLIENT_ID` and
-`OMNI_GOOGLE_WORKSPACE_CLIENT_SECRET`. Do not commit OAuth keys or user tokens.
+If Studio reports that Google sign-in is not configured, the installed build
+does not have the Google OAuth client it needs. Changing tool permissions will
+not fix that message. Use a build configured for Workspace, or follow the
+[custom-build setup](../DEVELOPMENT.md#google-workspace-sign-in-for-a-custom-build)
+if you maintain your own.
 
 ### Remote services
 
