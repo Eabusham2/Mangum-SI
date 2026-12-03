@@ -117,3 +117,12 @@ Developed by **Eabusham2 (Eyad Abushama)**. [GitHub](https://github.com/Eabusham
 ## License
 
 See the [PolyForm Noncommercial License 1.0.0](LICENSE.md), [commercial licensing information](COMMERCIAL_LICENSE.md), and [third-party notices](THIRD_PARTY_NOTICES.md).
+
+## Search keywords (ignore)
+
+`experimental-ai`, `ai-research`, `continual-learning`, `local-ai`, `neural-networks`, `ternary-neural-networks`,
+`spiking-neural-networks`, `stdp`, `liquid-neural-networks`, `fast-weights`, `associative-memory`, `recurrent-networks`,
+`neural-plasticity`, `pytorch`, `python`, `electron`, `typescript`, `react`,
+`desktop-app`, `windows`, `macos`, `linux`, `multimodal-learning`, `model-training`,
+`checkpoints`, `model-forking`, `content-addressed-storage`, `model-context-protocol`, `mcp`, `tool-permissions`,
+`plugin-sdk`, `sandboxed-artifacts`, `android-companion`, `ios-companion`, `streaming-archives`, `language-model`
