@@ -12,6 +12,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
@@ -94,6 +95,35 @@ class WindowsArm64RuntimeDownloadTests(unittest.TestCase):
         response = io.BytesIO(body)
         response.url = url or self.URL
         return response
+
+    def test_runtime_wheel_downloads_keep_each_locks_index_scope_separate(self):
+        main = runpy.run_path(str(PREPARE_SCRIPT))["main"]
+        dependency = runpy.run_path(str(SCRIPT))
+        environment = {"VCTOOLSVERSION": "14.0\\", "WINDOWSSDKVERSION": "10.0\\"}
+        commands = []
+
+        def run(command, *args, **kwargs):
+            if "pip" not in command:
+                raise RuntimeError("stop before native build")
+            commands.append(command)
+
+        dependency.update(require_native_host=lambda: None, native_toolchain=lambda *args: None, run=run)
+        compiler = {"windows_msvc_environment": lambda *args, **kwargs: environment}
+        loader = SimpleNamespace(run_path=lambda path: dependency if path == str(SCRIPT) else compiler)
+        metadata = {"urls": [{"filename": dependency["YAML_SOURCE"] + ".tar.gz", "packagetype": "sdist",
+                              "digests": {"sha256": dependency["YAML_SHA256"]},
+                              "url": "https://files.pythonhosted.org/fixture/pyyaml.tar.gz"}]}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "runtime"
+            with patch.object(sys, "argv", [str(PREPARE_SCRIPT), "--output-directory", str(output)]), \
+                    patch.dict(main.__globals__, {"runpy": loader, "download": lambda *args, **kwargs: None,
+                                                 "fetch": lambda *args, **kwargs: metadata}):
+                with self.assertRaisesRegex(RuntimeError, "stop before native build"):
+                    main()
+            base = [sys.executable, "-I", "-m", "pip", "--isolated", "download", "--no-deps",
+                    "--require-hashes", "--only-binary=:all:"]
+            self.assertEqual(commands, [base + ["-r", dependency["UPSTREAM_LOCK"], "-d", output / "wheels"],
+                                        base + ["-r", dependency["BUILD_LOCK"], "-d", output / "wheels"]])
 
     def test_source_download_retries_timeout_without_retaining_partial_bytes(self):
         download = runpy.run_path(str(PREPARE_SCRIPT))["download"]

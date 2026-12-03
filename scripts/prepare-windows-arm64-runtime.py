@@ -94,8 +94,10 @@ def main():
     yaml = output / filename
     download(archives[0]["url"], yaml, "sha256", dependency["YAML_SHA256"])
     run = dependency["run"]
-    run([sys.executable, "-I", "-m", "pip", "--isolated", "download", "--no-deps", "--require-hashes", "--only-binary=:all:",
-         "-r", dependency["UPSTREAM_LOCK"], "-r", dependency["BUILD_LOCK"], "-d", wheelhouse], environment, ROOT)
+    # A later lock's --index-url resets pip's earlier --extra-index-url.
+    for lock in (dependency["UPSTREAM_LOCK"], dependency["BUILD_LOCK"]):
+        run([sys.executable, "-I", "-m", "pip", "--isolated", "download", "--no-deps", "--require-hashes", "--only-binary=:all:",
+             "-r", lock, "-d", wheelhouse], environment, ROOT)
     stage = output / "dependencies"
     run([sys.executable, "-I", ROOT / "scripts/build-windows-arm64-dependency-candidate.py", "--arrow-source", arrow,
          "--pyyaml-source", yaml, "--wheelhouse", wheelhouse, "--output-directory", stage,
