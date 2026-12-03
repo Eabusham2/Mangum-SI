@@ -70,7 +70,7 @@ class NapMemoryLevel(nn.Module):
     not a wall-clock sleep duration or an inference delay.
     """
     _packed_structural_fields = ("width", "rank", "interval", "active_experts",
-        "observed_tokens", "last_update_tokens", "reset_count")
+        "observed_tokens", "last_update_tokens", "reset_count", "temporary_experts")
 
     def __init__(self, width: int, rank: int, interval: int):
         super().__init__()
@@ -83,7 +83,17 @@ class NapMemoryLevel(nn.Module):
         # an explicit tuple; no learned contacts are hidden merely by a UI
         # toggle. Only genuinely reset capacity can be made inactive.
         self.active_experts = None
+        # Ownership is explicit per slot, never inferred from inactivity or
+        # a level-wide reset counter. Legacy contacts default to unowned.
+        self.temporary_experts = ()
         self.observed_tokens = self.last_update_tokens = self.reset_count = 0
+
+    def temporary_indices(self):
+        indices = self.temporary_experts
+        if (type(indices) is not tuple or any(type(index) is not int or not 1 <= index < len(self.experts) for index in indices)
+                or tuple(sorted(set(indices))) != indices):
+            raise RuntimeError("Nap temporary ownership must name exact non-base native slots")
+        return indices
 
     def train(self, mode=True):
         """Keep added slow contacts frozen between explicit Nap operations.
@@ -117,6 +127,7 @@ class NapMemoryLevel(nn.Module):
         if any(type(expert) is not NapLowRankExpert or expert.width != self.width or expert.rank != self.rank
                for expert in self.experts):
             raise RuntimeError("Nap receiving memory contains a foreign expert geometry")
+        self.temporary_indices()
 
     def forward(self, inputs, *, base=None):
         self._check_layout()

@@ -103,7 +103,7 @@ $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT = 'C:\owoa\freeze\worker-qualification.jso
 $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT_SHA256 = 'REPLACE_WITH_ORIGINAL_LOWERCASE_SHA256'
 npm run package:win:arm64
 if ($LASTEXITCODE -ne 0) { throw 'Native ARM64 package qualification failed.' }
-pwsh -NoProfile -File scripts/smoke-windows-package.ps1 -Arch arm64 -ExpectedWorkerArch arm64
+pwsh -NoProfile -File scripts/checks/smoke-windows-package.ps1 -Arch arm64 -ExpectedWorkerArch arm64
 ```
 
 With both inputs set, the normal Windows wrapper builds the desktop but does
@@ -153,7 +153,7 @@ $env:OMNI_NATIVE_ARM64_SIGNED_COMMIT = 'REPLACE_WITH_VERIFIED_40_HEX_COMMIT'
 $env:OMNI_EXPECT_SIGNED = '1'
 npm run package:win:arm64
 if ($LASTEXITCODE -ne 0) { throw 'Signed native ARM64 qualification packaging failed.' }
-pwsh -NoProfile -File scripts/smoke-windows-package.ps1 -Arch arm64 -ExpectedWorkerArch arm64
+pwsh -NoProfile -File scripts/checks/smoke-windows-package.ps1 -Arch arm64 -ExpectedWorkerArch arm64
 ```
 
 This leaves the unsigned candidate directory untouched. It puts canonical
@@ -191,7 +191,7 @@ them. Run from the repository checkout, using the commit tested by the signed
 smoke:
 
 ```sh
-node scripts/verify-native-windows-arm64-release-intake.mjs --draft \
+node scripts/checks/verify-native-windows-arm64-release-intake.mjs --draft \
   /path/to/signed-packages /path/to/dependency-evidence "$VERIFIED_RELEASE_COMMIT"
 ```
 
@@ -244,7 +244,7 @@ together **outside** the release artifact directory. Pass the promotion receipt
 SHA-256 from the trusted release reviewer independently of the artifact bundle:
 
 ```sh
-node scripts/verify-release-artifacts.mjs --directory /path/to/assembled-release \
+node scripts/checks/verify-release-artifacts.mjs --directory /path/to/assembled-release \
   --source-commit "$VERIFIED_RELEASE_COMMIT" \
   --windows-arm64-native-promotion /path/to/review/windows-arm64-release-promotion.json \
   --windows-arm64-native-promotion-sha256 "$REVIEWED_PROMOTION_SHA256"

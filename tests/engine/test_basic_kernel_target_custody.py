@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import torch
 
-from test_basic_gains import BasicGainCases as _Helpers
+import test_basic_gains as _fixture_basic_gains
 from omni_core import model as M, modalities as V
 from omni_core import basic_native_factory as F, basic_tables as T, basic_gains as Q
 from omni_core.basic_gain_layout import BasicRmsDeclaration
@@ -29,9 +29,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class BasicKernelTargetCustodyCases(unittest.TestCase):
-    setUp, retire = _Helpers.setUp, _Helpers.retire
-    pager, activity = _Helpers.pager, _Helpers.activity
-    retire_native = classmethod(_Helpers.retire_native.__func__)
+    setUp, retire = _fixture_basic_gains.BasicGainCases.setUp, _fixture_basic_gains.BasicGainCases.retire
+    pager, activity = _fixture_basic_gains.BasicGainCases.pager, _fixture_basic_gains.BasicGainCases.activity
+    retire_native = classmethod(_fixture_basic_gains.BasicGainCases.retire_native.__func__)
 
     @classmethod
     def setUpClass(cls):

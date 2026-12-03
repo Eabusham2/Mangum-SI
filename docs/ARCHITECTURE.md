@@ -126,7 +126,7 @@ unlocks Chat. A failure keeps the persisted initialization gate closed.
 Import/load accepts only verified ground-up OmniCortex checkpoints. Older
 Starter, Blank, and external-foundation formats are rejected rather than
 reinterpreted as native weights. See
-[GROUND_UP_OMNICORTEX.md](GROUND_UP_OMNICORTEX.md). This source contract does
+[the ground-up native-build contract](development/GROUND_UP_OMNICORTEX.md). This source contract does
 not by itself prove that a newly trained brain is fluent or passes live
 acceptance.
 
@@ -234,7 +234,7 @@ higher-precision sparse learning state. The atomically promoted engine metadata
 selects one generation, so an interrupted save cannot make an orphaned newer
 root pointer authoritative. Unchanged shards are reused by saves, snapshots,
 origins, forks, evolution rollback points, and exports. See
-[SUBSTRATE_PERSISTENCE.md](SUBSTRATE_PERSISTENCE.md).
+[the neural substrate persistence contract](development/SUBSTRATE_PERSISTENCE.md).
 
 Sustained novelty can add small residual decoder experts under the same
 resource guard. Expert growth is live and sparse; the next atomic save persists

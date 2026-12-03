@@ -5,7 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tests.engine import benchmark_staged_readout as B
+from tests.engine.tools import benchmark_staged_readout as B
 
 
 class AllByteLookaheadBenchmarkCases(unittest.TestCase):

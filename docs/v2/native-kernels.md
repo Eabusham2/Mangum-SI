@@ -356,7 +356,7 @@ permissions or route authority. Existing RCC control payload accounting
 includes the small inline arguments.
 
 On the local M1/Torch 2.10.0, the reproducible
-`tests/engine/benchmark_metal_packed_i8_matrix.py` measured Standard primitive
+`tests/engine/tools/benchmark_metal_packed_i8_matrix.py` measured Standard primitive
 median old/new times of 141.9/81.9 microseconds at `[32,64,64]`,
 1,262.1/477.6 at `[32,256,4096]`, 4,036.5/1,715.1 at `[64,512,4096]`,
 and 15,607.4/6,947.2 at `[64,1024,8192]` (samples, outputs, width).
@@ -522,7 +522,7 @@ under Main-granted MPS ownership and `UltraDeviceActivity` consumes the selected
 kernel and preserves scale/bias/repeated-contact epilogue bits. No brain or
 full model was created or run.
 
-`tests/engine/benchmark_ultra_float_grouped_kernel.py` measures actual M1 kernel
+`tests/engine/tools/benchmark_ultra_float_grouped_kernel.py` measures actual M1 kernel
 controls only, excluding Python packing/gather/epilogue and whole-brain TPS.
 At `[128,32,256]`, old/new medians were 306.6/201.3 microseconds with a minimum
 paired ratio of 1.48; `[8,32,256]` measured 150.1/129.5 with ratio 1.13, and
@@ -570,7 +570,7 @@ actual tiny owned MPS projection at `[129,35,259]` crosses the production
 128-sample/32-row/256-column boundaries with parallel contacts and is bitwise
 equal to the old staging path. No brain or full model is created or run.
 
-`tests/engine/benchmark_ultra_packed_slices.py` uses byte-verified A/B/A controls
+`tests/engine/tools/benchmark_ultra_packed_slices.py` uses byte-verified A/B/A controls
 against the old contact-repacking path, with both sides already using the
 current validator. On the local M1, three resident 32x256 slices measured
 old/new medians of 44.67/0.483, 44.39/0.515 and 44.68/0.519 milliseconds;
@@ -615,7 +615,7 @@ derived Tensor versions, cross-owner rejection, borrowed fences/real lease
 lifetimes, bounded retention, Main selection changes and RAM/device pressure.
 They do not create, train, load or run a brain/full model/provider.
 
-`tests/engine/benchmark_ultra_packed_tile_cache.py` measures repeated tiny
+`tests/engine/tools/benchmark_ultra_packed_tile_cache.py` measures repeated tiny
 owned projections, including the original RAM/device admission, snapshot,
 gather, unchanged scalar GPU math and epilogue; cache fill is excluded from
 the repeated-use measurement. An isolated M1/Torch 2.10 run measured median
@@ -658,7 +658,7 @@ adjoint, bias and independent contacts are covered, alongside rejected writes
 to fenced inputs, bad address geometry and custom-source fallback. No brain,
 full model, training run or provider is used.
 
-`tests/engine/benchmark_ultra_direct_activity.py` uses complete owned MPS
+`tests/engine/tools/benchmark_ultra_direct_activity.py` uses complete owned MPS
 projection A/B/A controls, with packed-byte residency warm for both sides and
 the original scalar math/epilogue. Local M1/Torch 2.10 medians old/direct were
 258.37/184.61 ms at `[3,35,259]`, 454.10/312.10 ms at `[129,35,259]`, and

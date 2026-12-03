@@ -2,8 +2,8 @@
 
 No constructors, growth declarations or persistent modules are installed.
 The same ownership traversal includes connected regional FFNs and bridges.
-Previously saved added-memory layouts remain readable, but are not targets
-of this direct-core operation.
+Permanent slot zero of genuinely installed Nap memory is a durable transfer
+target. Temporary senders are selected separately by their invocation owner.
 """
 from __future__ import annotations
 
@@ -13,32 +13,49 @@ import json
 
 def _owner(projection):
     from .ultra_torch import UltraPackedLinear
-    return projection.owner if type(projection) is UltraPackedLinear else projection
+    from .mini_native_linear import MiniNativeLinear
+    return projection.owner if type(projection) in (UltraPackedLinear, MiniNativeLinear) else projection
 
 
 def select_nap_core_targets(brain):
     from .model import PackedAdaptiveBitLinear, SwiGLU
     from .basic_packed_owner import BasicPackedOwner
     from .ultra_torch import UltraPackedLinear, UltraTorchMatrixOwner
-    supported = {PackedAdaptiveBitLinear, BasicPackedOwner, UltraPackedLinear, UltraTorchMatrixOwner}
+    from .mini_native_linear import MiniNativeLinear
+    from .mini_paged_owner import MiniPagedProjection
+    from .mini_paged_vector import MiniPagedVector
+    supported = {PackedAdaptiveBitLinear, BasicPackedOwner, UltraPackedLinear, UltraTorchMatrixOwner,
+        MiniNativeLinear, MiniPagedProjection, MiniPagedVector}
+    mini = any(type(node) is MiniNativeLinear for node in brain.decoder.modules())
+    if mini:
+        from .mini_nap_recycling import mini_nap_temporary_owner_ids
+        temporary = mini_nap_temporary_owner_ids(brain.decoder)
+    else: temporary = set()
+    from .nap_memory import NapMemoryLevel
+    durable = {id(_owner(projection)) for level in brain.decoder.modules()
+        if type(level) is NapMemoryLevel and level.experts
+        for projection in (level.experts[0].a, level.experts[0].b, level.routes[0])}
     targets, owners, ffns, families = [], set(), [], set()
     for path, module in brain.decoder.named_modules():
         qualified = "decoder" + ("." + path if path else "")
-        if ".nap_levels." in qualified or qualified.endswith(".nap_levels"):
-            continue
+        in_memory = ".nap_levels." in qualified or qualified.endswith(".nap_levels")
+        if in_memory and (type(module) not in supported or id(_owner(module)) not in durable): continue
         if type(module) is SwiGLU: ffns.append((qualified, module))
         if type(module) not in supported: continue
         owner = _owner(module)
+        if id(owner) in temporary: continue
         if id(owner) in owners: continue
         owners.add(id(owner))
         families.add("standard" if type(module) is PackedAdaptiveBitLinear else
-            "basic" if type(module) is BasicPackedOwner else "ultra")
-        targets.append((qualified, module))
+            "basic" if type(module) is BasicPackedOwner else
+            "mini" if type(module) in (MiniNativeLinear, MiniPagedProjection, MiniPagedVector) else "ultra")
+        targets.append((qualified + ".owner", owner) if type(module) is MiniNativeLinear else (qualified, module))
     if not targets or len(families) != 1:
         raise ValueError("Nap requires existing projections in one actual native brain family")
     if not ffns:
         raise ValueError("Nap requires the existing decoder's actual native FFN core")
     for path, ffn in ffns:
+        if all(id(_owner(projection)) in temporary for projection in (ffn.up, ffn.down)): continue
         if any(type(projection) not in supported or id(_owner(projection)) not in owners
                for projection in (ffn.up, ffn.down)):
             raise ValueError("Nap cannot omit or substitute an existing FFN up/down owner: " + path)
@@ -118,7 +135,9 @@ def _build_nap_groups(decoder, targets, intervals, owner_of):
         if first != second: parent[second] = first
         for identity in owners: requested[identity] = max(requested[identity], band)
     for path, node in decoder.named_modules():
-        if ".nap_levels." not in "." + path and type(node) is SwiGLU: pair(node, 0)
+        if ".nap_levels." not in "." + path and type(node) is SwiGLU:
+            if all(id(owner_of(projection)) not in parent for projection in (node.up, node.down)): continue
+            pair(node, 0)
     def regional(decoder, ancestry):
         if id(decoder) in ancestry:
             raise ValueError("Nap cadence cannot traverse a cyclic regional decoder")
@@ -134,6 +153,11 @@ def _build_nap_groups(decoder, targets, intervals, owner_of):
             band = 2 if len(blocks) == 1 else index + 1 if len(blocks) == 2 else min(2, index * 3 // len(blocks))
             pair(ffn, band)
     regional(decoder, set())
+    # The new durable target receives transferred sender knowledge on the
+    # slow cadence; temporary experts never enter this permanent partition.
+    for path, projection in targets:
+        if ".nap_levels." in path:
+            requested[id(owner_of(projection))] = 2
     component_band = {}
     for identity in identities:
         representative = find(identity)

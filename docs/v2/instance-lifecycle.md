@@ -261,7 +261,7 @@ rollback produce zero age rather than negative decay; unknown age stays
 explicitly unknown. The changed cold-page math is included in the runtime
 source seal, with no seal retrofitted onto an older frontier.
 
-Eight new `test_cold_working_activity.py` checks passed without constructing an
+Eight historical cold-working-activity checks passed without constructing an
 `AdaptiveBrain`: six SQLite/numeric cases in 0.098 seconds and two separate
 copy/source-wiring cases in 0.340 seconds. They cover the former rank flip,
 equal retrieval/trim scores after a simulated unloaded week, read-only binding
@@ -289,79 +289,33 @@ compatible without invented freshness. Five new tiny host SQLite cases passed
 in 14 ms, including unchanged read-only file bytes. These are separate from
 the eight Python clock checks; no old portability suite or native model ran.
 
-## October 13 inherited completion reconciliation and host proof preflight
+## Inherited completion reconciliation and fixture requirements
 
-The main-only inherited lost-acknowledgement gap is source-fixed. Previously,
-`BrainService.chat` excluded inherited turns from durable reconciliation, and
-public Resume required a still-pending queue entry even after the native
-completion committed. `inheritedChatReconciliation.ts` now binds the completed
-root queue, stable native receipt, adopted original human ID/input hash/epoch,
-and current root reply/trace. A repeated completed Resume reads that receipt
-without loading or redispatching the native turn. One new constructor-free
-host/SQLite case passed in 112 ms, including a lost final RPC acknowledgement,
-original human epoch 3 versus root epoch 9, unchanged native ledger bytes and
-no second native dispatch. This is host reconciliation evidence, not an actual
-current-format native continuation pass.
+`inheritedChatReconciliation.ts` binds an already-completed root queue
+entry to the native receipt, adopted human ID/input hash/epoch and current
+root reply and trace. Repeating a completed Resume reads that receipt without
+loading or redispatching the turn. A constructor-free host/SQLite fixture
+verified lost-acknowledgement reconciliation without changing native ledger
+bytes. That is host evidence, not current-format native continuation evidence.
 
-The separately approved opt-in `currentInheritedNativeHost.test.ts` invocation
-exited before any Worker or Load. Its selected-file preflight used an obsolete
-flat `state/replay.sqlite3` path. The externally capped runner exited 1 after
-2.279 seconds, with no native stages or worker PIDs; sampled family RSS was
-524,730,368 bytes and minimum free disk was 34,215,182,336 bytes. Its logs and
-`bounded-attempt.json` remain in the private temporary directory
-`omni-connected-current-seal-host-JHhuUP`. No native continuation clause was
-exercised, so this is a harness-preflight failure rather than a native failure
-or pass. The runner and test processes exited, and no second invocation ran.
+The opt-in `currentInheritedNativeHost.test.ts` attempt stopped at selected-file
+preflight: it looked for the obsolete flat replay database and never started
+a Worker or Load. The corrected preflight resolves authenticated parent
+aliases and checks owner identity, selected metadata/core/plasticity hashes
+and active mutable/substrate generation manifests. Checking selected manifests
+does not replace the separate full referenced-payload inventory.
 
-The source-only inventory correction requires sixteen selected files and
-resolves the authenticated connected descriptor's actual parent aliases. It
-checks parent owner, metadata/core/plasticity hashes and each selected active
-mutable/substrate generation-manifest hash. Those selected manifests do not
-stand in for hashing every referenced payload; the capture helper's full
-source-a inventory is a separate assertion. Preflight cleanup is inside the
-host fixture's `try/finally`.
+`current_inherited_fixture_source.py` verifies declared generation and payload
+hashes without loading tensors. It requires actual referenced core blobs and
+the original immutable metadata, core, state/substrate pointers, and packed
+manifest with its SHA sidecar. It does not promote a current checkpoint to a
+training origin. Embedded current metadata, a surviving active core file, and
+substrate-only graph records do not authenticate missing dependencies.
 
-Read-only checks of the retained D9 and F8 fixtures found that both descriptors
-bind distinct parent-b region `r493e9fbd47a9573abecb5d20d1341f52` to metadata hash
-`07470379b0acadfde0a99db8dada5eaf9204306fa593b7eb57c44c066bb653df`.
-That metadata is absent from all four native resolver aliases. D9's original
-`b/engine` paths and the known `/tmp/omni-verified-curriculum.vQScVn` parent-b
-copy do not provide it either. The surviving substrate-only graph metadata is
-not an authenticated substitute. No surviving snapshot/export closure was
-identified within these already-known fixture roots; user data was not broadly
-searched. The checked fixtures therefore cannot supply this full host proof
-without recovering the genuine dependency into a new private copy. Original
-fixtures, old cursors and their hashes were not rewritten or resealed.
-
-The current-format inherited host/Worker gate remains open. The intended
-proof also has no completed real external effect in its retained source;
-Talk-only stream/idempotency checks cannot establish broad effect replay or
-learned language quality. No initialization, curriculum, training, corpus,
-slow replay or extra neural attempt was used to bypass the missing dependency.
-
-## Read only source qualification and user deferral
-
-`current_inherited_fixture_source.py` imports only the Python standard library
-and verifies declared generation/payload hashes without loading tensors or a
-brain. It refuses to promote a current checkpoint into an immutable training
-origin. Three new custody-only helper checks passed in 15 ms; no earlier tests
-or native run were repeated.
-
-The new A-only preflight also refused the retained source. Its committed
-mutable generation references the missing core blob
-`state/blobs/e7136763f71aa1cc57d44f73926350a8bf78cee59e6c8b6270e57468b9ea3baa.safetensors`.
-The surviving active core file does not satisfy the host snapshot collector's
-required declared blob. The origin separately lacks `brain.json`,
-`core.safetensors`, state/substrate pointer manifests and the packed manifest
-with its SHA sidecar. Native `brain.py` origin validation and
-`full_merge.py`'s parent curriculum verification require those actual origin
-files and training-receipt/packed hashes. Neither embedded current metadata nor
-a substrate-only graph record substitutes for them.
-
-The CLI exited 2 with `qualified:false`,
-`currentLearnedClosureVerified:false` and `neuralExecution:false`. These are
-retained-fixture custody failures, not a newly established production resume
-defect. The user then deferred this native proof; it is excluded from current
-goal testing rather than treated as complete. No source repair, origin
-promotion, parameterized replacement harness or microfixture initialization
-was performed. Future native qualification requires a new explicit request.
+The retained fixtures lack authenticated parent metadata or declared
+current/origin payloads. Read-only custody checks rejected them; this shows
+that those fixtures cannot supply the full proof, not a native resume pass or
+a newly observed production failure. Any future acceptance needs a complete
+authentic source and a separately authorized run. The current-format inherited
+host/Worker gate remains open. Talk-only stream and idempotency checks do not
+establish external-effect replay or learned language quality.

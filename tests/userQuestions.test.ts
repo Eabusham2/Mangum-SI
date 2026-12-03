@@ -46,6 +46,17 @@ describe("durable structured task questions", () => {
     await rm(directory, { recursive: true, force: true });
   });
 
+  it("rechecks paired confirmation authority at the durable publication barrier", async () => {
+    const created = await service.request(choice());
+    let checks = 0;
+    await expect(service.respond({ brainId: "first", questionId: created.id, response: { optionIds: ["current"] } },
+      { requestSha256: created.requestSha256, assertCurrent: () => {
+        if (++checks > 1) throw new Error("The reviewed pairing ended before publication");
+      } })).rejects.toThrow(/pairing ended/);
+    expect(checks).toBe(2);
+    expect((await service.get("first", created.id)).status).toBe("pending");
+  });
+
   it("routes an ordinary chat question with trusted turn ownership and delivers its answer only as retained action evidence", async () => {
     const executor = new ToolExecutor({} as BrainService, {} as RuntimeJobManager, undefined, { execute: vi.fn() });
     executor.setQuestionService(service);

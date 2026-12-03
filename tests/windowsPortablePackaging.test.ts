@@ -100,7 +100,7 @@ describe("portable Windows build receipts (owned inert files only)", () => {
     git("add", "source.txt");
     git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
     const sourceCommit = git("rev-parse", "HEAD");
-    const check = require(join(process.cwd(), "scripts", "windows-arm64-signed-qualification.cjs")) as {
+    const check = require(join(process.cwd(), "scripts", "checks", "windows-arm64-signed-qualification.cjs")) as {
       checkSignedQualification({ env, root, requireCertificate }: {
         env: Record<string, string>; root: string; requireCertificate: boolean
       }): string
@@ -145,8 +145,8 @@ describe("portable Windows build receipts (owned inert files only)", () => {
   it("rejects a stale desktop build and includes the truthful portable receipt in both ZIP/installed Windows smoke records", async () => {
     const root = await fixture(false), hook = require(join(process.cwd(), "scripts", "portable-runtime-after-pack.cjs")) as (context: unknown) => Promise<void>;
     await expect(hook({ electronPlatformName: "win32", arch: 3, appOutDir: root, packager: { appInfo: { version: "1.1.1" } } })).rejects.toThrow("stale");
-    const source = await readFile(join(process.cwd(), "scripts", "smoke-windows-package.ps1"), "utf8");
-    expect(source).toContain("scripts\\verify-portable-runtime.mjs"); expect(source).toContain("portableRuntime = $ZipPortable"); expect(source).toContain("portableRuntime = $InstalledPortable"); expect(source).toContain("$Record.selectedInstanceTested -ne $false");
+    const source = await readFile(join(process.cwd(), "scripts", "checks", "smoke-windows-package.ps1"), "utf8");
+    expect(source).toContain("scripts\\checks\\verify-portable-runtime.mjs"); expect(source).toContain("portableRuntime = $ZipPortable"); expect(source).toContain("portableRuntime = $InstalledPortable"); expect(source).toContain("$Record.selectedInstanceTested -ne $false");
   });
   it("requires the release commit inside the shipped portable receipt and rejects missing or mismatched provenance", async () => {
     const root = await fixture(true);

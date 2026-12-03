@@ -11,6 +11,7 @@ playwright-report/
 engine-dist/
 engine/omni_core/native/
 __pycache__/
+.pytest_cache/
 *.py[cod]
 .codex/
 # Private chronological requirements evidence is not release source.

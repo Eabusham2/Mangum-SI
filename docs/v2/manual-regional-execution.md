@@ -95,7 +95,7 @@ first slice does not claim regional training or enable a new default backend.
   extracted production methods cover actual target-GPU admission, Metal index
   normalization, loaded-only worker delegation and training inapplicability.
   The earlier three were not rerun for the separate case.
-- `tests/manualRegionalResourceSettings.test.ts`: **2/2, 13 ms**, fake topology
+- Regional-settings checks in `tests/deviceResourcePlan.test.ts`: **2/2, 13 ms**, fake topology
   and pure settings/planning only. Unsupported native CUDA remains false; no
   actual context capacity is credited by a diagnostic projection.
 - Seven changed Python entries parsed, actual block decorators/imports checked;

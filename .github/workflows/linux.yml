@@ -89,7 +89,7 @@ jobs:
           OMNI_EXPECT_SIGNED: "0"
           OMNI_EXPECT_NOTARIZED: "0"
         run: >-
-          node scripts/smoke-posix-package.mjs
+          node scripts/checks/smoke-posix-package.mjs
           --platform linux
           --arch ${{ matrix.arch }}
           --release-root release

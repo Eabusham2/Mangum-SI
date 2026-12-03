@@ -459,13 +459,20 @@ final class CompanionViewModel: ObservableObject {
               let client, let brain = selectedBrain else { return }
         resumeStudioReview = nil
         isCheckingResume = true
-        showResumeReviewNotice(review.isConnection ? "Waiting for the app reconnection review in Studio…" : "Waiting for the retained-file review in Studio…")
+        showResumeReviewNotice(review.isConnection ? "Reconnecting the exact reviewed app…" : "Confirming the exact saved-reply review…")
         let revision = sessionRevision
         resumeReviewTask = Task {
             defer { if revision == sessionRevision && !Task.isCancelled { isCheckingResume = false; resumeReviewTask = nil } }
             do {
                 let approved = try await client.requestSavedTurnStudioReview(brainID: brain.id, review: review)
                 guard !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id else { return }
+                if review.disclosure != nil {
+                    if case .studioReview(let next) = try await client.savedTurn(brainID: brain.id) {
+                        guard !Task.isCancelled, revision == sessionRevision, selectedBrainID == brain.id else { return }
+                        resumeStudioReview = next
+                    } else { showResumeReviewNotice("Exact review completed. Choose Resume saved reply to continue.") }
+                    return
+                }
                 if review.isConnection {
                     showResumeReviewNotice(approved ? "Studio restored the app connection. Choose Resume saved reply to check the checkpoint again."
                         : "Studio did not reconnect the app. The saved reply is still paused.")
@@ -724,7 +731,7 @@ final class CompanionViewModel: ObservableObject {
                 let next = try await client.brainMap(brainID: brain.id, regionID: regionID, cursor: cursor, view: view,
                     moduleID: moduleID, row: row, ownerID: ownerID, subjectID: subjectID)
                 guard session == sessionRevision, selectedBrainID == brain.id else { return }
-                if cursor != nil, let previous = brainMapPage, previous.regionId == next.regionId,
+                if cursor != nil, next.view != "inspect", let previous = brainMapPage, previous.regionId == next.regionId,
                    previous.view == next.view, previous.moduleId == next.moduleId, previous.row == next.row,
                    previous.ownerId == next.ownerId, previous.subjectId == next.subjectId {
                     var ids = Set(previous.records.map(\.id))
@@ -759,7 +766,7 @@ final class CompanionViewModel: ObservableObject {
 
     func refreshResources(brainID: String, reviewedID: UUID? = nil, mode: String? = nil, percent: Int? = nil,
                           context: Int? = nil, confirmedRamAutoIncrease: Bool? = nil, storage: MobileStorageBudget? = nil,
-                          requestSpillDrives: Bool = false) {
+                          requestSpillDrives: Bool = false, spillDirectories: [MobileHostFolderReview]? = nil) {
         let storageOperation = storage != nil || requestSpillDrives
         guard !isReviewingResources, let client, let brain = selectedBrain, brain.id == brainID,
               brain.readiness == "ready" else { return }
@@ -788,7 +795,8 @@ final class CompanionViewModel: ObservableObject {
                 let result: MobileResourceSettings
                 if requestSpillDrives {
                     guard let existing else { return }
-                    result = try await client.requestSpillDrives(brainID: brainID, reviewed: existing)
+                    if let spillDirectories { result = try await client.authorizeSpillDirectories(brainID: brainID, reviewed: existing, directories: spillDirectories) }
+                    else { result = try await client.requestSpillDrives(brainID: brainID, reviewed: existing) }
                 } else if let storage {
                     guard let existing else { return }
                     result = try await client.updateStorageBudget(brainID: brainID, reviewed: existing, storage: storage)
@@ -808,6 +816,17 @@ final class CompanionViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func hostSpillDirectories(brainID: String, reviewedID: UUID, path: String?, offset: Int?) async throws -> MobileHostFolderPage {
+        guard let client, selectedBrainID == brainID, resourcesReviewID == reviewedID, let saved = resources else {
+            throw GatewayError(status: nil, message: "Refresh resources before browsing host folders.")
+        }
+        let revision = sessionRevision
+        let page = try await client.hostSpillDirectories(brainID: brainID, path: path, offset: offset)
+        guard sessionRevision == revision, selectedBrainID == brainID, resourcesReviewID == reviewedID,
+              page.configSha256 == saved.configSha256 else { throw GatewayError(status: nil, message: "The brain or its resource selection changed.") }
+        return page
     }
 
     func inspectInstance() { refreshInstance(operation: nil, revision: nil) }

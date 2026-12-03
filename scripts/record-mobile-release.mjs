@@ -3,8 +3,8 @@ import { spawnSync } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { open, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
-import { verifyMobileCompliance } from "./verify-packaged-compliance.mjs";
-import { inspectIosBroadcastPackage } from "./ios-broadcast-release-evidence.mjs";
+import { verifyMobileCompliance } from "./checks/verify-packaged-compliance.mjs";
+import { inspectIosBroadcastPackage } from "./checks/ios-broadcast-release-evidence.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));

@@ -285,7 +285,7 @@ class BasicConnectedSource:
 
     def _bind_nap_state(self,value):
         _NAP_STATE_INPUTS[self]=tuple((row["modulePath"],tuple((tuple(level["activeExperts"]),level["observedTokens"],
-            level["lastUpdateTokens"],level["resetCount"])for level in row["levels"]))for row in (()if value is None else value["feedForwards"]))
+            level["lastUpdateTokens"],level["resetCount"],tuple(level.get("temporaryExperts",())))for level in row["levels"]))for row in (()if value is None else value["feedForwards"]))
 
     def nap_receiving_layout(self,decoder_path):
         self.require()
@@ -473,9 +473,11 @@ class BasicConnectedSource:
             saved=nap_states.get(path)
             actual_levels=region.decoder.blocks[ffn_index].feed_forward.nap_levels
             if saved is None or len(saved)!=len(actual_levels):raise BasicSourceIntegrityError("Basic retained Nap lost its exact current activation/cadence source")
-            for level,(active,observed,updated,resets)in zip(actual_levels,saved):
+            for level,(active,observed,updated,resets,temporary)in zip(actual_levels,saved):
                 if any(index>=len(level.experts)for index in active):raise BasicSourceIntegrityError("Basic retained Nap active mask exceeds actual restored contacts")
+                if any(index<1 or index>=len(level.experts)for index in temporary):raise BasicSourceIntegrityError("Basic retained Nap temporary ownership exceeds actual restored non-base slots")
                 level.active_experts,level.observed_tokens,level.last_update_tokens,level.reset_count=active,observed,updated,resets
+                level.temporary_experts=temporary
         if node.nap_layout:region.decoder.__dict__["_nap_memory_present"]=True
         bank=basic_connected_rng_bank(self.domain);stream=bank.owner_streams.get(node.prefix+"memory_bridge")
         if stream is None:raise BasicSourceIntegrityError("Basic retained growth lost its original regional RNG stream")

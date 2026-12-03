@@ -5,7 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 
-from .tiny_load_probe_receipts import (content_snapshot, prepare_private_copy,
+from .tools.tiny_load_probe_receipts import (content_snapshot, prepare_private_copy,
     sqlite_snapshot, strict_private_files, tree_snapshot)
 
 

@@ -781,7 +781,7 @@ class ConnectedOmniDecoder(OmniDecoder):
     def _forward_bounded(self, input_ids, memory_bias=None, labels=None,
                          use_global_workspace=None, attention_mask=None):
         from .basic_generation import basic_generation_forward_entry
-        basic_generation_forward_entry(self)  # Original host/Step, or a sealed private no-grad DATA lane.
+        basic_native = basic_generation_forward_entry(self)  # Original host/Step, or a sealed private no-grad DATA lane.
         loop_policy = decoder_layer_loop_policy(self, current_layer_loop_policy())
         if loop_policy is not None and (self.training or torch.is_grad_enabled()):
             raise RuntimeError("middle-layer looping is inference-only")
@@ -794,6 +794,9 @@ class ConnectedOmniDecoder(OmniDecoder):
         if labels is not None and (labels.shape != input_ids.shape or labels.shape[1] < 2):
             raise ValueError("connected labels must describe the full causal window")
         hidden = self.embedding(input_ids)
+        if basic_native:
+            from .basic_request_adaptation import capture_embeddings
+            capture_embeddings(self, input_ids, hidden)
         parts = list(hidden.split(self.widths, dim=-1))
         if memory_bias is not None:
             if memory_bias.ndim == 1:

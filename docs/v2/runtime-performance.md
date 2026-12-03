@@ -88,7 +88,7 @@ fixture caught a read-only last handle leaving WAL data; the keeper now opens
 the existing writable cache (`mode=rw`, which cannot create a missing DB),
 issues read queries only, and performs SQLite's normal final-close checkpoint.
 
-`tests/engine/benchmark_proof_io_window.py` measured three paired runs of 250
+`tests/engine/tools/benchmark_proof_io_window.py` measured three paired runs of 250
 authenticated writes/lookups with final close included. Baseline durations
 were 555.540, 365.701 and 403.287 ms; the window durations were 178.269,
 170.197 and 174.650 ms. Medians were 403.287 and 174.650 ms. The measured
@@ -121,7 +121,7 @@ project's model, sampler, inference engine or settings controller. Existing
 unannotated diagnostic/legacy receipt selectors retain their previous behavior;
 this does not upgrade a tolerance-based legacy path to bitwise equivalence.
 
-`test_native_speed_calibration.py` exercises synthetic schedules and clocks,
+Historical calibration fixtures exercised synthetic schedules and clocks,
 exact receipt custody, fastest-candidate selection, extra-control admission
 bounds and ordinary fallback. No brain or provider was run for this change,
 so representative neural/hardware speed benefit remains unverified. This is

@@ -95,6 +95,76 @@ describe("shared MCP registration and instance access", () => {
     expect(f.remoteCalls.at(-1)?.headers.get("authorization")).toBe("Bearer studio-only");
   });
 
+  it("reconnects a reviewed saved source with existing OAuth and exposes a source-bound fresh sign-in action", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    await service.add({ ...registration, url: "https://reviewed-oauth.invalid/mcp", scope: "instance" });
+    await f.secrets.set("mcp:oauth:coding", JSON.stringify({ version: 1, authorizationId: "fixture-account",
+      resource: "https://reviewed-oauth.invalid/mcp", clientId: "configured-client", authMethod: "none",
+      accessToken: "fixture-private-access", expiresAt: Date.now() + 3600000,
+      server: { issuer: "https://fixture-issuer.invalid", authorizationEndpoint: "https://fixture-issuer.invalid/authorize",
+        tokenEndpoint: "https://fixture-issuer.invalid/token" }, scopes: ["fixture-read"] }));
+    service.suspendBrain("first");
+    const before = f.remoteCalls.length;
+    const names = await service.inspectCompanionConnectionNames("first");
+    expect(names.servers[0]).toMatchObject({ canRequestSignIn: true, oauthRevision: expect.stringMatching(/^[a-f0-9]{64}$/) });
+    expect(f.remoteCalls).toHaveLength(before);
+    const review = (await service.inspectCompanionSavedConnection("first", "coding"))!;
+    expect(JSON.parse(review.disclosure!)).toMatchObject({ transport: "http", authentication: { state: "authorized" } });
+    expect(review.disclosure).not.toContain("fixture-private-access");
+    const writes = f.brain.setToolPermission.mock.calls.length;
+    expect(await service.reconnectCompanionSavedConnection("first", "coding", review.revision,
+      { signal: new AbortController().signal, assertCurrent: async () => {} })).toBe(true);
+    expect(f.remoteCalls.slice(before).map(call => call.method)).toEqual(["initialize", "notifications/initialized"]);
+    expect(f.remoteCalls.at(-1)?.headers.get("authorization")).toBe("Bearer fixture-private-access");
+    expect(f.brain.setToolPermission).toHaveBeenCalledTimes(writes);
+    await service.rename("first", "coding", "Changed configured source");
+    await expect(service.beginCompanionMcpOAuthRelay("first", "coding", names.servers[0]!.oauthRevision!,
+      { signal: new AbortController().signal, assertCurrent: () => {} }, () => {})).rejects.toThrow(/source changed/);
+    expect(f.remoteCalls).toHaveLength(before + 2);
+  });
+
+  it("reconnects a reviewed saved loopback source through the same permitted host transport", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    await service.add({ ...registration, scope: "instance", bearerToken: "fixture-loopback-only" });
+    service.suspendBrain("first");
+    const before = f.remoteCalls.length, writes = f.brain.setToolPermission.mock.calls.length;
+    const review = (await service.inspectCompanionSavedConnection("first", "coding"))!;
+    expect(review.endpoint).toBe(registration.url);
+    expect(review.disclosure).not.toContain("fixture-loopback-only");
+    expect(await service.reconnectCompanionSavedConnection("first", "coding", review.revision,
+      { signal: new AbortController().signal, assertCurrent: async () => {} })).toBe(true);
+    expect(f.remoteCalls.slice(before).map(call => call.method)).toEqual(["initialize", "notifications/initialized"]);
+    expect(f.brain.setToolPermission).toHaveBeenCalledTimes(writes);
+  });
+
+  it("reconnects a reviewed saved stdio source without replaying tools or learning schemas", async () => {
+    const f = fixture(), service = f.create(); await service.initialize();
+    const log = join(root, "stdio-methods.jsonl");
+    const program = [
+      'const send = value => process.stdout.write(JSON.stringify({jsonrpc:"2.0",...value}) + "\\n");',
+      'require("node:readline").createInterface({input:process.stdin}).on("line", line => { const request=JSON.parse(line);',
+      `require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(request.method)+"\\n");`,
+      'if(request.method==="initialize") send({id:request.id,result:{protocolVersion:"2025-11-25",capabilities:{tools:{}}}});',
+      'else if(request.method==="tools/list") send({id:request.id,result:{tools:[]}});',
+      'else if(request.id) send({id:request.id,error:{code:-32601,message:"No tool replay permitted"}}); });'
+    ].join("\n");
+    await service.add({ ...registration, transport: "stdio", command: process.execPath, args: ["-e", program], url: undefined });
+    service.suspendBrain("first");
+    const before = (await readFile(log, "utf8")).trim().split("\n").length;
+    const writes = f.brain.setToolPermission.mock.calls.length, learning = f.brain.learnStructuredExperience.mock.calls.length;
+    const review = (await service.inspectCompanionSavedConnection("first", "coding"))!;
+    expect(JSON.parse(review.disclosure!)).toMatchObject({ transport: "stdio", endpoint: process.execPath, arguments: ["-e", program] });
+    expect(await service.reconnectCompanionSavedConnection("first", "coding", review.revision,
+      { signal: new AbortController().signal, assertCurrent: async () => {} })).toBe(true);
+    // The initialized notification can still be in the local pipe; no read or
+    // tool discovery request is issued by the reviewed handshake.
+    const methods = (await readFile(log, "utf8")).trim().split("\n").slice(before).map(line => JSON.parse(line));
+    expect(methods[0]).toBe("initialize");
+    expect(methods.every(method => ["initialize", "notifications/initialized"].includes(method))).toBe(true);
+    expect(f.brain.setToolPermission).toHaveBeenCalledTimes(writes);
+    expect(f.brain.learnStructuredExperience).toHaveBeenCalledTimes(learning);
+  });
+
   it("refreshes only the reviewed MCP server from the model settings path without granting or teaching tools", async () => {
     const f = fixture(), service = f.create(); await service.initialize();
     const added = await service.add({ ...registration, scope: "instance" });

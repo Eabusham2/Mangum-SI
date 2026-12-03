@@ -424,32 +424,42 @@ def current_device_activity(): return _ACTIVE.get()
 
 
 def ultra_cohort_eligible(brain):
-    """Recognize ONLY a prepared genuine MPS owner and its exact live modes."""
+    """Recognize a prepared actual native owner and its exact live modes."""
     from .ultra_activity_lifecycle import require_runtime
     from .ultra_app_activity import _adapter
     from .exact_prefix_reuse import _modes_clear, _autocast_active, canonical_pure_type
     from .execution_instrumentation import python_callbacks_clear
     from .standard_metal_decode_boundary import _audit_delivery_clear
     from .trusted_backend_extensions import ordinary_native_observers_qualified
+    from .accelerator_storage import optional_storage_execution
     _require_clean_modes()  # Retained cleanup is never a clean unsupported bid.
     try:
         require_runtime()
-        if (str(brain.device) not in ("mps", "mps:0") or _autocast_active()
+        target = "mps" if str(brain.device) == "mps:0" else str(brain.device)
+        optional = optional_storage_execution(target)
+        if (target != "mps" and not optional or _autocast_active()
                 or torch.autograd._profiler_enabled() or not ordinary_native_observers_qualified()
                 or not python_callbacks_clear((), include_future_threads=True) or not _audit_delivery_clear()):
             return False
         adapter = _adapter(brain)
-        if adapter is None or str(adapter.allocator.native_target()) not in ("mps", "mps:0"):
+        if adapter is None or adapter.allocator.canonical(adapter.allocator.native_target()) != target:
             return False
         policy = brain.resource_policy
-        budget = policy.device_budget("mps", fresh=True)
-        grant = policy.shared_ledger.device_grant(policy.shared_resource_owner_id, "mps")
-        if (not budget or not grant or budget.get("backend") != "mps"
-                or budget.get("executionDevice") != "mps" or budget.get("enabled") is not True
+        budget = policy.device_budget(target, fresh=True)
+        grant = policy.shared_ledger.device_grant(policy.shared_resource_owner_id, target)
+        if (not budget or not grant or budget.get("backend") != target.split(":", 1)[0]
+                or budget.get("executionDevice") != target or budget.get("enabled") is not True
                 or budget.get("capacityMeasured") is not True or budget.get("allocatorMeasurementVerified") is not True
-                or budget.get("deviceId") != grant["device_id"] or grant["memory_group_id"] != "ram:system"
-                or not grant["shared_with_ram"]):
+                or budget.get("deviceId") != grant["device_id"]
+                or budget.get("memoryGroupId") != grant["memory_group_id"]
+                or (not optional and (grant["memory_group_id"] != "ram:system" or not grant["shared_with_ram"]))):
             return False
+        if optional:
+            from .optional_packed_kernels import native_packed_capability
+            from .standard_best_work_cohort import _optional_rng_getter
+            receipt = native_packed_capability(target, architecture="ultra26")
+            if receipt is None or not receipt.cpu_fallback_disabled or _optional_rng_getter(target) is None:
+                return False
         current = current_device_activity()
         if current is None: return _modes_clear()
         if (type(current) is not UltraDeviceActivity or current.allocator is not adapter.allocator
@@ -479,7 +489,7 @@ def ultra_cohort_owner_scope(brain):
     not supply those barriers or qualify timing/equality by itself.
     """
     if not ultra_cohort_eligible(brain):
-        raise UltraCohortUnavailable("Ultra fixed cohort has no current genuine MPS owner/mode grant")
+        raise UltraCohortUnavailable("Ultra fixed cohort has no current genuine native owner/mode grant")
     from contextlib import nullcontext
     from .ultra_app_activity import _adapter
     from .exact_prefix_reuse import _modes_clear

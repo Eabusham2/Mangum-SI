@@ -20,6 +20,19 @@ from .nap_timescales import NapObservationClock
 from .parameter_diagnostics import native_parameter_read_only
 
 
+@contextmanager
+def _qat(domain):
+    if domain.checkpoint.links is not None:
+        with _joined_qat(domain.brain, domain.cortex._hosts, domain.checkpoint.links) as updates:
+            yield updates
+        return
+    from .mini_native_linear import mini_owner_learning
+    host, = domain.cortex._hosts
+    selected = {id(node) for node in domain.brain.decoder.modules()}
+    with mini_owner_learning(host.memory.pager, tuple((owner, owner.revision) for owner in host.owners())) as updates:
+        yield tuple(update for update in updates if id(update._owner) in selected)
+
+
 def _sealed_selection(targets, stopped):
     digest, seals = sha256(b"omni-mini-nap-group-master-source-1\0"), []
     for path, owner in targets:
@@ -41,24 +54,33 @@ def _new_record(backend, schemas, names, source):
 
 
 class _MiniDomain:
-    def __init__(self, lifetime, intervals):
+    def __init__(self, lifetime, intervals, *, targets=None, groups=None, temporary=False):
         self.lifetime, self.brain, self.stopped = lifetime, lifetime.readout, lifetime.stopped
         self.checkpoint, self.cortex = lifetime.checkpoint, lifetime.cortex
         self.captures, self.recycled = {}, 0
         self.failed = False
         lifetime.require_parent(verify_parameters=True)
         if (lifetime.work_directory is None or self.brain.decoder is not self.checkpoint.decoder
-                or self.checkpoint.decoder is lifetime.brain.decoder or self.brain.resource_policy is not lifetime.brain.resource_policy):
+                or not getattr(lifetime, "_solo", False) and self.checkpoint.decoder is lifetime.brain.decoder
+                or self.brain.resource_policy is not lifetime.brain.resource_policy):
             raise ValueError("Connected Mini clocks require a separate, actual same-owner candidate")
         with torch.inference_mode(False), torch.enable_grad(), _private_activity(self.brain) as paths, \
-                _joined_qat(self.brain, self.cortex._hosts, self.checkpoint.links) as updates:
+                _qat(self) as updates:
             census, streams, _seal = _targets(self.brain.decoder, paths, updates)
             self.census = census
             self.schema = tuple((path, role, value.numel()) for path, role, value in streams)
-            self.targets = tuple(sorted((paths[id(update._owner)], update._owner) for update in updates))
+            from .mini_nap_recycling import mini_nap_temporary_owner_ids
+            excluded = set() if temporary else mini_nap_temporary_owner_ids(self.brain.decoder)
+            actual = tuple(sorted((paths[id(update._owner)], update._owner) for update in updates
+                                  if id(update._owner) not in excluded))
+            self.targets = actual if targets is None else targets
+            if any((path, owner) not in actual for path, owner in self.targets):
+                raise ValueError("Mini Nap clock cannot borrow foreign or temporary durable targets")
             del updates, streams
-        self.groups = _build_nap_groups(self.brain.decoder, self.targets, intervals,
-            lambda value: value.owner if type(value) is MiniNativeLinear else value)
+        self.groups = (groups if groups is not None else
+            ({"groupId": "fast", "period": 1, "targetIndices": list(range(len(self.targets)))},) if temporary else
+            _build_nap_groups(self.brain.decoder, self.targets, intervals,
+                lambda value: value.owner if type(value) is MiniNativeLinear else value))
 
     def require(self, brain, targets):
         self.lifetime.require_parent()
@@ -79,7 +101,7 @@ class _MiniDomain:
         try:
             with torch.inference_mode(False), torch.enable_grad(), _private_activity(self.brain) as paths:
                 source = _policy_source_in_eval(self.brain)
-                with _joined_qat(self.brain, self.cortex._hosts, self.checkpoint.links) as updates:
+                with _qat(self) as updates:
                     census, streams, _seal = _targets(self.brain.decoder, paths, updates)
                     if census != self.census or tuple((path, role, value.numel()) for path, role, value in streams) != self.schema:
                         raise ValueError("Connected Mini Nap capture changed its typed native coordinates")
@@ -173,7 +195,7 @@ class _FactorWindow:
         try:
             with torch.inference_mode(False), torch.enable_grad(), \
                     native_parameter_read_only(owner_predicate=lambda owner: owner not in writable), \
-                    _joined_qat(domain.brain, domain.cortex._hosts, domain.checkpoint.links) as updates:
+                    _qat(domain) as updates:
                 _apply_window_streams(domain, self, updates)
                 del updates
             current = _all_owner_seals(domain.checkpoint, domain.cortex)
@@ -233,8 +255,8 @@ def _apply_window_streams(domain, window, updates):
 
 
 class _MiniNapClock(NapObservationClock):
-    def __init__(self, lifetime, intervals, learning_rate, *, role="candidate", clock_id="candidate"):
-        self.domain = _MiniDomain(lifetime, intervals)
+    def __init__(self, lifetime, intervals, learning_rate, *, role="candidate", clock_id="candidate", targets=None, groups=None):
+        self.domain = _MiniDomain(lifetime, intervals, targets=targets, groups=groups)
         super().__init__(self.domain.brain, self.domain.targets, self.domain.groups, clock_id=clock_id, role=role,
             learning_rate=learning_rate, cancelled=lifetime.stopped)
 

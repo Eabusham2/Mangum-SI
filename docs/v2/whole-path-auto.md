@@ -156,7 +156,7 @@ No closed model/Load/parser/manual-region/research suites were rerun.
 - `test_decoder_path_execution.py`: initial8 inert cases passed34ms; two distinct
   async-home/capture-refusal cases passed1ms; two distinct serialized cleanup
   cases each passed1ms.
-- `test_decoder_execution_boundaries.py`: initial4 constructor-free actual
+- Retired decoder execution boundary fixture: initial4 constructor-free actual
   source cases passed128ms; three distinct candidate/registry/inline-boundary
   cases passed46ms; opt-in metadata case passed15ms. The one affected learned
   epoch case was rerun after opt-in gating and passed9ms.

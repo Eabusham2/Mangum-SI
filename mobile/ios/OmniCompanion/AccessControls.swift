@@ -1,5 +1,41 @@
 import SwiftUI
 
+@MainActor
+private final class CompanionAccessReview: ObservableObject {
+    @Published var page: MobileAccessReviewPage?
+    private var answer: CheckedContinuation<Bool, Never>?
+    func present(_ page: MobileAccessReviewPage) async -> Bool {
+        if Task.isCancelled { return false }
+        return await withCheckedContinuation { continuation in
+            answer?.resume(returning: false)
+            answer = continuation; self.page = page
+        }
+    }
+    func finish(_ approved: Bool) { page = nil; let pending = answer; answer = nil; pending?.resume(returning: approved) }
+}
+
+private struct CompanionAccessReviewSheet: ViewModifier {
+    @ObservedObject var review: CompanionAccessReview
+    func body(content: Content) -> some View {
+        content.sheet(isPresented: Binding(get: { review.page != nil }, set: { if !$0 { review.finish(false) } })) {
+            if let page = review.page {
+                NavigationStack {
+                    VStack {
+                        Text(page.scope == "installation" ? "This Studio installation" : "This brain")
+                        ScrollView { Text(verbatim: page.detail).font(.system(.body, design: .monospaced))
+                            .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding() }
+                        HStack {
+                            Button("Decline change", role: .destructive) { review.finish(false) }
+                            Spacer()
+                            Button("Approve this exact page") { review.finish(true) }
+                        }.padding()
+                    }.navigationTitle("Page \(page.page) of \(page.pageCount)")
+                }.interactiveDismissDisabled()
+            }
+        }.onDisappear { review.finish(false) }
+    }
+}
+
 struct MobileAccessControlsView: View {
     @EnvironmentObject private var model: CompanionViewModel
     let brainID: String
@@ -12,15 +48,8 @@ struct MobileAccessControlsView: View {
     @State private var note: String?
     @State private var providerDraft: MobileModelCredential?
     @State private var newCredential = ""
-    @State private var googleWorkspaceReview: GoogleWorkspaceReview?
-    @State private var confirmingGoogleWorkspace = false
-
-    private struct GoogleWorkspaceReview {
-        let brainID: String
-        let brainName: String
-        let loadID: UUID
-        let revision: String
-    }
+    @StateObject private var accessReview = CompanionAccessReview()
+    @State private var credentialEndpoint = ""
 
     private var canReviewCurrentAccess: Bool {
         !working && snapshotReviewID == loadID && model.isPaired && model.selectedBrainID == brainID && snapshot?.brainId == brainID
@@ -29,11 +58,15 @@ struct MobileAccessControlsView: View {
     var body: some View {
         List {
             Section {
-                Text("Approve each change in the Studio window. Trusted native modules are managed in Studio.")
+                Text("Review every exact server page here before a change is applied. Native modules use the same activation safety gate.")
                     .font(.footnote)
                 if let note { Text(verbatim: note).foregroundStyle(.secondary) }
                 if working { ProgressView() }
                 Button("Refresh") { submit(nil) }.disabled(working)
+                NavigationLink("Advanced settings") { MobileAdvancedSettingsView(brainID: brainID) }.disabled(working)
+                ForEach(["codex-cli", "claude-cli"], id: \.self) { provider in
+                    NavigationLink("Sign in with " + provider) { MobileAuthenticationView(brainID: brainID, provider: provider, revision: nil) }.disabled(working)
+                }
             }
             if let snapshot {
                 if let acceleration = snapshot.acceleration, acceleration.revision > 0 {
@@ -80,26 +113,23 @@ struct MobileAccessControlsView: View {
                     Section("Model provider keys") {
                         ForEach(credentials) { row in
                             Button(row.label + (row.configured ? " · Replace key" : " · Save key")) {
-                                newCredential = ""; providerDraft = row
+                                newCredential = ""; credentialEndpoint = row.endpoint ?? ""; providerDraft = row
                             }
                         }
                     }.disabled(working)
                 }
                 if let workspace = snapshot.googleWorkspaceSignIn {
                     Section("Google Workspace") {
-                        Button("Request Google Workspace sign-in in Studio") {
-                            guard canReviewCurrentAccess else { return }
-                            googleWorkspaceReview = GoogleWorkspaceReview(brainID: snapshot.brainId, brainName: model.selectedBrainName,
-                                loadID: loadID, revision: workspace.revision)
-                            confirmingGoogleWorkspace = true
-                        }.disabled(!canReviewGoogleWorkspace)
+                        NavigationLink("Sign in with Google Workspace") {
+                            MobileAuthenticationView(brainID: brainID, provider: "google-workspace", revision: workspace.revision)
+                        }.disabled(!canReviewCurrentAccess)
                     }
                 }
                 if let names = snapshot.mcpConnectionNames, !names.servers.isEmpty {
                     Section("MCP connection names") {
                         ForEach(names.servers) { row in
                             NavigationLink {
-                                MobileMcpRenameView(connection: row, request: { label in
+                                MobileMcpRenameView(brainID: brainID, connection: row, request: { label in
                                     guard canReviewCurrentAccess, self.snapshot?.mcpConnectionNames?.revision == names.revision else { return false }
                                     submit(.renameMcpConnection(serverID: row.id, revision: names.revision, label: label))
                                     return true
@@ -139,7 +169,7 @@ struct MobileAccessControlsView: View {
                             accessLevelPicker(tool, selection: Binding(get: { levels[tool.id] ?? tool.level },
                                 set: { levels[tool.id] = $0 }))
                             if let chosen = levels[tool.id], chosen != tool.level {
-                                Button("Request change in Studio") { submit(.permission(toolID: tool.id, level: chosen, revision: snapshot.policyRevision)) }
+                                Button("Review change here") { submit(.permission(toolID: tool.id, level: chosen, revision: snapshot.policyRevision)) }
                             }
                         }
                     }
@@ -147,35 +177,26 @@ struct MobileAccessControlsView: View {
             }
         }
         .navigationTitle("Plugins and permissions")
+        .modifier(CompanionAccessReviewSheet(review: accessReview))
+        .onChange(of: model.selectedBrainID) { _ in accessReview.finish(false) }
         .task(id: loadID) { await refresh() }
-        .onChange(of: loadID) { _ in dismissGoogleWorkspaceReview() }
-        .onChange(of: model.selectedBrainID) { _ in dismissGoogleWorkspaceReview() }
-        .confirmationDialog("Open Google Workspace sign-in on Studio?", isPresented: $confirmingGoogleWorkspace,
-            titleVisibility: .visible, presenting: googleWorkspaceReview) { review in
-            Button("Request in Studio") {
-                guard canReviewCurrentAccess, review.brainID == brainID, review.loadID == loadID,
-                      let change = snapshot?.googleWorkspaceSignInChange(brainID: review.brainID, revision: review.revision) else { return }
-                dismissGoogleWorkspaceReview()
-                submit(change)
-            }
-            Button("Cancel", role: .cancel) { dismissGoogleWorkspaceReview() }
-        } message: { review in
-            Text(verbatim: "Request from “\(review.brainName)”. Google Workspace uses one shared account for this Studio installation. Approve the request in Studio, then complete Google consent in Studio’s browser. The companion receives no credentials or sign-in links. Tool permissions are unchanged.")
-        }
         .sheet(item: $providerDraft, onDismiss: { newCredential = "" }) { row in
             NavigationStack {
                 Form {
-                    Text("Studio must approve this change. Existing keys are never sent here, and saving does not enable a model.")
+                    Text("Review this change here. Existing keys are never sent here, and saving does not enable a model.")
+                    TextField("Optional custom/local endpoint", text: $credentialEndpoint).textInputAutocapitalization(.never).autocorrectionDisabled()
                     SecureField("API key", text: $newCredential).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button("Request save in Studio") {
+                    Button("Review and save") {
                         let value = newCredential
                         newCredential = ""; providerDraft = nil
-                        submit(.modelCredential(row, value))
+                        var selected = row; selected.endpoint = credentialEndpoint.isEmpty ? nil : credentialEndpoint
+                        submit(.modelCredential(selected, value))
                     }.disabled(newCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newCredential.utf8.count > 8192)
                     if row.configured && row.canRemove == true {
                         Button("Request key removal in Studio", role: .destructive) {
                             newCredential = ""; providerDraft = nil
-                            submit(.removeModelCredential(row))
+                            var selected = row; selected.endpoint = credentialEndpoint.isEmpty ? nil : credentialEndpoint
+                            submit(.removeModelCredential(selected))
                         }
                     }
                 }
@@ -184,8 +205,6 @@ struct MobileAccessControlsView: View {
             }
         }
     }
-
-    private func dismissGoogleWorkspaceReview() { confirmingGoogleWorkspace = false; googleWorkspaceReview = nil }
 
     private func submit(_ change: MobileAccessChange?) { request = change; loadID = UUID() }
 
@@ -200,9 +219,11 @@ struct MobileAccessControlsView: View {
             if let request = change {
                 let opensGoogleConsent: Bool
                 if case .googleWorkspaceSignIn = request { opensGoogleConsent = true } else { opensGoogleConsent = false }
-                note = opensGoogleConsent ? "Approve Google Workspace sign-in in Studio within 45 seconds."
-                    : "Review this exact change in Studio within 45 seconds."
-                let approved = try await model.withCompanionAccess(brainID: brainID) { try await $0.requestAccessChange(brainID: brainID, change: request) }
+                note = "Preparing the exact change for review here."
+                let review = accessReview
+                let approved = try await model.withCompanionAccess(brainID: brainID) {
+                    try await $0.reviewedAccessChange(brainID: brainID, change: request) { await review.present($0) }
+                }
                 guard generation == loadID else { return }
                 if opensGoogleConsent {
                     note = approved ? "Studio opened Google Workspace consent. Complete sign-in there."
@@ -222,15 +243,165 @@ struct MobileAccessControlsView: View {
     }
 }
 
+private struct MobileAuthenticationView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    let provider: String
+    let revision: String?
+    var serverID: String? = nil
+    @StateObject private var review = CompanionAccessReview()
+    @State private var authentication: MobileCompanionAuthentication?
+    @State private var callback = ""
+    @State private var working = false
+    @State private var note = ""
+    private var current: Bool { model.isPaired && model.selectedBrainID == brainID }
+
+    var body: some View {
+        Form {
+            Text("The installed provider owns sign-in and credentials. This does not enable a model or grant tools.")
+            if let auth = authentication {
+                Text(verbatim: auth.detail ?? auth.message).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                if let code = auth.userCode { Text(verbatim: "Device code: " + code).textSelection(.enabled) }
+                if let address = auth.authUrl ?? auth.verificationUrl, let url = URL(string: address) {
+                    Link("Open official provider sign-in", destination: url)
+                }
+                if auth.pending && auth.callbackRequired == true {
+                    Text(provider == "claude-cli" ? "Paste the single code returned by Claude." : "If the final localhost page cannot load on this device, paste its complete callback address.")
+                    SecureField(provider == "claude-cli" ? "Claude authorization code" : "Complete callback URL", text: $callback)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button("Complete this sign-in") { control(callback: callback) }.disabled(callback.isEmpty || working || !current)
+                }
+                Button("Refresh sign-in status") { refresh() }.disabled(working || !current)
+                if auth.pending { Button("Cancel this sign-in", role: .destructive) { control(callback: nil) }.disabled(working || !current) }
+            }
+            if authentication?.pending != true {
+                Button("Review starting sign-in") { start() }.disabled(working || !current)
+            }
+            if working { ProgressView() }
+            if !note.isEmpty { Text(verbatim: note) }
+        }.navigationTitle(provider + " sign-in")
+        .modifier(CompanionAccessReviewSheet(review: review))
+        .onChange(of: model.selectedBrainID) { _ in clear() }
+        .onChange(of: model.isPaired) { _ in clear() }
+        .onDisappear {
+            if let auth = authentication, auth.pending, current {
+                Task { _ = try? await model.withCompanionAccess(brainID: brainID) {
+                    try await $0.controlAuthentication(brainID: brainID, authenticationID: auth.id, callback: nil)
+                } }
+            }
+            clear()
+        }
+    }
+    private func clear() { review.finish(false); authentication = nil; callback = ""; note = "" }
+    private func start() {
+        guard current, !working else { return }; working = true
+        let review = self.review
+        Task {
+            defer { working = false }
+            do {
+                let saved = try await model.withCompanionAccess(brainID: brainID) {
+                    try await $0.startAuthentication(brainID: brainID, provider: provider, revision: revision, serverID: serverID) { await review.present($0) }
+                }
+                if current { authentication = saved; note = saved == nil ? "Sign-in request declined." : "Refresh status to see the provider’s progress." }
+            } catch { if current { note = error.localizedDescription } }
+        }
+    }
+    private func refresh() {
+        guard let auth = authentication, current, !working else { return }; working = true
+        Task {
+            defer { working = false }
+            do { let saved = try await model.withCompanionAccess(brainID: brainID) {
+                try await $0.authenticationStatus(brainID: brainID, authenticationID: auth.id)
+            }; if current { authentication = saved } } catch { if current { note = error.localizedDescription } }
+        }
+    }
+    private func control(callback: String?) {
+        guard let auth = authentication, current, !working else { return }; working = true
+        self.callback = ""
+        Task {
+            defer { working = false }
+            do { let saved = try await model.withCompanionAccess(brainID: brainID) {
+                try await $0.controlAuthentication(brainID: brainID, authenticationID: auth.id, callback: callback)
+            }; if current { authentication = saved } } catch { if current { note = error.localizedDescription } }
+        }
+    }
+}
+
+private struct MobileAdvancedSettingsView: View {
+    @EnvironmentObject private var model: CompanionViewModel
+    let brainID: String
+    @StateObject private var accessReview = CompanionAccessReview()
+    @State private var operations: [MobileAdvancedSettingOperation] = []
+    @State private var selection = ""
+    @State private var arguments = "{}"
+    @State private var result = ""
+    @State private var working = false
+    @State private var expanded = true
+    private var selected: MobileAdvancedSettingOperation? { operations.first { $0.id == selection } }
+
+    var body: some View {
+        Form {
+            DisclosureGroup("Advanced settings", isExpanded: $expanded) {
+                Text("Only registered typed operations are available. Native module configure/revoke and other changes use the same exact source-bound review.")
+                Picker("Registered operation", selection: $selection) {
+                    ForEach(operations) { row in Text(verbatim: row.label + " · " + row.id).tag(row.id) }
+                }
+                if let selected {
+                    Text(verbatim: "Scope: " + selected.scope + (selected.mutates ? " · Changes settings" : " · Read-only"))
+                    DisclosureGroup("Complete input schema") {
+                        Text(verbatim: selected.inputSchema).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
+                    TextEditor(text: $arguments).font(.system(.body, design: .monospaced))
+                        .textInputAutocapitalization(.never).autocorrectionDisabled().frame(minHeight: 180)
+                        .accessibilityLabel("Operation arguments JSON object")
+                    Button(selected.mutates ? "Review exact setting change" : "Inspect") { execute(selected) }
+                        .disabled(working || !model.isPaired || model.selectedBrainID != brainID)
+                }
+            }
+            if working { ProgressView() }
+            if !result.isEmpty {
+                Section("Actual server result") {
+                    Text(verbatim: result).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    ShareLink("Copy / export result", item: result)
+                }
+            }
+        }.navigationTitle("Advanced settings")
+        .modifier(CompanionAccessReviewSheet(review: accessReview))
+        .onChange(of: model.selectedBrainID) { _ in accessReview.finish(false) }
+        .task {
+            do {
+                operations = try await model.withCompanionAccess(brainID: brainID) { try await $0.advancedSettings(brainID: brainID) }
+                selection = operations.first?.id ?? ""
+            } catch { result = error.localizedDescription }
+        }
+    }
+
+    private func execute(_ operation: MobileAdvancedSettingOperation) {
+        guard !working else { return }
+        let arguments = self.arguments, review = accessReview
+        working = true
+        Task {
+            defer { working = false }
+            do {
+                result = try await model.withCompanionAccess(brainID: brainID) {
+                    try await $0.runAdvancedSetting(brainID: brainID, operation: operation, argumentsJSON: arguments) { await review.present($0) }
+                }
+            } catch { result = error.localizedDescription }
+        }
+    }
+}
+
 private struct MobileMcpRenameView: View {
     @Environment(\.dismiss) private var dismiss
+    let brainID: String
     let connection: MobileMcpConnectionNames.Connection
     let request: (String) -> Bool
     let reconnect: () -> Bool
     @State private var name: String
     @State private var stale = false
 
-    init(connection: MobileMcpConnectionNames.Connection, request: @escaping (String) -> Bool, reconnect: @escaping () -> Bool) {
+    init(brainID: String, connection: MobileMcpConnectionNames.Connection, request: @escaping (String) -> Bool, reconnect: @escaping () -> Bool) {
+        self.brainID = brainID
         self.connection = connection
         self.request = request
         self.reconnect = reconnect
@@ -250,7 +421,12 @@ private struct MobileMcpRenameView: View {
                 }.disabled(stale)
                 Text("Studio reviews the configured endpoint. Reconnecting does not sign in or run tools.").font(.footnote)
             }
-            Text("Studio reviews the old and new names. Use plain text without paths, URLs, or credentials.")
+            if connection.canRequestSignIn == true, let revision = connection.oauthRevision {
+                NavigationLink("Sign in with configured MCP provider") {
+                    MobileAuthenticationView(brainID: brainID, provider: "mcp-oauth", revision: revision, serverID: connection.id)
+                }
+            }
+            Text("Review the old and new names here. Use plain text without paths, URLs, or credentials.")
                 .font(.footnote)
             TextField("New display name", text: $name).textInputAutocapitalization(.never).autocorrectionDisabled()
             Button("Request rename in Studio") {
@@ -284,7 +460,7 @@ private struct MobileStudioInterfaceView: View {
             picker("Workspace layout", MobileStudioInterfacePreferences.arrangements, $draft.arrangement)
             Toggle("In-app notifications", isOn: $draft.notificationsEnabled)
             picker("Composer button during replies", MobileStudioInterfacePreferences.composerActions, $draft.busyComposerAction)
-            Button("Request save in Studio") { if request(draft) { dismiss() } else { stale = true } }
+            Button("Review and save") { if request(draft) { dismiss() } else { stale = true } }
                 .disabled(stale || draft == settings || !draft.valid)
             if stale { Text("The Studio settings changed. Go back and refresh.") }
         }
@@ -319,7 +495,7 @@ private struct MobileQuestionTimeoutView: View {
             Text("Eligible pending questions may use this policy. Explicit confirmations still require a response in Studio.").font(.footnote)
             Toggle("Use ordinary question timeouts", isOn: $enabled)
             TextField("Wait in seconds", text: $secondsText).keyboardType(.numberPad)
-            Button("Request save in Studio") {
+            Button("Review and save") {
                 if let seconds {
                     if request(enabled, seconds) { dismiss() } else { stale = true }
                 }
@@ -415,12 +591,12 @@ private struct MobileAgentFamilyAccessView: View {
         }
         .disabled(working)
         .confirmationDialog("Request agent family change", isPresented: $confirming, titleVisibility: .visible, presenting: pending) { review in
-            Button("Review in Studio", role: review.disabling ? .destructive : nil) {
+            Button("Review here", role: review.disabling ? .destructive : nil) {
                 if !working { submit(review.change) }
             }
             Button("Cancel", role: .cancel) {}
         } message: { review in
-            Text(verbatim: review.preview + "\n\nStudio must approve this exact change.")
+            Text(verbatim: review.preview + "\n\nReview the full server detail here before approving.")
         }
     }
 }
@@ -435,28 +611,39 @@ private struct MobileModelConnectionView: View {
     @State private var model: String
     @State private var output: String
     @State private var enabled: Bool
+    @State private var cli: String
+    @State private var resident: String
+    @State private var includeTask: Bool
+    @State private var includeActivity: Bool
+    @State private var maxCharacters: String
 
     init(settings: MobileModelConnections, row: MobileModelConnections.Channel, save: @escaping (MobileAccessChange) -> Void) {
         self.settings = settings; self.row = row; self.save = save
         _provider = State(initialValue: row.provider); _endpoint = State(initialValue: row.endpoint ?? "")
         _model = State(initialValue: row.model); _output = State(initialValue: String(row.maxOutputTokens))
         _enabled = State(initialValue: row.enabled)
+        _cli = State(initialValue: row.cliExecutable ?? "")
+        _resident = State(initialValue: row.localResidentBytes.map(String.init) ?? "")
+        _includeTask = State(initialValue: row.context?.includeTask ?? true)
+        _includeActivity = State(initialValue: row.context?.includeActivity ?? false)
+        _maxCharacters = State(initialValue: row.context?.maxCharacters.description ?? "")
     }
 
-    private var custom: Bool { settings.providers.first { $0.provider == provider }?.endpointMode == "public-https" }
+    private var custom: Bool { ["loopback", "public-https"].contains(settings.providers.first { $0.provider == provider }?.endpointMode ?? "") }
     private var cleanEndpoint: String { endpoint.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var cleanModel: String { model.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var moved: Bool { provider != row.provider || custom && cleanEndpoint != row.endpoint }
     private var ready: Bool {
         guard settings.providers.contains(where: { $0.provider == provider }), let count = Int(output),
-              (1...65536).contains(count), cleanModel.utf8.count <= 200 else { return false }
-        return (!custom || (cleanEndpoint.hasPrefix("https://") && cleanEndpoint.utf8.count <= 2048)) &&
+              (1...65536).contains(count), resident.isEmpty || (Int(resident).map { $0 >= 0 } ?? false),
+              maxCharacters.isEmpty || (Int(maxCharacters).map { $0 > 0 } ?? false) else { return false }
+        return (!custom || ((cleanEndpoint.hasPrefix("https://") || cleanEndpoint.hasPrefix("http://")) && cleanEndpoint.utf8.count <= 2048)) &&
             (moved || !enabled || !cleanModel.isEmpty)
     }
 
     var body: some View {
         Form {
-            Text("A new provider or URL starts disabled. Set local server addresses, sign-in, and RAM reservations in Studio.")
+            Text("Optional helper, not Omni’s brain. Review local/private URLs, model paths, CLI and memory reservations here. New providers and URLs start disabled.")
             Picker("Provider", selection: $provider) {
                 ForEach(settings.providers) { item in Text(verbatim: item.label).tag(item.provider) }
             }
@@ -466,11 +653,18 @@ private struct MobileModelConnectionView: View {
             }
             TextField("Model ID", text: $model).textInputAutocapitalization(.never).autocorrectionDisabled()
             TextField("Maximum output tokens", text: $output).keyboardType(.numberPad)
+            TextField("CLI executable (optional)", text: $cli).textInputAutocapitalization(.never).autocorrectionDisabled()
+            TextField("Local resident bytes (optional)", text: $resident).keyboardType(.numberPad)
+            Toggle("Include task context", isOn: $includeTask)
+            Toggle("Include activity context", isOn: $includeActivity)
+            TextField("Context maximum characters (optional)", text: $maxCharacters).keyboardType(.numberPad)
             Toggle("Enabled", isOn: Binding(get: { !moved && enabled }, set: { enabled = $0 })).disabled(moved)
-            Button("Request save in Studio") {
+            Button("Review and save") {
                 guard ready, let count = Int(output) else { return }
                 save(.modelConnection(channel: row.channel, revision: settings.revision, provider: provider,
-                    endpoint: custom ? cleanEndpoint : nil, model: cleanModel, enabled: !moved && enabled, maxOutputTokens: count))
+                    endpoint: custom ? cleanEndpoint : nil, model: cleanModel, enabled: !moved && enabled, maxOutputTokens: count,
+                    cliExecutable: cli.isEmpty ? nil : cli, localResidentBytes: Int(resident),
+                    context: Int(maxCharacters).map { .init(includeTask: includeTask, includeActivity: includeActivity, maxCharacters: $0) }))
                 dismiss()
             }.disabled(!ready)
         }.navigationTitle(row.channel.capitalized + " model")
@@ -489,6 +683,8 @@ private struct MobilePluginAccessView: View {
     @State private var loadID = UUID()
     @State private var working = false
     @State private var note: String?
+    @StateObject private var accessReview = CompanionAccessReview()
+    @State private var exportedSource: String?
 
     var body: some View {
         List {
@@ -498,6 +694,20 @@ private struct MobilePluginAccessView: View {
             if let detail {
                 Section("Installation") {
                     Text(verbatim: detail.plugin.version + " · " + detail.plugin.contentSha256).font(.caption)
+                    Button("Load complete installed source") {
+                        Task {
+                            do { exportedSource = try await model.withCompanionAccess(brainID: brainID) {
+                                try await $0.pluginSource(brainID: brainID, pluginID: pluginID, contentSha256: detail.plugin.contentSha256)
+                            } } catch { note = error.localizedDescription }
+                        }
+                    }
+                    if let exportedSource {
+                        ShareLink("Export package", item: exportedSource)
+                        NavigationLink("Edit installed source as new version") {
+                            MobilePluginDraftView(brainID: brainID, template: exportedSource, target: detail.plugin)
+                        }
+                        Text(verbatim: exportedSource).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                    }
                     if let template = usableDraftTemplate(detail.pluginDraftTemplate) {
                         NavigationLink("Draft a new version") {
                             MobilePluginDraftView(brainID: brainID, template: template, target: detail.plugin)
@@ -508,7 +718,7 @@ private struct MobilePluginAccessView: View {
                             submit(.global(detail.plugin, !detail.plugin.enabled))
                         }
                     } else {
-                        Text("Enable this plugin using Studio’s local native-module controls.")
+                        Text("This package cannot pass the current activation safety gate.")
                     }
                     ForEach(detail.versions.filter { $0.contentSha256 != detail.plugin.contentSha256 }) { version in
                         Button("Request version \(version.version) (starts disabled)") { submit(.version(detail.plugin, version)) }
@@ -527,7 +737,7 @@ private struct MobilePluginAccessView: View {
                         }
                         Button("Request per-brain access change") { submit(.instance(detail, enabled: enabled, capabilities: caps, tools: levels)) }
                     } else {
-                        Text(detail.canEnableGlobally ? "Enable the installed version before granting access." : "Grant access using Studio’s local native-module controls.")
+                        Text(detail.canEnableGlobally ? "Enable the installed version before granting access." : "This package cannot pass the current activation safety gate.")
                         if detail.instanceEnabled {
                             Button("Request disable for this brain") { submit(.instance(detail, enabled: false, capabilities: caps, tools: levels)) }
                         }
@@ -536,6 +746,8 @@ private struct MobilePluginAccessView: View {
             }
         }
         .navigationTitle(detail?.plugin.label ?? "Plugin access")
+        .modifier(CompanionAccessReviewSheet(review: accessReview))
+        .onChange(of: model.selectedBrainID) { _ in accessReview.finish(false) }
         .task(id: loadID) { await refresh() }
     }
 
@@ -549,8 +761,11 @@ private struct MobilePluginAccessView: View {
         request = nil
         do {
             if let request = change {
-                note = "Review this exact change in Studio within 45 seconds."
-                let approved = try await model.withCompanionAccess(brainID: brainID) { try await $0.requestAccessChange(brainID: brainID, change: request) }
+                note = "Preparing the exact change for review here."
+                let review = accessReview
+                let approved = try await model.withCompanionAccess(brainID: brainID) {
+                    try await $0.reviewedAccessChange(brainID: brainID, change: request) { await review.present($0) }
+                }
                 note = approved ? "Studio applied the approved change." : "Studio declined the change or the review expired."
             }
             let saved = try await model.withCompanionAccess(brainID: brainID) { try await $0.inspectPluginAccess(brainID: brainID, pluginID: pluginID) }
@@ -579,6 +794,7 @@ private struct MobilePluginDraftView: View {
     @State private var working = false
     @State private var saved = false
     @State private var note: String?
+    @StateObject private var accessReview = CompanionAccessReview()
 
     init(brainID: String, template: String, target: MobileAccessPlugin? = nil) {
         self.brainID = brainID; self.target = target; _source = State(initialValue: template)
@@ -588,20 +804,22 @@ private struct MobilePluginDraftView: View {
         Form {
             Section("Plugin package JSON") {
                 Text(target == nil ? "Edit the starter or paste a complete package." :
-                    "Enter a new version and the complete source; the installed source is not downloaded.")
+                    "Enter a new version and the complete source.")
                     .font(.footnote)
                 TextEditor(text: $source).font(.system(.body, design: .monospaced))
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .frame(minHeight: 260).accessibilityLabel("Plugin package JSON").disabled(working || saved)
-                Text("Use small text packages without credentials. For larger packages, binary parsers, or trusted modules, use Studio’s plugin maker.")
+                Text("Paste complete package JSON including native backend/application/training source. Every server review page must be approved here. Saving does not activate code.")
                     .font(.footnote)
             }
             if let note { Text(verbatim: note).foregroundStyle(.secondary) }
-            Button("Request save in Studio") {
+            Button("Review and save") {
                 request = source; sendID = UUID()
             }.disabled(working || saved || source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .navigationTitle(target == nil ? "Draft a plugin" : "Draft a new version")
+        .modifier(CompanionAccessReviewSheet(review: accessReview))
+        .onChange(of: model.selectedBrainID) { _ in accessReview.finish(false) }
         .task(id: sendID) { await submit() }
     }
 
@@ -609,11 +827,14 @@ private struct MobilePluginDraftView: View {
         guard let source = request else { return }
         request = nil; working = true
         defer { working = false }
-        note = "Review the complete source in Studio within 45 seconds. Saving does not activate code."
+        note = "Review every complete source page here. Saving does not activate code."
         let brainID = self.brainID
         let change = MobileAccessChange.pluginDraft(source: source, target: target)
         do {
-            saved = try await model.withCompanionAccess(brainID: brainID) { try await $0.requestAccessChange(brainID: brainID, change: change) }
+            let review = accessReview
+            saved = try await model.withCompanionAccess(brainID: brainID) {
+                try await $0.reviewedAccessChange(brainID: brainID, change: change) { await review.present($0) }
+            }
             note = saved ? "Studio saved the draft. No code was activated." : "Studio declined the change or the review expired."
         } catch {
             if !Task.isCancelled { note = error.localizedDescription }

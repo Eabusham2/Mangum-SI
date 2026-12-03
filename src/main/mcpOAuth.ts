@@ -33,6 +33,7 @@ interface Flow {
   completion?: Promise<void>;
   allowed: () => void;
   removeLifetime?: () => void;
+  relayRedirectUri?: string;
 }
 const credentialsKey = (id: string): string => `mcp:oauth:${id}`;
 const validToken = (value: unknown): value is string => typeof value === "string" &&
@@ -187,7 +188,8 @@ export class McpOAuthService {
       ...(metadata.refresh_token !== undefined ? { refreshToken: metadata.refresh_token as string } : {}),
       expiresAt: metadata.expires_in === undefined ? undefined : Date.now() + metadata.expires_in * 1000, scopes: grantedScopes };
   }
-  async begin(id: string, endpoint: string, input: McpOAuthStart, allowed: () => void, lifetime?: AbortSignal): Promise<McpOAuthStatus> {
+  async begin(id: string, endpoint: string, input: McpOAuthStart, allowed: () => void, lifetime?: AbortSignal,
+    relayAuthorizationUrl?: (url: string) => void | Promise<void>): Promise<McpOAuthStatus> {
     lifetime?.throwIfAborted();
     allowed();
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid MCP client configuration.");
@@ -259,9 +261,9 @@ export class McpOAuthService {
           assertFlow();
           await this.secrets.set(credentialsKey(id), JSON.stringify(next), assertFlow);
           assertFlow();
-          this.update(id, { state: "authorized", issuer: next.server.issuer, scopes: next.scopes, persistence: this.secrets.persistence() });
+          this.update(id, { state: "authorized", flowId: flow.id, issuer: next.server.issuer, scopes: next.scopes, persistence: this.secrets.persistence() });
         })().catch(() => {
-          if (this.flows.get(id) === flow) this.update(id, { state: "error", error: "The MCP login could not finish. Retry sign-in." });
+          if (this.flows.get(id) === flow) this.update(id, { state: "error", flowId: flow.id, error: "The MCP login could not finish. Retry sign-in." });
         }).finally(() => this.finish(id, flow));
       });
       flow.listener = listener;
@@ -273,6 +275,9 @@ export class McpOAuthService {
       const address = listener.address();
       if (!address || typeof address === "string") throw new Error("OAuth callback could not bind a local port.");
       redirectUri = `http://127.0.0.1:${address.port}/oauth/callback`;
+      if (relayAuthorizationUrl) {
+        flow.relayRedirectUri = redirectUri;
+      }
       const prior = await this.read(id);
       const reused = prior?.resource === discovery.resource && prior.server.issuer === discovery.server.issuer ? prior : undefined;
       let clientId = input.clientId ?? reused?.clientId;
@@ -312,7 +317,8 @@ export class McpOAuthService {
       }
       await this.validateURL(authorizationURL);
       controller.signal.throwIfAborted(); allowed();
-      await this.options.openBrowser(authorizationURL.href);
+      if (relayAuthorizationUrl) await relayAuthorizationUrl(authorizationURL.href);
+      else await this.options.openBrowser(authorizationURL.href);
       return this.status(id);
     } catch (error) {
       const current = this.flows.get(id) === flow;
@@ -320,6 +326,31 @@ export class McpOAuthService {
       if (current) this.update(id, { state: "error", error: error instanceof Error ? error.message : "The MCP login could not start." });
       throw error;
     }
+  }
+
+  /** Forward only this source-guarded owned listener's exact callback. The listener still
+   * verifies PKCE state, issuer, single-use code and the live pairing authority. */
+  async completeCompanionRelay(id: string, flowId: string, callbackUrl: string): Promise<McpOAuthStatus> {
+    const flow = this.flows.get(id);
+    if (!flow || flow.id !== flowId || !flow.relayRedirectUri ||
+        flow.consumed || typeof callbackUrl !== "string" || callbackUrl.length > 32_000)
+      throw new Error("This sign-in relay is no longer current.");
+    const expected = new URL(flow.relayRedirectUri), target = new URL(callbackUrl);
+    if (target.origin !== expected.origin || target.pathname !== expected.pathname || target.username || target.password || target.hash)
+      throw new Error("Paste only the complete callback URL from this sign-in.");
+    flow.allowed(); flow.controller.signal.throwIfAborted();
+    // No caller-selected host/port is fetched: only the flow-owned loopback listener.
+    const response = await fetch(expected.href + target.search, { redirect: "error",
+      signal: AbortSignal.any([flow.controller.signal, AbortSignal.timeout(15_000)]) });
+    await response.body?.cancel();
+    if (!response.ok) throw new Error("The provider rejected this sign-in callback.");
+    await flow.completion;
+    return this.status(id);
+  }
+
+  cancelCompanionRelay(id: string, flowId: string): boolean {
+    const flow = this.flows.get(id);
+    return flow?.id === flowId && Boolean(flow.relayRedirectUri) ? this.cancel(id) : false;
   }
   private finish(id: string, flow: Flow): void {
     flow.removeLifetime?.();

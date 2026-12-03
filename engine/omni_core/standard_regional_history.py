@@ -20,6 +20,7 @@ from .standard_regional import (StandardRegionalRevisiting, StandardRegionalStat
     StandardRegionalCleanupError)
 from .standard_regional_eligibility import (StandardRegionalContribution, validate_contribution,
     contribution_values, copy_contribution)
+from .accelerator_storage import OPTIONAL_STORAGE_BACKENDS
 
 
 FORMAT = "omni-standard-regional-history"
@@ -54,7 +55,8 @@ class StandardRegionalSource:
     def __init__(self, runtime, window, *, generated_length, window_start=0, exact_count=0,
             exact_proof=None, cue=None, internal_cycle=0):
         if (type(runtime) is not StandardRegionalRevisiting or not isinstance(window, torch.Tensor) or window.ndim != 2 or window.shape[0] < 1
-                or window.shape[1] < 1 or window.dtype != torch.long or window.device.type not in ("cpu", "mps", "cuda")
+                or window.shape[1] < 1 or window.dtype != torch.long
+                or window.device.type not in {"cpu", "mps", "cuda"} | OPTIONAL_STORAGE_BACKENDS
                 or any(type(value) is not int or value < 0 for value in (generated_length, window_start, exact_count, internal_cycle))
                 or window_start >= generated_length or window.shape[1] != generated_length - window_start + exact_count):
             raise ValueError("Standard regional source has another exact token frontier")

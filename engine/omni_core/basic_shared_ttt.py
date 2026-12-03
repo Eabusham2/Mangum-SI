@@ -15,11 +15,14 @@ import math
 import torch
 from torch.nn import functional as F
 
+from . import basic_weight_protection as ewc
+
 
 FIELD = "basic_shared_ttt"
 OWNER = "_basic_shared_ttt"
 WIDTH, HIDDEN, LITERALS, TILE = 8, 16, 256, 16
 SHAPES = ((WIDTH, WIDTH), (HIDDEN, WIDTH), (WIDTH, HIDDEN), (LITERALS, WIDTH))
+REPLAY_RAM = 512 * 1024 + ewc.working_ram(SHAPES)
 ATTENTION_GAIN, LOGIT_GAIN, LOGIT_LIMIT = 0.125, 0.25, 0.5
 _READ = ContextVar("basic_shared_ttt_read", default=None)
 _REPLAY = ContextVar("basic_shared_ttt_replay", default=None)
@@ -33,6 +36,7 @@ class SharedWeights:
     gates: torch.Tensor
     surprise: float = math.log(LITERALS)
     revision: int = 0
+    protection: ewc.Protection | None = None
 
     @classmethod
     def empty(cls):
@@ -57,12 +61,22 @@ def _forward(weights, feature):
     return F.linear(feature, linear) + F.linear(inner, up), hidden, inner
 
 
+def _hidden_adjoint(weights, hidden, error):
+    derivative = 0.5 * (1 + torch.erf(hidden / math.sqrt(2))) + (
+        hidden * torch.exp(-0.5 * hidden.square()) / math.sqrt(2 * math.pi))
+    return (error @ weights[2]) * derivative
+
+
 def _back(weights, feature, hidden, inner, error):
     # Analytical adjoints keep the native packed backward journal and its
     # saved-tensor hooks entirely separate from this small online learner.
-    derivative = 0.5 * (1 + torch.erf(hidden / math.sqrt(2))) + (
-        hidden * torch.exp(-0.5 * hidden.square()) / math.sqrt(2 * math.pi))
-    return error.T @ feature, ((error @ weights[2]) * derivative).T @ feature, error.T @ inner
+    return error.T @ feature, _hidden_adjoint(weights, hidden, error).T @ feature, error.T @ inner
+
+
+def _diagonal(weights, feature, hidden, inner, error):
+    return (ewc.outer_diagonal(error, feature),
+            ewc.outer_diagonal(_hidden_adjoint(weights, hidden, error), feature),
+            ewc.outer_diagonal(error, inner))
 
 
 def read_latent(state, query):
@@ -78,7 +92,7 @@ def read_scores(state, features):
     return _raw_scores(state.weights, x, _forward(state.weights, x)[0]).clamp(-LOGIT_LIMIT, LOGIT_LIMIT)
 
 
-def _token_gradient(weights, x, base, targets, offset):
+def _token_gradient(weights, x, base, targets, offset, *, measure=False):
     latent, hidden, inner = _forward(weights, x)
     raw = _raw_scores(weights, x, latent)
     final = base.clone()
@@ -88,13 +102,19 @@ def _token_gradient(weights, x, base, targets, offset):
     error[torch.arange(len(targets)), targets] -= 1
     error = error[:, offset:offset + LITERALS] * (LOGIT_GAIN / len(targets))
     error *= raw.abs() < LOGIT_LIMIT
-    return (*_back(weights, x, hidden, inner, error @ weights[3]), error.T @ (x + latent)), loss
+    gradients = (*_back(weights, x, hidden, inner, error @ weights[3]), error.T @ (x + latent))
+    if not measure:
+        return gradients, loss, None
+    per_example = error * len(targets)
+    return gradients, loss, (*_diagonal(weights, x, hidden, inner, per_example @ weights[3]),
+                             ewc.outer_diagonal(per_example, x + latent))
 
 
 class WriteBatch:
-    def __init__(self, before):
+    def __init__(self, before, *, durable=True):
         self.before = before
         self.associative = [torch.zeros_like(weight) for weight in before.weights[:3]]
+        self.associative_diagonal = [torch.zeros_like(weight) for weight in before.weights[:3]] if durable else None
         self.layers = 0
 
     @torch.no_grad()
@@ -103,9 +123,14 @@ class WriteBatch:
         # a fresh per-layer copy or a state modified by a previous layer.
         x, target = _features(key), _features(value)
         predicted, hidden, inner = _forward(self.before.weights, x)
+        error = predicted - target
         for total, grad in zip(self.associative,
-                _back(self.before.weights, x, hidden, inner, (predicted - target) / len(x))):
+                _back(self.before.weights, x, hidden, inner, error / len(x))):
             total.add_(grad)
+        if self.associative_diagonal is not None:
+            for total, moment in zip(self.associative_diagonal,
+                    _diagonal(self.before.weights, x, hidden, inner, error)):
+                total.add_(moment)
         self.layers += 1
 
     @torch.no_grad()
@@ -118,7 +143,9 @@ class WriteBatch:
         # A held-out causal position can tune the write gates. It is not
         # included in the supervised update used for that gate comparison.
         split = max(1, len(targets) * 3 // 4)
-        gradients, loss = _token_gradient(before.weights, x[:split], logits[:split], targets[:split], offset)
+        durable = self.associative_diagonal is not None
+        gradients, loss, diagonal = _token_gradient(before.weights, x[:split], logits[:split], targets[:split],
+                                                    offset, measure=durable)
         gradients = tuple((g + (0.5 / self.layers) * self.associative[i]).clamp(-0.5, 0.5)
                           if i < 3 else g.clamp(-0.5, 0.5) for i, g in enumerate(gradients))
         if not math.isfinite(loss) or not all(torch.isfinite(g).all() for g in gradients):
@@ -129,19 +156,31 @@ class WriteBatch:
         step, momentum, decay = probability * slopes
         velocity = tuple(momentum * v - step * gradient for v, gradient in zip(before.velocity, gradients))
         proposal = tuple((1 - decay) * w + v for w, v in zip(before.weights, velocity))
-        weights = tuple(w.clamp(-4, 4) for w in proposal)
+        prior = before.protection if durable else None
+        corrected = tuple(ewc.protect(w, prior, i) for i, w in enumerate(proposal))
+        weights = tuple(w.clamp(-4, 4) for w in corrected)
         gates = before.gates
         if split < len(targets):
-            heldout, _ = _token_gradient(weights, x[split:], logits[split:], targets[split:], offset)
+            heldout, _, _ = _token_gradient(weights, x[split:], logits[split:], targets[split:], offset)
             derivative = torch.zeros_like(gates)
-            for g, raw, incoming, v, w in zip(heldout, proposal, gradients, before.velocity, before.weights):
+            for i, (g, raw, incoming, v, w) in enumerate(zip(heldout, corrected, gradients,
+                                                           before.velocity, before.weights)):
                 g = g * (raw.abs() < 4)
+                if prior is not None:
+                    g = g * (1 - ewc.shrinkage(prior, i))
                 derivative += torch.stack((-(g * incoming).sum(), (g * v).sum(), -(g * w).sum()))
             derivative *= slopes * probability * (1 - probability)
             if torch.isfinite(derivative).all():
                 gates = (gates - 0.4 * derivative.clamp(-0.25, 0.25)).clamp(-6, 6)
+        next_protection = None
+        if durable:
+            # Independent observed examples of the two existing objectives.
+            diagonal = tuple(d + (0.25 / self.layers) * v for d, v in zip(diagonal, self.associative_diagonal)) + diagonal[3:]
+            next_protection = ewc.consolidate(prior, weights, diagonal)
+            if next_protection is None:
+                return before
         return SharedWeights(weights, velocity, gates, 0.95 * before.surprise + 0.05 * min(loss, 64),
-                             before.revision + 1)
+                             before.revision + 1, next_protection)
 
 
 def _fence(brain):
@@ -151,12 +190,15 @@ def _fence(brain):
 
 def encode_state(state, fence):
     values = torch.cat([tensor.detach().reshape(-1) for tensor in (*state.weights, *state.velocity, state.gates)])
-    return {"version": 1, "fence": fence, "revision": state.revision, "surprise": state.surprise,
-            "values": b64encode(values.numpy().tobytes()).decode("ascii")}
+    record = {"version": 1, "fence": fence, "revision": state.revision, "surprise": state.surprise,
+              "values": b64encode(values.numpy().tobytes()).decode("ascii")}
+    if state.protection is not None:
+        record[ewc.FIELD] = ewc.encode(state.protection)
+    return record
 
 
-def decode_state(record, fence):
-    if (type(record) is not dict or record.get("version") != 1 or record.get("fence") != fence
+def decode_state(record, fence, *, include_protection=True):
+    if (type(record) is not dict or record.get("version") != 1 or "fence" not in record or record["fence"] != fence
             or type(record.get("revision")) is not int or not 0 < record["revision"] < (1 << 53)
             or type(record.get("surprise")) not in (int, float) or not 0 < record["surprise"] <= 64):
         return None
@@ -176,7 +218,12 @@ def decode_state(record, fence):
     if not all(bool((value.abs() <= (6 if i == 8 else 4)).all()) for i, value in enumerate(views)):
         return None
     tensors = tuple(value.reshape(shape) for value, shape in zip(views, shapes))
-    return SharedWeights(tensors[:4], tensors[4:8], tensors[8], float(record["surprise"]), record["revision"])
+    prior = None
+    if include_protection and ewc.FIELD in record:
+        prior = ewc.decode(record[ewc.FIELD], SHAPES, limit=4)
+        if prior is None:
+            return None
+    return SharedWeights(tensors[:4], tensors[4:8], tensors[8], float(record["surprise"]), record["revision"], prior)
 
 
 def metadata(brain):
@@ -185,8 +232,10 @@ def metadata(brain):
 
 
 def restore(brain, record):
-    if decode_state(record, _fence(brain)) is not None:
-        setattr(brain, OWNER, record)
+    fence = _fence(brain)
+    with ewc.reserve_restore(brain, record, fence, SHAPES):
+        if decode_state(record, fence) is not None and _fence(brain) == fence:
+            setattr(brain, OWNER, record)
 
 
 def _targets(brain):
@@ -204,7 +253,7 @@ def chat_scope(brain):
             yield
             return
         with brain.resource_policy.reserve_ram(256 * 1024, "Basic shared fast-weight read workspace"):
-            state = decode_state(record, fence)
+            state = decode_state(record, fence, include_protection=False)
             if state is not None:
                 digest = hashlib.sha256(record["values"].encode("ascii")).hexdigest()
                 _READ.set((brain, _targets(brain), state, digest))
@@ -232,7 +281,7 @@ def replay_scope(brain, *, fresh):
     if not fresh or not brain.config.online_learning:
         yield None
         return
-    with brain.resource_policy.reserve_ram(512 * 1024, "Basic shared fast-weight replay"):
+    with brain.resource_policy.reserve_ram(REPLAY_RAM, "Basic shared fast-weight replay"):
         fence = _fence(brain)
         state = decode_state(getattr(brain, OWNER, None), fence) or SharedWeights.empty()
         run = _Replay(brain, _targets(brain), state, fence, state.revision)
@@ -245,7 +294,10 @@ def replay_scope(brain, *, fresh):
 
 def commit_replay(brain, run):
     if run is not None and run.brain is brain and run.state.revision > run.before_revision and _fence(brain) == run.fence:
-        setattr(brain, OWNER, encode_state(run.state, run.fence))
+        with brain.resource_policy.reserve_ram(ewc.working_ram(SHAPES), "Basic shared fast-weight publication"):
+            record = encode_state(run.state, run.fence)
+            if _fence(brain) == run.fence:
+                setattr(brain, OWNER, record)
 
 
 @contextmanager

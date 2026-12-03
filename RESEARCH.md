@@ -120,12 +120,25 @@ gradient journals are admitted under RCC; successful publication changes
 existing native parameters. Native plasticity may still affect resource use;
 unchanged latency after learning is not promised.
 
+### v2 cortical design references
+
+[Dendrify](https://www.nature.com/articles/s41467-022-35747-8) illustrates
+reduced dendritic computation. A [rat hippocampal study](https://elifesciences.org/articles/10778)
+inspired the 26-level design choice, not a universal synaptic-strength count.
+[Homeostatic circuit research](https://pmc.ncbi.nlm.nih.gov/articles/PMC7533694/)
+informs the distinction between computational stability and simulating
+biological health limits. These references do not validate trained behavior.
+See the [architecture reference](docs/ARCHITECTURE.md) for Omni's design.
+
 ### v2 optional execution frameworks
 
-[Backend compatibility decisions](docs/v2/backend-research-dispositions.md)
-record the reviewed MLX, vLLM, DeepSpeed and NPU interfaces. Existing direct
-packed Metal and canonical native collectives remain supported source paths;
-additional adapters are not silently enabled. A device's usable tensor storage
+[MLX custom Metal kernels](https://ml-explore.github.io/mlx/build/html/dev/custom_metal_kernels.html),
+[vLLM model registration](https://docs.vllm.ai/en/stable/contributing/model/registration/),
+[DeepSpeed ZeRO configuration](https://www.deepspeed.ai/docs/config-json/#zero-optimizations-for-fp16-training),
+and [PyTorch backend registration](https://docs.pytorch.org/tutorials/advanced/privateuseone.html)
+are interface references, not drop-in execution adapters for Omni's mutable
+packed state. The [native kernels](docs/v2/native-kernels.md) and canonical
+collectives retain their existing contracts. A device's usable tensor storage
 does not imply a native packed arithmetic kernel. New backend defaults require
 representation-preserving, end-to-end resource and correctness evidence.
 

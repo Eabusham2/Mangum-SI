@@ -18,15 +18,16 @@ from typing import Any, Dict
 import unittest
 from unittest.mock import patch
 
-from test_chat_output_custody import ChatOutputMaterializationCases, output, PACKAGE
+from test_chat_output_custody import output, PACKAGE
+import test_chat_output_custody as _fixture_chat_output_custody
 
 wire = importlib.import_module(PACKAGE + ".chat_output_wire")
 
 
 class ChatOutputWirePositive(unittest.TestCase):
-    setUp = ChatOutputMaterializationCases.setUp
-    completed = ChatOutputMaterializationCases.completed
-    params = ChatOutputMaterializationCases.params
+    setUp = _fixture_chat_output_custody.ChatOutputMaterializationCases.setUp
+    completed = _fixture_chat_output_custody.ChatOutputMaterializationCases.completed
+    params = _fixture_chat_output_custody.ChatOutputMaterializationCases.params
 
     def sender(self):
         path = Path(__file__).resolve().parents[2] / "engine" / "worker.py"

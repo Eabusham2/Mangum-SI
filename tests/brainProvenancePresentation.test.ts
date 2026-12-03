@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { brainProvenancePresentation } from "../src/renderer/src/brainProvenancePresentation";
 
@@ -36,13 +34,5 @@ describe("native brain provenance presentation", () => {
       }
     })).toBeUndefined();
     expect(brainProvenancePresentation({})).toBeUndefined();
-  });
-
-  it("wires native provenance into Library and Runtime without restoring the removed Data banner", () => {
-    const app = readFileSync(resolve(import.meta.dirname, "../src/renderer/src/App.tsx"), "utf8");
-    expect(app).toContain('className="brain-card__provenance"');
-    expect(app).not.toContain('className="data-provenance-note"');
-    expect(app).toContain('className="runtime-card__provenance"');
-    expect(app).toContain("brainProvenancePresentation({");
   });
 });

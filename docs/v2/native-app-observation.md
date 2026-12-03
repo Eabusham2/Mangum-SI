@@ -123,7 +123,7 @@ object in its generation context.
   check remains separate. Future bounded runs now flush their measured packed
   hash evidence before reload rather than losing all partial telemetry.
 - Node/Python cross-language ordered frontier hashing has a fixed Unicode
-  fixture in `tests/nativeAppObservation.test.ts`; all three hash cases passed
+  fixture in `tests/mcpAppObservationNativeIds.test.ts`; all three hash cases passed
   in 5 ms. Two existing constructor-free ordinary replay-index cases passed
   in 0.005 s. No broad inference/replay suite was run.
 

@@ -40,7 +40,9 @@ def _tensors(value):
 
 
 class _ReadOnly(TorchDispatchMode):
-    def __init__(self, storage): self.storages = frozenset(storage if type(storage) is tuple else (storage,))
+    def __init__(self, storage):
+        super().__init__()
+        self.storages = frozenset(storage if type(storage) is tuple else (storage,))
     def __torch_dispatch__(self, function, types, args=(), kwargs=None):
         kwargs = {} if kwargs is None else kwargs
         for index, argument in enumerate(function._schema.arguments):
@@ -52,11 +54,22 @@ class _ReadOnly(TorchDispatchMode):
 
 
 @contextmanager
+def _source_storage_fence(storages):
+    # A joined Standard wave has already installed one actual read-only
+    # mode on this lane. Nested reads must not change process-global Torch
+    # presence flags while another lane is executing native operations.
+    from .standard_best_work_cohort import current_standard_source_lane
+    lane = current_standard_source_lane()
+    with (lane.protect(storages) if lane is not None else _ReadOnly(storages)):
+        yield
+
+
+@contextmanager
 def standard_source_read_fence(values):
     """Hold every selected activity storage before any resource callback."""
     values = tuple(values)
     before = tuple(_binding(value) for value in values)
-    with _ReadOnly(tuple(binding[1] for binding in before)):
+    with _source_storage_fence(tuple(binding[1] for binding in before)):
         yield
         if tuple(_binding(value) for value in values) != before:
             raise ValueError("Standard selected source closure changed during validation")
@@ -133,6 +146,11 @@ class StandardRegionalTensorReader:
 
     @property
     def reading(self):
+        from .standard_best_work_cohort import current_standard_source_lane
+        lane = current_standard_source_lane()
+        if lane is not None:
+            reader = lane.reader(self)
+            if reader is not self: return reader.reading
         with self._lock: return self._reading
 
     @staticmethod
@@ -163,6 +181,11 @@ class StandardRegionalTensorReader:
             return self
 
     def digest(self, value, *, _qualify_bulk_image=False):
+        from .standard_best_work_cohort import current_standard_source_lane
+        lane = current_standard_source_lane()
+        if lane is not None:
+            reader = lane.reader(self)
+            if reader is not self: return reader.digest(value, _qualify_bulk_image=_qualify_bulk_image)
         if value is None: return hashlib.sha256(b"no-regional-cue").hexdigest()
         if _qualify_bulk_image is not False:
             # Bind the optional reader before the genuine admission can
@@ -173,7 +196,7 @@ class StandardRegionalTensorReader:
             expected = _binding(value)
             self._reading = True
             try:
-                with _ReadOnly(expected[1]):
+                with _source_storage_fence((expected[1],)):
                     if value.device.type != "cpu": self.admit_device(CHUNK_BYTES, value.device)
                     if _binding(value) != expected: raise ValueError("Standard original device source changed during admission")
                     digest = hashlib.sha256(str((tuple(value.shape), str(value.dtype))).encode())
@@ -215,6 +238,11 @@ class StandardRegionalTensorReader:
         token rows use one transfer per <=64 KiB run, not one GPU command per
         token. No whole CPU window or accelerator gather is constructed.
         """
+        from .standard_best_work_cohort import current_standard_source_lane
+        lane = current_standard_source_lane()
+        if lane is not None:
+            reader = lane.reader(self)
+            if reader is not self: return reader.column_digests(value)
         if type(value) is not torch.Tensor or value.ndim != 2 or value.shape[0] < 1:
             raise ValueError("Standard column identity needs its actual token matrix")
         with self._lock:
@@ -222,7 +250,7 @@ class StandardRegionalTensorReader:
             expected = _binding(value)
             self._reading = True
             try:
-                with _ReadOnly(expected[1]):
+                with _source_storage_fence((expected[1],)):
                     if value.device.type != "cpu": self.admit_device(CHUNK_BYTES, value.device)
                     if _binding(value) != expected: raise ValueError("Standard token columns changed during admission")
                     header = str(((value.shape[0],), str(value.dtype))).encode()

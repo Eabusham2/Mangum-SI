@@ -65,8 +65,7 @@ existing activity state.
 
 ## Verification boundary
 
-`test_weighted_sparse_router.py`, `test_sparse_router_state.py`,
-`test_sparse_router_replay.py` and `test_router_state_paging.py` cover tiny
+`test_sparse_router_state.py` and `test_router_state_paging.py` retain tiny
 arithmetic/storage fixtures: signed recurrence, incremental timing, weakening,
 resistance, independent repeated paths, migration, growth, paging, diagnostics
 and exact rollback. One fixture constructs two tiny projections to check their

@@ -55,7 +55,7 @@ class NapCoreTargetTests(unittest.TestCase):
             self.assertIn("decoder.regions." + str(index) + ".decoder.blocks.0.feed_forward.down", paths)
         self.assertIn("decoder.workspace_exchange", paths)
 
-    def test_old_saved_receiving_contacts_stay_present_but_are_not_direct_core_targets(self):
+    def test_saved_receiving_base_is_durable_without_selecting_temporary_slots(self):
         old = importlib.import_module(PACKAGE + ".nap_memory")
         decoder = self.leaf(); ffn = decoder.blocks[0].feed_forward
         with M.native_packed_initialization(torch.Generator().manual_seed(11)):
@@ -65,8 +65,10 @@ class NapCoreTargetTests(unittest.TestCase):
         ffn.nap_levels = torch.nn.ModuleList((level,))
         nodes = tuple(decoder.modules())
         targets = T.select_nap_core_targets(types.SimpleNamespace(decoder=decoder))
-        self.assertEqual(len(targets), 2)
-        self.assertTrue(all(".nap_levels." not in path for path, _ in targets))
+        self.assertEqual(len(targets), 5)
+        memory = [path for path, _ in targets if ".nap_levels." in path]
+        self.assertEqual(memory, ["decoder.blocks.0.feed_forward.nap_levels.0.experts.0.a",
+            "decoder.blocks.0.feed_forward.nap_levels.0.experts.0.b", "decoder.blocks.0.feed_forward.nap_levels.0.routes.0"])
         self.assertEqual(tuple(decoder.modules()), nodes); self.assertIs(ffn.nap_levels[0].experts[0], expert)
 
     def test_exact_target_binding_rejects_replaced_or_extra_core_owner(self):

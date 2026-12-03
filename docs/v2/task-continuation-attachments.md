@@ -42,6 +42,6 @@ On 2026-10-13, fourteen new actual small SQLite/file and synthetic-controller ca
 
 Covered: original descriptors/blob identity, unrelated/unsent exclusion, successor-owned files, transitive scope, lost ACK/idempotence, mismatched input rejection, genuine warm and zero-token yield, normal-completion/forged-ID refusal, Fresh and same-epoch revocation during pending reads, safe mixed-owner presentation, actual workspace export/adoption, dormant exact-resume activation, same-owner recovery, distinct merge custody, alias tamper rejection, current ToolExecutor Off policy and immutable native-audio source identity without capture regrant.
 
-Files: `tests/taskContinuationAttachments.test.ts`, `tests/taskContinuationResume.test.ts`.
+Those runs used a now-retired attachment-flow fixture and `tests/taskContinuationResume.test.ts`.
 
 Not performed: model loading/training/generation, real microphone input, live neural task-file use after Steer, packaged-platform acceptance, CI, commit or publication. A helper/store fixture verifies the main-only resume contract; it does not substitute for a real native saved-cursor/attachment end-to-end run. The larger attachment and Send/Queue/Steer feature rows therefore remain open.

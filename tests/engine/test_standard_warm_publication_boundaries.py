@@ -13,7 +13,7 @@ from omni_core import brain as B
 from omni_core import connected_execution as E
 from omni_core import connected_execution_owner as O
 from omni_core import full_merge as F
-from test_standard_participant_provenance_boundaries import StandardParticipantProvenanceBoundaryCases as Lifecycle
+import test_standard_participant_provenance_boundaries as _fixture_standard_participant_provenance_boundaries
 
 
 def source(function):
@@ -25,9 +25,9 @@ def calls(tree):
 
 
 class StandardWarmPublicationBoundaryCases(unittest.TestCase):
-    setUp = Lifecycle.setUp
-    cleanup_fixture = Lifecycle.cleanup_fixture
-    limits = Lifecycle.limits
+    setUp = _fixture_standard_participant_provenance_boundaries.StandardParticipantProvenanceBoundaryCases.setUp
+    cleanup_fixture = _fixture_standard_participant_provenance_boundaries.StandardParticipantProvenanceBoundaryCases.cleanup_fixture
+    limits = _fixture_standard_participant_provenance_boundaries.StandardParticipantProvenanceBoundaryCases.limits
 
     def test_warm_index_observer_requires_actual_assembler_frame_not_fieldless_root_or_unissued_actor(self):
         root = object.__new__(B.AdaptiveBrain)  # FIELDLESS forgery refusal only; no assembled Brain

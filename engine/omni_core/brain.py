@@ -18725,7 +18725,8 @@ class AdaptiveBrain:
             # This is the exact deployed action route: the complete bounded
             # runtime prompt plus the same recalled, working, sensory, and
             # capability-conditioned memory used by generation.
-            with reply_stage(self, "routing-forward", pinned=False):
+            from .basic_request_adaptation import capture_input as capture_basic_request
+            with capture_basic_request(self, clean, prompt_ids, admitted_input), reply_stage(self, "routing-forward", pinned=False):
                 routing_output = self.decoder(
                     prompt_ids,
                     memory_bias=internal_memory,
@@ -19190,6 +19191,10 @@ class AdaptiveBrain:
             else:
                 from .execution_rng import restore_execution_rng
                 restore_execution_rng(payload["globalRng"], self.device)
+        from .basic_request_adaptation import FIELD as BASIC_REQUEST_ADAPTATION, restore as restore_basic_request
+        if BASIC_REQUEST_ADAPTATION in continuation:
+            restore_basic_request(self, continuation[BASIC_REQUEST_ADAPTATION], context["clean"],
+                context["prompt_ids"], context["admitted_input"])
         self._activity_now()
         assemblies = RecalledIdSequence(context["recalled"], prefix=str(context["experience"].get("assembly_id", context["experience"]["idea_id"])))
         assemblies.source_turn_id = turn_id

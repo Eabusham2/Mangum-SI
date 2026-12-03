@@ -3,12 +3,6 @@
 Additive combined layers, aggregate zoom and exact membership source/evidence:
 [whole-brain-multiresolution.md](whole-brain-multiresolution.md).
 
-2026-10-15. Source/synthetic evidence only; no native brain construction, Load,
-training, decoder execution or hardware operation was performed in this lane.
-Root owns the unified primary canvas, desktop integration and visual evidence.
-The ordinary public documentation corpus remains version 20 until root updates
-it separately.
-
 ## One graph, distinct evidence
 
 The adapter composes actual registered cortical owners, sparse neurons,
@@ -52,8 +46,8 @@ channel mapping is not recorded, so the response reports it unavailable.
 `publish_whole_brain_catalog(brain, fresh_metadata, engine_path, *, admit,
 reserve_disk, cancelled=None, tensor_registry=...)` is a save hook, after current
 mutable/substrate/connected pointers are staged and before atomic `brain.json`.
-Root passes the existing `core` and `plasticity` writer registries, not a new
-state-dict copy. `InspectionScratch` enters and retains incremental RAM escrow
+The save hook receives the existing `core` and `plasticity` writer registries,
+not a new state-dict copy. `InspectionScratch` enters and retains incremental RAM escrow
 up to the maximum live scratch footprint; streamed pages do not accumulate
 leases for every past page. The writer charges scratch SQLite/immutable writes
 to the caller's disk admission and checks cancellation.
@@ -82,8 +76,7 @@ pointer names paged lineage entries and exact source closures. Native
 `iter_catalog_lineage_files` mirrors the main-owned entryKey/entry hash schema
 and walks those exact files. It never promotes historical lineage to current
 ownership. A new current registry requires a genuine destination-owner save.
-Same-ID snapshot copies preserve the current pointer. Main portability wiring
-and its distinct filesystem evidence are owned by the portability lane.
+Same-ID snapshot copies preserve the current pointer.
 
 ## Query, regional sources and projection
 
@@ -91,7 +84,7 @@ and its distinct filesystem evidence are owned by the portability lane.
 ` never constructs or Loads a brain. Public DTOs live in
 `src/shared/wholeBrainInspection.ts`; main validates source data in
 `wholeBrainInspectionProtocol.ts`. Queries accept typed facets/region/owner IDs,
-not paths, raw metadata or renderer topology. Root exposes
+not paths, raw metadata or renderer topology. The preload API exposes
 `window.omni.wholeBrainInspection.query`.
 
 The snapshot fence includes current metadata SHA, core/substrate generations,
@@ -123,31 +116,7 @@ channels are not silently joined to committed semantic/cortical units. Existing
 selected cortical live observers similarly need a genuine owner/time join before
 the primary graph can claim matching all-region live activity.
 
-## Exact focused evidence
-
-`tests/engine/test_whole_brain_inspection.py`: **11 distinct constructor-free
-cases passed across scoped runs**. Initial run: 7 passed, one test expectation
-failed because tampered index size/identity was rejected before its expected
-JSON checksum error. That affected expectation plus two new lineage/actual
-worker-save-hook cases passed **3/3 in 0.462 s**; the previous seven were not
-rerun. One new SQLite acquisition-failure cleanup case passed **1/1 in 0.017 s**.
-Fixtures use inert registered objects and tiny actual JSON/SQLite files, not
-neural checkpoints. Coverage includes stable shared aliases, actual registered
-bridges, exhaustive shard pages, authenticated/stale cursors, missing legacy
-registry, exact regional source fences, real endpoint anchors, high-water escrow,
-lineage-only copied custody and loaded-free production hook delegation.
-
-`tests/wholeBrainInspection.test.ts`: **7/7, 21 ms** pure protocol/projector
-fixtures. Covers shared owners vs structural edges, exact saved field targets,
-actual sparse kinds/assembly overlap, incompatible snapshots, contradictory
-same-ID data, independent observed LIF scope and source-authority rejection.
-
-These are mechanism/source checks, not actual loaded-model catalog publication,
-all-region activity, trained connectivity/recall quality, packaged platform/UI
-acceptance, hardware throughput or neural architecture qualification. Root owns
-coordinated compiler and UI validation; no broad old suites were run here.
-
-## Bounded endpoint and UI-fixture follow-up
+## Bounded endpoint and matrix inspection
 
 The whole-brain adapter now resolves returned sparse contact/assembly endpoints
 through the same verified committed view and authenticated paged query index.
@@ -168,25 +137,19 @@ Tensor axes likewise receive structural ownership from their exact selected
 matrix, not a fabricated synapse. Explicit delegated facet/module requests are
 checked before the main process returns them to the view.
 
-Only the new affected cases were run for this follow-up: native endpoint case
-**1/1 in 0.004 s** and pure protocol/projector case **1/1 in 6 ms**, with seven
-older TS cases skipped. Earlier checks were not rerun. The engine package may
-import Torch transitively; the tests construct no tensor/model/native brain and
-execute no decoder or learning. Four owned TS/TSX entries syntax-transpiled and
-the adapter AST parsed; these are not a coordinated typecheck.
-
-`tests/e2e/whole-brain-fixture.{html,tsx}` mounts production `WholeBrainMap` with
-an explicitly synthetic inert API, shared-owner/bridge/weight pages, overlapping
-sparse assemblies, exact backing-row aliases, second pages, stale/wrong-owner
-controls, theme/compact controls and visible query receipts. It respects the
-ordinary reader's coarse-versus-detailed zoom rule instead of secretly supplying
-detail when zoom is omitted. This lane did not launch Electron or claim actual
-neural/runtime effects. Root owns visual execution and renderer corrections.
-
 The generic Parameters → selected matrix path now supplies its actual indexed
 inspection binding, owner, membership records and region endpoints without a
 prior Owner-details visit. The join uses the exact saved role/tensor key; no
 module-name prefix inference is used. Membership anchors are viewport-bounded;
 additional memberships remain explicitly available through paged Owner details.
-One new constructor-free adapter case passed **1/1 in 0.027 s** for both complete
-and bounded membership variants. No other tests or neural work were run for it.
+
+## Verification boundary
+
+Constructor-free engine fixtures and pure protocol/projector tests cover
+shared aliases and registered bridges, save-hook delegation, authenticated
+cursors, endpoint and matrix memberships, rejection of tampered indexes,
+stale or contradictory data, and cleanup after failed SQLite acquisition.
+The synthetic `whole-brain-fixture` uses production `WholeBrainMap` with inert
+pages and the normal coarse-versus-detailed zoom rule. These checks do not
+establish loaded-model catalog publication, all-region live activity, trained
+connectivity or recall, packaged visual acceptance, or hardware throughput.

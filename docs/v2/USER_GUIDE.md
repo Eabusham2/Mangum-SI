@@ -457,15 +457,20 @@ bounded checks does not guarantee better performance on every real-world task.
 
 Run `/nap` in chat or press **Nap** in Training & Evolution. Nap is a one-shot
 learning operation on your existing brain, not another model or a mode to enable.
-It updates existing native connections without adding Nap memory layers or
-replacing the brain's architecture. Its ordinary native plasticity still applies.
+It updates native connections and can reuse or extend temporary expert capacity
+inside the existing regions, without replacing the brain's architecture or
+creating a separate knowledge model. Its ordinary native plasticity still applies.
 If other work is active, it waits without resetting the reply or taking your files.
 
 During Nap only, existing connections use fast and slower update schedules.
 Slower groups retain accumulated learning gradients until their update is due,
 while knowledge transfers from the same brain's adapted teacher. Any final
 partial accumulation is handled before completion. These schedules do not
-change ordinary learning outside Nap, and no learned group is wiped or recycled.
+change ordinary learning outside Nap. Nap can borrow explicitly marked temporary
+expert capacity, transfer its learning into permanent connections, then reset
+and reuse only those temporary slots. Established connections and permanent
+experts are not reset. There is no additional retention quiz before recycling;
+the existing RSI candidate evaluation and rollback still apply.
 
 Open **Evaluation data** to select independent final checks and **Nap practice
 checks**. Practice files use JSONL, one `{"text":"..."}` record per line; declare
@@ -678,6 +683,13 @@ Architecture and resource allocation are separate choices:
   per-contact strength or resistance streams. Groups of 128 values use a
   203-bit radix-3 code and a shared FP16 scale, with padding and other state
   counted separately.
+  Basic's existing learning and fast-weight memories remain active. Request-local
+  adaptation can learn from admitted context for the current reply, then discard
+  its temporary weights when the reply ends. A paused reply retains only its
+  exact continuation state. Separate importance estimates protect established
+  fast-weight memories against unnecessary changes during later learning; they
+  do not add strength fields to Basic's packed ternary connections. These
+  additions use the current RCC allocation and do not replace ordinary learning.
 - **Standard** keeps the existing native16 weighted architecture (16 strength
   levels). It combines two-way regional feedback, adaptive attention, differing response dynamics
   and activity histories, local/delayed/replay learning, same-brain sensory

@@ -2,9 +2,7 @@
 
 For macOS and Linux launch layouts, see [portable workspaces](portable-workspaces.md).
 
-Status: source implemented; focused host/file fixtures passed. This is R037's
-portable-folder implementation, not a Windows runtime, neural continuity,
-packaging, signing, release or hardware acceptance claim.
+This reference describes the selected-instance portable-folder contract.
 
 ## Transfer contract
 
@@ -134,7 +132,7 @@ and blocked. Review/approval bind the exact review ID/hash and current planner
 result. Existing storage-operation subscriptions/control methods serve both
 long operations.
 
-Owned implementation:
+Implementation:
 
 - `src/shared/portableWorkspace.ts`
 - `src/main/portableBootstrap.ts`
@@ -146,35 +144,16 @@ Owned implementation:
   early main-process portable composition in `src/main/index.ts`.
 - `scripts/portable-runtime-after-pack.cjs`,
   `scripts/portable-runtime-receipt.mjs`,
-  `scripts/verify-portable-runtime.mjs` and the Windows smoke receipt hook.
+  `scripts/checks/verify-portable-runtime.mjs` and the Windows smoke receipt hook.
 
-Root-owned typed IPC/preload/UI, runtime admission guards and package hook are
-integrated separately. This lane did not change the product version or publish
-anything.
+## Verification boundary
 
-## Exact validation boundary
-
-Fourteen distinct new focused host/file cases passed across scoped runs:
-12 in `tests/windowsPortableWorkspace.test.ts`, plus 2 in
-`tests/windowsPortablePackaging.test.ts`. They use tiny inert PE/ASAR files,
-synthetic archive adapters, actual local SQLite/file operations, the actual
-host-only repository policy/read code and existing host dormancy adapters.
-They never construct a native brain or execute the packaged application.
-
-After the final read/adoption/policy/publication changes, only the 9 affected
-workspace cases were run: **9 passed, 3 unchanged skipped**, 708 ms test time,
-2.23 s wall. These include two new cases for real host-only get/save read scope
-and copied-Full rejection, and exclusive/split-tree publication. The previously
-passed unchanged host dormancy/policy-snapshot/build-receipt and 2 packaging
-cases were not rerun. Root owns coordinated final Node/Web compilation.
-
-Still not proven by these fixtures: actual Windows x64/ARM64 package execution,
-installer/ZIP/relocation across real drives, actual private neural archive
-import/Load/resume on Windows, every saved-workspace cross-device continuation,
-code signing/notarization, full packaged UI acceptance and release publication.
-The runtime verifier explicitly reports `selectedInstanceTested:false`,
+The portable-workspace and packaging tests use inert PE/ASAR files, synthetic
+archives and local SQLite/filesystem fixtures. They cover copied-grant refusal,
+host-only data preparation, split-tree publication recovery and package
+receipts without executing a packaged app or loading a brain. The runtime
+verifier reports `selectedInstanceTested:false`,
 `destinationReservationTested:false` and `neuralAcceptanceTested:false`.
-Root removed the separate release verifier's major-v1-only assumption without
-weakening exact package/tag or immutable-tag binding. One new stable-v2 policy
-case passed (7 ms). The app version remains1.1.1 at this source point; no tag,
-branch, remote CI, package or asset was published by this work.
+Actual Windows x64/ARM64 use, relocation across physical drives, private
+archive import/Load/resume, packaged UI, signing and release remain separate
+checks.

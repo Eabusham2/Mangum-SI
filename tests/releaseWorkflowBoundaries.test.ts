@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { expect, it } from "vitest";
 
 it("keeps package CI on fixed source contracts and health-only worker paths", async () => {
-  const root = resolve("."), script = join(root, "scripts/run-python-contracts.mjs");
+  const root = resolve("."), script = join(root, "scripts/checks/run-python-contracts.mjs");
   const listed = spawnSync(process.execPath, [script, "--list"], { cwd: root, encoding: "utf8", shell: false, timeout: 15_000 });
   expect(listed.status, listed.stderr).toBe(0);
   const manifest = JSON.parse(listed.stdout) as { files: Array<{ path: string; sha256: string }> };
@@ -33,9 +33,9 @@ it("keeps package CI on fixed source contracts and health-only worker paths", as
     expect(workflow).not.toMatch(/^\s*run: npm run test:python(?:\s|$)/m);
     expect(workflow).not.toMatch(/^\s*run: .*unittest discover/m);
   }
-  const posix = await readFile(join(root, "scripts/smoke-posix-package.mjs"), "utf8");
+  const posix = await readFile(join(root, "scripts/checks/smoke-posix-package.mjs"), "utf8");
   expect(posix).toContain('"--health-only"');
-  const windows = await readFile(join(root, "scripts/smoke-windows-package.ps1"), "utf8");
+  const windows = await readFile(join(root, "scripts/checks/smoke-windows-package.ps1"), "utf8");
   expect(windows.match(/-HealthOnly\b/g)).toHaveLength(2);
   const rejected = spawnSync(process.execPath, [script, "tests/engine/test_chat_single_pass.py"], { cwd: root, encoding: "utf8", shell: false, timeout: 15_000 });
   expect(rejected.status).not.toBe(0);
@@ -71,11 +71,11 @@ it("registers focused chronology, source and surface cases once in reachable bou
   expect(visited).toEqual(new Set(["test:node:ci", "test:node:v2:contracts", "test:node:v2:tasks", "test:node:v2:completion", "test:node:v2:integration-gaps"]));
   const selected = [...visited].flatMap(name => document.scripts[name]!.match(/tests\/[A-Za-z0-9_./-]+\.test\.tsx?\b/g) ?? []);
   for (const path of [
-    "tests/ponderEpisodeProvenance.test.ts", "tests/chatPonderGroups.test.ts", "tests/chatReplyProjection.test.ts", "tests/conversationNoticePlacement.test.tsx", "tests/responsiveLayout.test.ts",
+    "tests/ponderEpisodeProvenance.test.ts", "tests/chatReplyProjection.test.ts", "tests/chatTurnPresentation.test.ts", "tests/receivedChatInput.test.ts",
     "tests/intrinsicImprovementPolicy.test.ts", "tests/learningQuarantine.test.ts", "tests/librarySelection.test.ts", "tests/pluginModuleAuthoring.test.tsx",
-    "tests/taskFolderAttachments.test.ts", "tests/trainingEvolutionWorkspace.test.tsx", "tests/universalSourcePicker.test.tsx",
-    "tests/appearanceAuditObservation.test.ts", "tests/teacherStatsTools.test.ts", "tests/apiTeacherToolAuthority.test.ts",
-    "tests/systemStatsService.test.ts", "tests/systemTemperatureReader.test.ts", "tests/automationResidencySample.test.ts",
+    "tests/taskFolderAttachments.test.ts", "tests/trainingEvolutionWorkspace.test.tsx", "tests/nativeUnlearningConsent.test.ts",
+    "tests/appearanceAuditObservation.test.ts", "tests/apiTeacherToolAuthority.test.ts", "tests/warmInlineApprovalTransport.test.ts",
+    "tests/systemStatsService.test.ts", "tests/sharedResourceRegistry.test.ts", "tests/storageBudgetInput.test.ts", "tests/companionAuthentication.test.ts",
     "tests/demoChatTruth.test.tsx", "tests/liveObservationBackend.test.ts", "tests/livePerceptionController.test.ts"
   ]) {
     expect(selected.filter(value => value === path), `Focused case must be selected exactly once: ${path}`).toHaveLength(1);
@@ -87,11 +87,11 @@ it("registers focused chronology, source and surface cases once in reachable bou
     expect(command).not.toMatch(/\bvitest run(?:\s*(?:&&|$))/);
     expect(command).not.toMatch(/(?:test:python:portable|unittest discover|engine\/tests)/);
   }
-  const python = await readFile(join(root, "scripts/run-python-contracts.py"), "utf8");
+  const python = await readFile(join(root, "scripts/checks/run-python-contracts.py"), "utf8");
   expect(python).toContain('sys.meta_path.insert(0, NoNeuralImports())');
   expect(python).toContain('"torch", "tensorflow", "jax", "mlx", "transformers", "safetensors", "omni_core"');
   expect(python).not.toMatch(/unittest\.defaultTestLoader\.discover\(/);
-  expect(await readFile(join(root, "scripts/run-python-contracts.mjs"), "utf8")).toContain('["-I",');
+  expect(await readFile(join(root, "scripts/checks/run-python-contracts.mjs"), "utf8")).toContain('["-I",');
 });
 
 it("does not persist the release write credential and retains exact repository/tag binding", async () => {

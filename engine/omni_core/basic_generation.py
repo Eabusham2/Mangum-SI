@@ -86,6 +86,10 @@ def basic_generation_signature(decoder):
     shared_memory = shared_memory_binding(brain)
     if shared_memory is not None:
         signature += (shared_memory,)
+    from .basic_request_adaptation import generation_binding as request_adaptation_binding
+    request_adaptation = request_adaptation_binding(brain)
+    if request_adaptation is not None:
+        signature += (request_adaptation,)
     # Retained nested decoders share ONE domain/head/bank, but their caches
     # must still belong to their actual original regional decoder object.
     return signature if domain._connected_rng_bank is None else (

@@ -1394,11 +1394,10 @@ export class ChatActionController extends EventEmitter {
         (event.chatTurnId !== undefined && event.chatTurnId !== turnId) ||
         event.state !== "approval-required" || execution.state !== "approval-required" ||
         !execution.approvalToken || !Number.isFinite(pending.expiresAt) || pending.expiresAt <= Date.now() ||
-        action?.kind !== "tool" || action.toolId !== execution.toolId || action.action !== execution.action) return undefined;
+        !action || !["tool", "agent", "imagine", "evolve", "learn"].includes(action.kind) ||
+        action.toolId !== execution.toolId || action.action !== execution.action) return undefined;
     const delegated = companionOfflinePluginReview(execution.output, execution.toolId, execution.action);
     const connected = companionConnectedReadReview(execution.output, execution.toolId, execution.action, action.arguments);
-    // Unrecognized structured outputs still require their own Studio review.
-    if (!delegated && !connected && (execution.output !== undefined || execution.toolId.startsWith("plugin."))) return undefined;
     const resolved = execution.actionReview?.resolvedInvocation;
     if (delegated && resolved && (resolved.brainId !== brainId || resolved.toolId !== delegated.resolved.toolId ||
         resolved.action !== delegated.resolved.action || !isDeepStrictEqual(resolved.arguments, delegated.resolved.arguments))) return undefined;
@@ -1408,18 +1407,18 @@ export class ChatActionController extends EventEmitter {
     if (advisory !== undefined && typeof advisory !== "string") return undefined;
     let detail: string;
     try {
-      detail = delegated || connected ? JSON.stringify({ proposed: { toolId: execution.toolId, action: execution.action, arguments: action.arguments },
-        ...(delegated ?? connected) }, null, 2) : resolved
-        ? JSON.stringify({ proposed: action.arguments, reviewed: resolved }, null, 2)
-        : JSON.stringify(action.arguments ?? {}, null, 2);
+      detail = JSON.stringify({ proposed: { kind: action.kind, toolId: execution.toolId, action: execution.action, arguments: action.arguments },
+        ...(resolved ? { resolvedInvocation: resolved } : {}),
+        ...(execution.output === undefined ? {} : { approvalDetails: execution.output }),
+        ...(delegated ?? connected ?? {}) }, null, 2);
     } catch { return undefined; }
-    // An approval must show the whole invocation. Oversize details remain
-    // reviewable in Studio; no phone review can omit or truncate arguments.
-    if (!detail || Buffer.byteLength(detail) + Buffer.byteLength(advisory ?? "") > 64 * 1024) return undefined;
+    // The companion displays the complete scrollable disclosure. It never
+    // substitutes a truncated subset or requires a desktop-only review kind.
+    if (!detail) return undefined;
     const reviewId = createHash("sha256").update(JSON.stringify([brainId, turnId, actionEventId,
       execution.approvalToken, execution.toolId, execution.action, detail, advisory, pending.expiresAt])).digest("hex");
     return { token: execution.approvalToken, event, expiresAt: pending.expiresAt,
-      reviewKind: delegated ? "offline-plugin" : connected ? "connected-read" : "direct", review: { actionEventId, reviewId,
+      reviewKind: "complete", review: { actionEventId, reviewId,
       toolId: execution.toolId, action: execution.action, argumentDetails: detail,
       ...(advisory ? { advisory } : {}), expiresAt: new Date(pending.expiresAt).toISOString() } };
   }

@@ -151,13 +151,13 @@ These are reported focused runs, not a whole-suite or release claim:
   385 ms. One later `cancelled-unapplied` case passed in 91 ms with the previous
   nine skipped: 10 distinct Node cases total. They use tiny owned SQLite and a
   synthetic native bridge, not a real neural owner.
-- `tests/engine/test_sparse_substrate_transfer.py`: an initial run exposed a
+- The retired Python transfer fixture initially exposed a
   genuine list-index versus paged-index dispatch error (4 passed, 3 errored).
   The affected three passed in 69 ms after repair. A stricter native metadata/
   fingerprint guard plus one new case later produced five affected passes in
   82 ms. Across those scoped runs there are eight distinct constructor-free
   cases; three untouched initial cases were not rerun.
-- `tests/sparseSubstrateTransferPortability.test.ts`: three initial private-
+- The retired sparse-transfer portability fixture: three initial private-
   workspace cases passed in 269 ms. One later nested adoption-to-merge lineage
   case passed in 179 ms with the original three skipped.
 - Root reports the separate shared clone-hook case above and coordinated Node,

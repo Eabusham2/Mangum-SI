@@ -17,7 +17,8 @@ from unittest.mock import patch
 
 import torch
 
-from test_standard_connected_attachment import StandardConnectedAttachmentCases as Attachment, config, sha
+from test_standard_connected_attachment import config, sha
+import test_standard_connected_attachment as _fixture_standard_connected_attachment
 from omni_core import brain as B, model as M, offload as O
 from omni_core import connected_regions as R, full_merge as G, standard_native_factory as F, standard_sensory as S
 from omni_core import standard_connected_runtime as C, standard_connected_learning as L
@@ -36,14 +37,14 @@ from omni_core.working_attention_paging import WorkingAttentionPager
 
 class StandardConnectedOperatorCases(unittest.TestCase):
     # Reuse actual resource/lifetime helpers, NOT the six already-passed tests.
-    close_scratch = Attachment.close_scratch
-    close_pager = Attachment.close_pager
-    limits = Attachment.limits
-    ram_rows = Attachment.ram_rows
-    assert_exact_ram_fate = Attachment.assert_exact_ram_fate
+    close_scratch = _fixture_standard_connected_attachment.StandardConnectedAttachmentCases.close_scratch
+    close_pager = _fixture_standard_connected_attachment.StandardConnectedAttachmentCases.close_pager
+    limits = _fixture_standard_connected_attachment.StandardConnectedAttachmentCases.limits
+    ram_rows = _fixture_standard_connected_attachment.StandardConnectedAttachmentCases.ram_rows
+    assert_exact_ram_fate = _fixture_standard_connected_attachment.StandardConnectedAttachmentCases.assert_exact_ram_fate
 
     def setUp(self):
-        Attachment.setUp(self)
+        _fixture_standard_connected_attachment.StandardConnectedAttachmentCases.setUp(self)
         self.frames, self.caches, self.cursors, self.images = [], [], [], []
         self.working = WorkingAttentionPager(self.root / "working", resource_policy=self.policy,
             resident_budget_bytes=65536, scratch_budget_bytes=8 * O.MIB,
@@ -61,7 +62,7 @@ class StandardConnectedOperatorCases(unittest.TestCase):
             for frame in reversed(getattr(self, "frames", [])): frame.close_ultra_activity()
             gc.collect()
             for brain, _graph in self.graphs: D.retry_standard_learning_cleanup(brain)
-            Attachment.retire(self)
+            _fixture_standard_connected_attachment.StandardConnectedAttachmentCases.retire(self)
             if hasattr(self, "working"): self.working.close()
         except BaseException:
             self.retain_scratch = True

@@ -113,6 +113,8 @@ class _ModuleCheckpointSource:
         if (set(self.owners) != {owner._name for owner in owners} or
                 any(not owner._native_loading_checkpoint or owner._publication is not None for owner in owners)):
             raise ValueError("Mini checkpoint has another learned owner census")
+        from .mini_nap_recycling import restore_mini_nap_controls
+        restore_mini_nap_controls(decoder, self)
         initial = decoder.state_dict(keep_vars=True)
         prefixes = _owner_prefixes(decoder, owners)
         if (set(initial) != set(self.reader.specs) or set(_controls(initial, prefixes)) != set(self.controls)):

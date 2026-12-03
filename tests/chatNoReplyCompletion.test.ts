@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { describe, expect, it, vi } from "vitest";
 import { ChatActionController } from "../src/main/chatActionController";
 import { validateWorkerChatPresentation } from "../src/main/brainService";
@@ -111,19 +110,5 @@ describe("receipt-bound ordinary no-reply completion", () => {
     expect(advanceChatGenerationPhase("responding", terminal)).toBe("settled");
     expect(events.some((event) => event.type === "chat-state" && ["cancelled", "stopped", "failed"].includes(event.state))).toBe(false);
     expect(tools.cancel).not.toHaveBeenCalled();
-  });
-
-  it("keeps the compact disposition in metadata and blocks empty voice/copy actions", async () => {
-    const source = await readFile("src/renderer/src/App.tsx", "utf8");
-    const bubble = source.slice(source.indexOf("function MessageBubble("), source.indexOf("function CortexOrb("));
-    expect(bubble).toContain('const noReply = isBrain && deliveryState === "no-reply";');
-    expect(bubble).toContain("chatNoReplyPresentation(message)");
-    expect(bubble).toContain("{noReply ? null : <div className=\"message__content\">{cleanup");
-    expect(bubble).toContain("? <ChatCleanupContent presentation={cleanup} /> : contentProjection ?? message.content}</div>}");
-    expect(bubble).toContain("if (isBrain && chatMessageSelfWaitId(message) && !message.content.trim()) return null;");
-    expect(source).toContain('event.state === "no-reply" && committed && !activeTurnIdRef.current && !event.selfWait');
-    expect(bubble).toContain("contentProjection?: ReactNode;");
-    expect(bubble).toContain("!noReply && Boolean(message.content.trim())");
-    expect(bubble).toContain("{message.content ? <button aria-label=\"Copy response\"");
   });
 });

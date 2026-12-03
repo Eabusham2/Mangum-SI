@@ -4,9 +4,9 @@ The online objective predicts the next projected value from the causal,
 frozen K/V prefix. This is a bounded query-only TTT variant, not an imported
 TTT-Layer checkpoint or the original language-model loss from qTTT.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import math
 import struct
@@ -14,8 +14,12 @@ import struct
 import torch
 from torch.nn import functional as F
 
+from . import basic_weight_protection as ewc
+
 
 WIDTH, RANK, WINDOW = 8, 4, 16
+SHAPES = ((RANK, WIDTH), (WIDTH, RANK))
+PROTECTION_RAM = ewc.working_ram(SHAPES)
 FIELD = "basic_query_memory"
 _OWNER = "_basic_query_memory"
 _SCOPE = ContextVar("omni_basic_query_memory", default=None)
@@ -25,6 +29,9 @@ _SCOPE = ContextVar("omni_basic_query_memory", default=None)
 class Factors:
     down: tuple
     up: tuple
+    # Foreground fit/memo identity is weights-only; the saved record includes
+    # the optimizer evidence separately for the next admitted replay.
+    protection: ewc.Protection | None = field(default=None, compare=False)
 
 
 def initial():
@@ -36,7 +43,7 @@ def _tensors(factors, device):
             torch.tensor(factors.up, dtype=torch.float32, device=device).reshape(WIDTH, RANK))
 
 
-def fit(parent, key, value):
+def fit(parent, key, value, *, durable=False):
     if key.shape[-2] < 3 or key.shape[-1] < WIDTH:
         return None
     with torch.inference_mode(False), torch.enable_grad():
@@ -47,14 +54,32 @@ def fit(parent, key, value):
         q = previous + F.linear(F.linear(previous, a), b)
         scores = (q @ previous.transpose(-1, -2)) / math.sqrt(WIDTH)
         mask = torch.ones(scores.shape[-2:], dtype=torch.bool, device=k.device).tril()
-        prediction = scores.masked_fill(~mask, -torch.inf).softmax(-1) @ v[..., :-1, :]
-        loss = F.mse_loss(prediction, v[..., 1:, :])
-        gradients = torch.autograd.grad(loss, (a, b))
-        updates = [(parameter - .0625 * grad.clamp(-1, 1)).detach().clamp(-2, 2)
-                   for parameter, grad in zip((a, b), gradients)]
-        if not all(bool(torch.isfinite(result).all()) for result in updates):
+        probability = scores.masked_fill(~mask, -torch.inf).softmax(-1)
+        available, target = v[..., :-1, :], v[..., 1:, :]
+        prediction = probability @ available
+        loss = F.mse_loss(prediction, target)
+        if durable and not bool(torch.isfinite(loss)):
             return None
-        return Factors(*(tuple(result.reshape(-1).tolist()) for result in updates))
+        gradients = torch.autograd.grad(loss, (a, b))
+        with torch.no_grad():
+            prior = parent.protection if durable else None
+            updates = tuple(ewc.protect((parameter - .0625 * grad.clamp(-1, 1)).detach(), prior, i).clamp(-2, 2)
+                            for i, (parameter, grad) in enumerate(zip((a, b), gradients)))
+            if not all(bool(torch.isfinite(result).all()) for result in updates):
+                return None
+            retained = None
+            if durable:
+                # Per causal target derivative of its own MSE through only
+                # the allowed prefix. Keep rows separate before squaring.
+                dp = ((2 / WIDTH) * (prediction - target)) @ available.transpose(-1, -2)
+                ds = probability * (dp - (probability * dp).sum(dim=-1, keepdim=True))
+                dq = (ds @ previous) / math.sqrt(WIDTH)
+                diagonal = (ewc.outer_diagonal(dq @ b, previous),
+                            ewc.outer_diagonal(dq, F.linear(previous, a)))
+                retained = ewc.consolidate(prior, updates, diagonal)
+                if retained is None:
+                    return None
+        return Factors(*(tuple(result.reshape(-1).tolist()) for result in updates), protection=retained)
 
 
 def _window(source, start, end, device):
@@ -95,18 +120,26 @@ def adapt(query, key, value, offset, durable, *, trainer=fit):
 
 
 def pack(factors, fence):
-    return {"version": 1, "fence": fence, "down": list(factors.down), "up": list(factors.up)}
+    record = {"version": 1, "fence": fence, "down": list(factors.down), "up": list(factors.up)}
+    if factors.protection is not None:
+        record[ewc.FIELD] = ewc.encode(factors.protection)
+    return record
 
 
-def unpack(record, fence):
-    if (type(record) is not dict or set(record) != {"version", "fence", "down", "up"}
+def unpack(record, fence, *, include_protection=True):
+    if (type(record) is not dict or set(record) - {ewc.FIELD} != {"version", "fence", "down", "up"}
             or type(record["version"]) is not int or record["version"] != 1 or record["fence"] != fence):
         return None
     arrays = record["down"], record["up"]
     if any(type(row) is not list or len(row) != WIDTH * RANK or any(
             type(v) not in (float, int) or not -2 <= v <= 2 for v in row) for row in arrays):
         return None
-    return Factors(*(tuple(row) for row in arrays))
+    prior = None
+    if include_protection and ewc.FIELD in record:
+        prior = ewc.decode(record[ewc.FIELD], SHAPES, limit=2)
+        if prior is None:
+            return None
+    return Factors(*(tuple(row) for row in arrays), protection=prior)
 
 
 def _fence(brain):
@@ -114,19 +147,32 @@ def _fence(brain):
     return f"{marker['revision']}:{marker['selectionSha256']}" if marker is not None else None
 
 
-def _durable(brain):
-    return unpack(getattr(brain, _OWNER, None), _fence(brain))
+def _durable(brain, *, include_protection=True):
+    return unpack(getattr(brain, _OWNER, None), _fence(brain), include_protection=include_protection)
 
 
 def metadata(brain):
-    factors = _durable(brain)
-    return {} if factors is None else {FIELD: pack(factors, _fence(brain))}
+    record = getattr(brain, _OWNER, None)
+    fence = _fence(brain)
+    factors = unpack(record, fence, include_protection=False)
+    if factors is None:
+        return {}
+    packed = pack(factors, fence)
+    # In-memory records are installed only by restore and native commit;
+    # retain validated wire strings without decoding optimizer evidence.
+    if ewc.FIELD in record:
+        packed[ewc.FIELD] = dict(record[ewc.FIELD])
+    return {FIELD: packed}
 
 
 def restore(brain, record):
-    factors = unpack(record, _fence(brain))
-    if factors is not None:
-        setattr(brain, _OWNER, pack(factors, _fence(brain)))
+    fence = _fence(brain)
+    with ewc.reserve_restore(brain, record, fence, SHAPES):
+        factors = unpack(record, fence)
+        if factors is not None:
+            canonical = pack(factors, fence)
+            if _fence(brain) == fence:
+                setattr(brain, _OWNER, canonical)
 
 
 @dataclass
@@ -138,6 +184,7 @@ class _Run:
     signature: str | None
     candidate: Factors | None = None
     last_fit: tuple | None = None
+    fence: str | None = None
 
     def fast_fit(self, parent, key, value):
         # The same preceding block serves successive decode tokens. Reuse a
@@ -163,14 +210,19 @@ def scope(brain, *, replay=False):
     from .model import OmniDecoder
     targets = frozenset(id(module.blocks[-1].attention) for module in brain.decoder.modules()
                         if type(module) is OmniDecoder and len(module.blocks))
-    base = _durable(brain)
-    signature = hashlib.sha256(struct.pack("<64f", *base.down, *base.up)).hexdigest() if base is not None else None
-    run = _Run(brain, targets, base, replay, signature)
-    activation = _SCOPE.set(run)
-    try:
-        yield run
-    finally:
-        _SCOPE.reset(activation)
+    fence = _fence(brain)
+    record = getattr(brain, _OWNER, None)
+    reservation = (brain.resource_policy.reserve_ram(PROTECTION_RAM, "Basic durable query state")
+                   if replay and record is not None and ewc.FIELD in record else nullcontext())
+    with reservation:
+        base = unpack(record, fence, include_protection=replay)
+        signature = hashlib.sha256(struct.pack("<64f", *base.down, *base.up)).hexdigest() if base is not None else None
+        run = _Run(brain, targets, base, replay, signature, fence=fence)
+        activation = _SCOPE.set(run)
+        try:
+            yield run
+        finally:
+            _SCOPE.reset(activation)
 
 
 def generation_binding():
@@ -186,12 +238,13 @@ def attention_queries(owner, query, key, value, offset):
     if run.replay:
         if run.candidate is None and int(key.shape[-2]) >= 3:
             with run.brain.resource_policy.reserve_ram(
-                    4096 + query.shape[0] * query.shape[1] * (4096 + WINDOW * int(query.shape[-1]) * 8),
-                                                        "Basic query adapter replay"):
+                    4096 + PROTECTION_RAM + query.shape[0] * query.shape[1]
+                    * (4096 + WINDOW * int(query.shape[-1]) * 8 + 16 * WINDOW ** 2 + 24 * WINDOW * WIDTH),
+                    "Basic query adapter replay"):
                 end = int(key.shape[-2])
                 start = max(0, end - WINDOW)
                 run.candidate = fit(run.durable or initial(), _window(key, start, end, query.device),
-                                    _window(value, start, end, query.device))
+                                    _window(value, start, end, query.device), durable=True)
         return query
     if offset + query.shape[-2] <= WINDOW and run.durable is None:
         return query
@@ -202,5 +255,8 @@ def attention_queries(owner, query, key, value, offset):
 
 
 def commit_replay(brain, run):
-    if run.candidate is not None:
-        setattr(brain, _OWNER, pack(run.candidate, _fence(brain)))
+    if run.brain is brain and run.replay and run.candidate is not None and _fence(brain) == run.fence:
+        with brain.resource_policy.reserve_ram(PROTECTION_RAM, "Basic durable query state publication"):
+            record = pack(run.candidate, run.fence)
+            if _fence(brain) == run.fence:
+                setattr(brain, _OWNER, record)

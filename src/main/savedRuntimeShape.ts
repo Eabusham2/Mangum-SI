@@ -10,7 +10,7 @@ import { validateStandardNativeArchitectureDescriptor } from "./standardNativeAr
 import { canonicalBasicData, validateBasicNativeArchitectureDescriptor } from "./basicNativeArchitecture";
 import { validateBasicConnectedArchitectureDescriptor } from "./basicConnectedArchitecture";
 import { validateMiniNativeArchitectureDescriptor, miniFactorLayout, miniFactorLayouts, type MiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
-import { checkedMiniExpertInventory, isMiniExpertHostTensor } from "./miniExpertGrowth";
+import { checkedMiniExpertInventory, checkedMiniNapControlNames, isMiniExpertHostTensor } from "./miniExpertGrowth";
 import { canonicalNativeJsonMember, omitNativeJsonObjectMember, rewriteNativeJsonValues } from "./nativeJsonValues";
 import { admitWholeBrainCatalogMemory, readWholeBrainCatalogMetadata, type WholeBrainCatalogReadOptions } from "./wholeBrainCatalogPortability";
 import { miniPagingCensus, miniOwnerOperatorKind, type MiniPagingCensus, type MiniPagingOwnerCensus } from "./miniTrainingSpillPlan";
@@ -108,6 +108,11 @@ function miniHostBytes(rawHeader: Buffer, payload: number, tensorCount: number,
   if (growth.expertCount) {
     rewriteNativeJsonValues(metadata.controls, new Map());
     const controls = row(JSON.parse(metadata.controls));
+    for (const name of checkedMiniNapControlNames(Object.keys(controls), growth.expertCount)) {
+      const tensor = row(header[name]);
+      if (tensor.dtype !== "I64" || !Array.isArray(tensor.shape) || tensor.shape.length !== 1 || tensor.shape[0] !== 2 || !hash(controls[name]))
+        throw new Error("Selected Mini Nap ownership has another typed control extent.");
+    }
     if (Object.keys(controls).some(isMiniExpertHostTensor)) throw new Error("Selected Mini expert bytes cannot alias host controls.");
     for (const [name, { tensorPrefix, streams }] of growth.owners) {
       const seal = owners[name], sizes = Object.entries(streams);

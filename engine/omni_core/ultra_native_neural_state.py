@@ -408,7 +408,8 @@ def _nap_configuration(module):
         raise UltraNativeNeuralStateError("native Nap view has invalid actual geometry/cadence")
     return {"width": module.width, "rank": module.rank, "updateInterval": module.interval,
         "activeExperts": module.active_indices(), "observedTokens": module.observed_tokens,
-        "lastUpdateTokens": module.last_update_tokens, "resetCount": module.reset_count}
+        "lastUpdateTokens": module.last_update_tokens, "resetCount": module.reset_count,
+        **({"temporaryExperts": module.temporary_indices()} if module.temporary_indices() else {})}
 
 
 def _inspect(root, *, max_nodes=100000, metadata_budget=131072, allow_activity_only=False):

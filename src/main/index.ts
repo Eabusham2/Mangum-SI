@@ -76,6 +76,7 @@ import { executeExternalAgentCommand, externalAgentToolResult, awaitAgentTask } 
 import { externalAgentExecutionAuthority, externalAgentToolGateway } from "./externalAgentToolGateway";
 import { registerExternalAgentsIpc } from "./externalAgentsIpc";
 import { CliModelClient, cliModelChildPids } from "./cliModelClient";
+import { CompanionAuthentication } from "./companionAuthentication";
 import { NativeAgentCoordinator } from "./nativeAgentCoordinator";
 import { SideChatService, SideChatUnconfirmedMerge, type SideChatRuntime } from "./sideChatService";
 import { createConnectedMiniSideChatReader } from "./connectedMiniSideChat";
@@ -341,6 +342,7 @@ if (remoteServerRequested) remoteHostRegistry.install(ipcMain);
 let remoteHostingRuntime: Awaited<ReturnType<typeof initializeRemoteHosting>> | undefined;
 let externalAgentRuntime: ExternalAgentService | undefined;
 let cliModelRuntime: CliModelClient | undefined;
+let companionAuthentication: CompanionAuthentication | undefined;
 let disposeExternalAgentsIpc: (() => void) | undefined;
 let nativeAgentRuntime: NativeAgentCoordinator | undefined;
 let sideChatRuntime: SideChatService | undefined;
@@ -3075,29 +3077,13 @@ async function bootstrap(): Promise<void> {
     },
     {
       prepare: inheritedTaskFiles.prepare.bind(inheritedTaskFiles),
-      approve: inheritedTaskFiles.approve.bind(inheritedTaskFiles),
-      consent: async (review, { brainName, deviceName }, signal) => {
-        const window = mainWindow;
-        if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return;
-        const assertStudioCurrent = () => {
-          signal.throwIfAborted();
-          if (mainWindow !== window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress)
-            throw new Error("The local Studio review ended.");
-          service.requireRuntimeAdmissionOpen();
-          portableWorkspace.assertRuntimeAllowed();
-        };
-        assertStudioCurrent();
-        const label = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim().slice(0, 120);
-        const files = review.files.map(file => `${label(file.displayName) || "Saved file"} (${file.bytes.toLocaleString()} bytes)\nSHA-256: ${file.contentSha256}`).join("\n");
-        const decision = await dialog.showMessageBox(window, {
-          type: "warning", title: "Omni AGI Studio — inherited task files",
-          message: "Allow this saved reply to use these exact retained files?",
-          detail: `${label(deviceName) || "A paired companion"} requested review for ${label(brainName) || "the selected brain"}.\n\n${files}\n\nThis only allows these saved copies for this reply. It does not resume the reply, grant access to original paths, or restore parent permissions.`,
-          buttons: ["Decline", "Approve retained files"], defaultId: 0, cancelId: 0, noLink: true, signal
+      approve: (request, assertPairedReviewCurrent) => {
+        if (!assertPairedReviewCurrent) throw new Error("Exact paired retained-file review authority is required.");
+        service.requireRuntimeAdmissionOpen();
+        portableWorkspace.assertRuntimeAllowed();
+        return inheritedTaskFiles.approve(request, () => {
+          service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed(); assertPairedReviewCurrent();
         });
-        if (decision.response !== 1) return;
-        assertStudioCurrent();
-        return assertStudioCurrent;
       }
     },
     {
@@ -3115,33 +3101,30 @@ async function bootstrap(): Promise<void> {
   mobileGateway.attachBrainSettings(brainSettings);
   mobileGateway.attachCompanionSavedConnectionReview({
     inspect: mcp.inspectCompanionSavedConnection.bind(mcp),
-    reconnect: mcp.reconnectCompanionSavedConnection.bind(mcp),
-    consent: async (review, { brainName, deviceName }, signal) => {
-      const window = mainWindow;
-      if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return;
-      const assertStudioCurrent = () => {
-        signal.throwIfAborted();
-        if (mainWindow !== window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress)
-          throw new Error("The local Studio connection review ended.");
-        service.requireRuntimeAdmissionOpen();
-        portableWorkspace.assertRuntimeAllowed();
-      };
-      assertStudioCurrent();
-      const label = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim().slice(0, 120);
-      const decision = await dialog.showMessageBox(window, {
-        type: "warning", title: "Omni AGI Studio — saved app reconnection", message: "Reconnect the app for this saved reply?",
-        detail: `${label(deviceName) || "A paired companion"} requested reconnection for ${label(brainName) || "the selected brain"}.\n\n${label(review.label) || "Configured app"}\n${review.endpoint}\n\nUse this existing Studio connection only. Do not resume the reply, replay tools, or restore subscriptions.`,
-        buttons: ["Decline", "Reconnect exact app"], defaultId: 0, cancelId: 0, noLink: true, signal
-      });
-      if (decision.response !== 1) return;
-      assertStudioCurrent();
-      return assertStudioCurrent;
+    reconnect: (brainId, serverId, revision, guard) => {
+      service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed();
+      return mcp.reconnectCompanionSavedConnection(brainId, serverId, revision, { signal: guard.signal, assertCurrent: async () => {
+        service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed(); await guard.assertCurrent();
+      } });
     }
   });
   mobileGateway.attachRouterActivity({ routerActivity: service.routerActivity.bind(service) });
+  let companionSettings: StudioSettingsService | undefined;
+  companionAuthentication = new CompanionAuthentication({ cli: cliModels, google: mcp });
   mobileGateway.attachCompanionAccess({
     brain: service, plugins, interfaceSettings, questionSettings: questions, agentFamily: brainSettings,
     googleWorkspace: mcp, mcpConnectionNames: mcp,
+    authentication: companionAuthentication,
+    settings: {
+      prepare: (...args) => {
+        if (!companionSettings) throw new Error("Advanced settings are still starting.");
+        return companionSettings.prepare(...args);
+      },
+      execute: (...args) => {
+        if (!companionSettings) throw new Error("Advanced settings are still starting.");
+        return companionSettings.execute(...args);
+      }
+    },
     modelConnections: {
       globalSettings: () => advice.globalSettings(),
       configureGlobal: async (input, guard) => {
@@ -3175,6 +3158,16 @@ async function bootstrap(): Promise<void> {
     }
   });
   mobileGateway.attachCompanionSpillPicker(async (review, guard) => {
+    if (review.directories) {
+      const assertCurrent = async () => {
+        await guard.assertCurrent(); guard.signal.throwIfAborted();
+        service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed();
+      };
+      await assertCurrent();
+      const selected = await deviceResources.selectedSpillDirectories(review.directories, review.brainId, assertCurrent);
+      await assertCurrent();
+      return selected.directories;
+    }
     const window = mainWindow;
     if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return null;
     const assertCurrent = async () => {
@@ -3507,6 +3500,7 @@ async function bootstrap(): Promise<void> {
     }
   });
   const settings = new StudioSettingsService({ admit: (_id, bytes) => catalogAdmission(bytes) });
+  companionSettings = settings;
   registerStudioInterfaceOperations(settings, command => {
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return false;
     mainWindow.webContents.send(IPC.appSettings.interfaceCommand, command);
@@ -3809,6 +3803,7 @@ if (!hasSingleInstanceLock) {
       await pluginApplicationRuntime?.close();
       disposePluginApplicationIpc?.();
       await clockRuntime?.flushRateHistory();
+      companionAuthentication?.dispose(); companionAuthentication = undefined;
       backgroundRuntime?.dispose(); idleCognition?.stop(); mcpClient?.dispose();
       await mcpClient?.settleTaskWrites();
       questionDelivery?.close(); questionService?.close(); await imaginationAssemblyRuntime?.dispose(); await imaginationCaptureRuntime?.dispose(); mediaArtifacts?.dispose();

@@ -147,7 +147,7 @@ These GPL components communicate with Omni through ordinary standalone CLI
 media formats and retain their own license rights. Technical source/dependency
 review and six native codec round-trip checks are not legal advice, patent
 clearance or proof of AI-generated media quality. See
-`docs/VIDEO_RUNTIME_PROVISIONING.md` for provenance and remaining live integration evidence.
+[video runtime provisioning](docs/development/VIDEO_RUNTIME_PROVISIONING.md) for provenance and remaining live integration evidence.
 
 ### Optional externally installed environment runtimes
 

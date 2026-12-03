@@ -18,12 +18,13 @@ import re
 METHOD = "google-sleep-v2"
 BASELINE_FORMAT = "omni-nap-evolution-baseline"
 PROOF_FORMAT = "omni-nap-evolution-proof"
-VERSION = 3
+VERSION = 4
 _SAFE = (1 << 53) - 1
 _HASH = re.compile(r"[a-f0-9]{64}\Z")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _ROOTS = ("decoder", "memory_bridge", "idea_adapter", "router", "liquid", "modalities")
 _FFN = re.compile(r"decoder(?:\.regions\.(?:0|[1-9][0-9]*)\.decoder)*\.blocks\.(?:0|[1-9][0-9]*)\.feed_forward\Z")
+_NAP_CONTACT = re.compile(r"decoder(?:\.regions\.(?:0|[1-9][0-9]*)\.decoder)*\.blocks\.[0-9]+\.feed_forward\.nap_levels\.[0-9]+\.(?:experts\.[0-9]+\.[ab]|routes\.[0-9]+)(?:\.owner)?\Z")
 
 
 def _hash(value, label):
@@ -179,6 +180,9 @@ def _unselected_sha256(brain, roots, selected, family):
     """Only learned bytes: not RNG, mutation epochs, residency or activity."""
     from .brain import AdaptiveBrain
     reserve = getattr(brain, "_reserve_core_diagnostic_state", None)
+    if family == "mini":
+        from .mini_nap_recycling import mini_unselected_checksum
+        return mini_unselected_checksum(brain, selected)
     if family == "ultra":
         from .ultra_native_fingerprint import ultra_native_checksum_except_projections
         from .ultra_evolution_random import actual_native_host
@@ -202,6 +206,7 @@ def _live_geometry(brain):
     from .packed_connections import PooledParallelConnections
     from .basic_packed_owner import BasicPackedOwner
     from .ultra_torch import UltraTorchMatrixOwner
+    from .nap_memory import NapMemoryLevel
     roots = tuple(brain._trainable_modules())
     if len(roots) != len(_ROOTS) or any(root is not getattr(brain, name) for name, root in zip(_ROOTS, roots)):
         raise ValueError("Nap proof needs the actual existing six-root model closure")
@@ -266,6 +271,17 @@ def _live_geometry(brain):
                     protected_plastic[encoded_identity(scope, owner)] = [
                         None if matrix is None else {"parallelCount": len(matrix.parallel), "nextId": str(matrix.parallel.next_id)}
                         for matrix in (owner.matrix, owner.bias_matrix)]
+        elif family == "mini":
+            from .mini_paged_owner import MiniPagedProjection
+            from .mini_paged_vector import MiniPagedVector
+            growth, seen = None, set()
+            for root in roots:
+                for node in root.modules():
+                    if type(node) not in (MiniPagedProjection, MiniPagedVector) or id(node) in seen: continue
+                    seen.add(id(node))
+                    shape = [node.layout.rows, node.layout.cols] if type(node) is MiniPagedProjection else [1, node.length]
+                    native.append({"name": paths[id(node)][0], "paths": sorted(paths[id(node)]),
+                        "shape": shape, "bias": False, "format": "mini-littlebit"})
         else:
             from .model import PackedAdaptiveBitLinear
             growth = None
@@ -283,13 +299,32 @@ def _live_geometry(brain):
                         if ".parallel_connections.pages." in key: mutable_tensors[key] = value
         # These are outer-boundary byte checks. No full-model checksum is
         # introduced into the per-rollout or per-step learning hot path.
-        unselected = _unselected_sha256(brain, roots, selected, family)
+        nap_projections, protected_nap = [], []
+        for level in brain.decoder.modules():
+            if type(level) is not NapMemoryLevel: continue
+            for index, (expert, route) in enumerate(zip(level.experts, level.routes)):
+                projections = (expert.a, expert.b, route)
+                nap_projections.extend(_owner(projection) for projection in projections)
+                if index > 0 and index in level.active_indices(): protected_nap.extend(projections)
+        # New/reset temporary capacity is not an original protected owner.
+        # Existing active legacy Nap experts remain independently byte-bound.
+        unselected = _unselected_sha256(brain, roots, (*selected, *nap_projections), family)
+        if protected_nap:
+            from .nap_gradients import _selected_sha256
+            _r, _m, _f, protected_entries, _s, _p = _inventory(brain, tuple(protected_nap))
+            protected_nap_sha = _selected_sha256(brain, family, protected_entries, None)
+        else: protected_nap_sha = proof_sha256([])
+        if family == "mini":
+            from .mini_nap_recycling import mini_nap_slot_data
+            mini_slots = mini_nap_slot_data(brain.decoder)
+        else: mini_slots = []
         return {"family": family, "modelGraph": graph, "nativeOwners": sorted(native, key=lambda value: value["name"]),
             "targetPaths": [path for path, _projection in targets], "selectedOwners": descriptors,
             "targetOwnerNames": [name for name, _owner, _rows, _columns, _bias in entries],
             "targetAliases": sorted({path for _qualified, projection in targets for path in paths[id(projection)]}),
             "selectedParallelTensors": mutable_tensors, "protectedParallelLayouts": protected_plastic,
-            "growth": growth, "legacyNapState": capture_nap_state(brain), "unselectedParameterSha256": unselected}
+            "growth": growth, "legacyNapState": capture_nap_state(brain), "unselectedParameterSha256": unselected,
+            "protectedNapOwnersSha256": protected_nap_sha, "miniNapSlots": mini_slots}
 
 
 def _spec_equal(left, right):
@@ -300,20 +335,35 @@ def _spec_equal(left, right):
 
 def _target_paths(value):
     if (type(value) is not list or not value or any(type(path) is not str or not path.startswith("decoder.")
-            or ".nap_levels" in path or any(ord(char) < 32 for char in path) for path in value)
+            or (".nap_levels" in path and not re.search(r"\.nap_levels\.[0-9]+\.(?:experts\.0\.[ab]|routes\.0)\Z", path))
+            or any(ord(char) < 32 for char in path) for path in value)
             or value != sorted(set(value))):
-        raise ValueError("Nap requires exact unique original decoder target paths, never added memory levels")
+        raise ValueError("Nap requires exact unique durable decoder target paths; temporary senders cannot be durable targets")
     return value
 
 
 def _validate_geometry_data(value):
     fields = {"family", "modelGraph", "nativeOwners", "targetPaths", "selectedOwners", "targetOwnerNames", "targetAliases", "selectedParallelTensors",
-        "protectedParallelLayouts", "growth", "legacyNapState", "unselectedParameterSha256"}
-    if type(value) is not dict or set(value) != fields or value["family"] not in ("basic", "standard", "ultra"):
+        "protectedParallelLayouts", "growth", "legacyNapState", "unselectedParameterSha256", "protectedNapOwnersSha256", "miniNapSlots"}
+    if type(value) is not dict or set(value) != fields or value["family"] not in ("basic", "standard", "ultra", "mini"):
         raise ValueError("Nap direct-core geometry has another closed schema")
     if type(value["modelGraph"]) is not list or type(value["nativeOwners"]) is not list:
         raise ValueError("Nap direct-core proof omitted original model/owner geometry")
     _target_paths(value["targetPaths"]); _hash(value["unselectedParameterSha256"], "unselected learned source")
+    _hash(value["protectedNapOwnersSha256"], "established active Nap owners")
+    if type(value["miniNapSlots"]) is not list or value["family"] != "mini" and value["miniNapSlots"]:
+        raise ValueError("Nap temporary Mini ownership belongs only to its actual native family")
+    slot_paths = set()
+    for slot in value["miniNapSlots"]:
+        if (type(slot) is not dict or set(slot) != {"modulePath", "state", "resetCount", "ownerPaths"}
+                or type(slot["modulePath"]) is not str
+                or re.fullmatch(r"decoder(?:\.regions\.[0-9]+\.decoder)*\.experts\.[0-9]+", slot["modulePath"]) is None
+                or slot["modulePath"] in slot_paths or type(slot["state"]) is not int or slot["state"] not in (1, 2)
+                or type(slot["ownerPaths"]) is not list or not slot["ownerPaths"]
+                or slot["ownerPaths"] != sorted(set(slot["ownerPaths"]))):
+            raise ValueError("Nap Mini slot must bind an explicitly owned actual expert cohort")
+        _integer(slot["resetCount"], "Mini reset count")
+        slot_paths.add(slot["modulePath"])
     if (type(value["targetAliases"]) is not list or any(type(path) is not str or not path for path in value["targetAliases"])
             or value["targetAliases"] != sorted(set(value["targetAliases"])) or not set(value["targetPaths"]) <= set(value["targetAliases"])):
         raise ValueError("Nap selected native aliases do not preserve their exact existing target paths")
@@ -353,18 +403,84 @@ def _validate_geometry_data(value):
 
 def _compatible(before, after, old_signature, signature, recipe):
     _validate_geometry_data(before); _validate_geometry_data(after)
-    immutable = set(before) - {"selectedParallelTensors"}
-    if any(_copy(before[key]) != _copy(after[key]) for key in immutable):
-        raise ValueError("Nap changed original model/owner geometry, legacy memory or unselected learned state")
-    if before["family"] == "ultra":
-        # Native26 parallel contacts live inside these same canonical owners;
-        # projection dimensions and complete logical model closure stay exact.
-        if _copy(old_signature) != _copy(signature):
-            raise ValueError("Nap changed original Ultra model topology or owner dimensions")
-    else:
-        if set(old_signature) != set(signature) or any(old_signature[key] != signature[key]
-                for key in old_signature if key not in ("fixedTensors", "tensorInventory")):
-            raise ValueError("Nap changed original model dimensions, architecture or protected controls")
+    for key in ("family", "unselectedParameterSha256", "protectedNapOwnersSha256"):
+        if before[key] != after[key]: raise ValueError("Nap changed an established unselected native owner")
+    old_nodes = {node["path"]: node for node in before["modelGraph"]}
+    nodes = {node["path"]: node for node in after["modelGraph"]}
+    mini_paths = {slot["modulePath"] for slot in after["miniNapSlots"]}
+    mini_owner_paths = {path for slot in after["miniNapSlots"] for path in slot["ownerPaths"]}
+    def added_path(path):
+        return ".feed_forward.nap_levels" in path or any(path == root or path.startswith(root + ".")
+            for root in mini_paths) or any(path == owner or owner.startswith(path + ".") for owner in mini_owner_paths)
+    for path, node in old_nodes.items():
+        current = nodes.get(path)
+        if current is None or any(node[key] != current[key] for key in ("type", "geometry")):
+            raise ValueError("Nap replaced an established native module")
+        old_children, children = node["children"], current["children"]
+        extras = [child for child in children if child not in old_children]
+        allowed = ".nap_levels" in path or (_FFN.fullmatch(path) and extras == ["nap_levels"]) or (
+            after["family"] == "mini" and all(added_path(path + "." + child) for child in extras))
+        if [child for child in children if child in old_children] != old_children or extras and not allowed:
+            raise ValueError("Nap changed original native connectivity outside receiving FFN capacity")
+    if any(not added_path(path) for path in nodes.keys() - old_nodes.keys()):
+        raise ValueError("Nap added a module outside its existing regional FFNs")
+    old_owners = {owner["name"]: owner for owner in before["nativeOwners"]}
+    owners = {owner["name"]: owner for owner in after["nativeOwners"]}
+    if any(owners.get(name) != owner for name, owner in old_owners.items()):
+        raise ValueError("Nap removed or changed an original native owner geometry")
+    for name in owners.keys() - old_owners.keys():
+        if not owners[name]["paths"] or any(_NAP_CONTACT.fullmatch(path) is None and path not in mini_owner_paths
+                for path in owners[name]["paths"]):
+            raise ValueError("Nap added a native owner outside its declared A/B/route capacity")
+    if not set(before["targetPaths"]).issubset(after["targetPaths"]):
+        raise ValueError("Nap omitted an established durable target")
+    if any(".nap_levels." not in path for path in set(after["targetPaths"]) - set(before["targetPaths"])):
+        raise ValueError("Nap introduced a durable target outside its native receiving levels")
+    def growth_extends(old, current):
+        if type(old) is dict and type(current) is dict and set(old) == set(current):
+            return all(growth_extends(value, current[key]) or key == "version" and value == 1 and current[key] == 2
+                for key, value in old.items())
+        if type(old) is list and type(current) is list:
+            if current and all(type(item) is dict and "modulePath" in item for item in current):
+                prior = {item["modulePath"]: item for item in old}
+                now = {item["modulePath"]: item for item in current}
+                return all(path in now and growth_extends(item, now[path]) for path, item in prior.items()) and all(
+                    all(entry.get("kind") == "nap-expert" for entry in now[path].get("entries", ()))
+                    and all(".nap_levels." in name for name in now[path].get("owners", ()))
+                    for path in now.keys() - prior.keys())
+            return current[:len(old)] == old and all(
+                type(item) is dict and item.get("kind") == "nap-expert"
+                or type(item) is str and ".nap_levels." in item for item in current[len(old):])
+        return old == current
+    if not growth_extends(before["growth"], after["growth"]):
+        raise ValueError("Nap growth is not an append-only native Nap contact declaration")
+    def protected(geometry):
+        nap_names = {owner["name"] for owner in geometry["nativeOwners"]
+            if any(".nap_levels." in path for path in owner["paths"])}
+        return {name: value for name, value in geometry["protectedParallelLayouts"].items()
+            if ".nap_levels." not in name and name not in nap_names}
+    if protected(before) != protected(after): raise ValueError("Nap changed established unselected plastic contacts")
+    if set(old_signature) != set(signature): raise ValueError("Nap changed its native saved-signature schema")
+    for key, value in old_signature.items():
+        if key in ("fixedTensors", "tensorInventory"): continue
+        current = signature[key]
+        if key == "expertCount" and after["family"] == "mini":
+            if current != value + len(after["miniNapSlots"]) - len(before["miniNapSlots"]):
+                raise ValueError("Nap Mini added an expert outside its owned temporary cohort")
+            continue
+        if key == "projections" and before["family"] == "ultra":
+            old_rows = {row["ownerId"]: row for row in value}
+            rows = {row["ownerId"]: row for row in current}
+            if any(rows.get(name) != row for name, row in old_rows.items()) or any(
+                    any(_NAP_CONTACT.fullmatch(path) is None for path in rows[name]["paths"])
+                    for name in rows.keys() - old_rows.keys()):
+                raise ValueError("Nap changed original Ultra projections or added foreign contacts")
+            continue
+        if key == "nativeArchitecture":
+            value = {name: item for name, item in value.items() if name not in ("napMemory", "sha256")}
+            current = {name: item for name, item in current.items() if name not in ("napMemory", "sha256")}
+        if value != current: raise ValueError("Nap changed original model dimensions or protected controls")
+    if before["family"] != "ultra":
         old_pages, pages = before["selectedParallelTensors"], after["selectedParallelTensors"]
         for field in ("fixedTensors", "tensorInventory"):
             old, current = old_signature[field], signature[field]
@@ -374,7 +490,8 @@ def _compatible(before, after, old_signature, signature, recipe):
                         raise ValueError("Nap changed a selected native page outside its actual validated layout")
                 elif name not in current or not _spec_equal(spec, current[name]):
                     raise ValueError("Nap changed or removed an original model tensor")
-            if any(name not in pages or not _spec_equal(spec, pages[name]) for name, spec in current.items() if name not in old):
+            if any((name not in pages or not _spec_equal(spec, pages[name])) and not added_path(name.removeprefix("core:").rsplit(".", 1)[0])
+                    for name, spec in current.items() if name not in old):
                 raise ValueError("Nap added a model tensor, not genuine plastic contacts in an existing selected owner")
         if any(name not in signature["tensorInventory"] or not _spec_equal(spec, signature["tensorInventory"][name])
                 for name, spec in pages.items()):
@@ -605,31 +722,24 @@ def _timescales(value, baseline, *, teacher, consolidation, dream):
         "groupResults", "transferQualityVerified"}
     if (type(value) is not dict or set(value) != fields or value["completed"] is not True or value["scope"] != "nap-only"
             or value["mechanism"] != "accumulated-native-gradients" or value["ordinaryLearningChanged"] is not False
-            or value["recyclingPerformed"] is not False or value["transferQualityVerified"] is not False
+            or value["recyclingPerformed"] is not True or value["transferQualityVerified"] is not False
             or value["groups"] != baseline["timescaleGroups"]):
-        raise ValueError("Nap timescales changed ordinary learning, recycled parameters, or lack actual gradient accumulation")
+        raise ValueError("Nap timescales changed ordinary learning or lack actual transfer/recycling accumulation")
     groups = _groups(value["groups"], baseline["nativeGeometry"], baseline["recipe"])
     clocks = value["clocks"]
-    if type(clocks) is not list or len(clocks) != 2 + len(dream["innerTrials"]):
-        raise ValueError("Nap omitted an independently owned teacher/candidate/trial clock")
+    if type(clocks) is not list or len(clocks) != 1 + len(dream["innerTrials"]):
+        raise ValueError("Nap omitted an independently owned candidate/trial clock")
     by_id = {}
     for clock in clocks:
         if type(clock) is not dict or type(clock.get("clockId")) is not str or clock["clockId"] in by_id:
             raise ValueError("Nap clock identities are duplicated or malformed")
         by_id[clock["clockId"]] = clock
-    expected_ids = {"teacher", "candidate"} | {"trial:" + str(trial["sampleIndex"]) for trial in dream["innerTrials"]}
+    expected_ids = {"candidate"} | {"trial:" + str(trial["sampleIndex"]) for trial in dream["innerTrials"]}
     if set(by_id) != expected_ids: raise ValueError("Nap clock belongs to an unrelated or missing execution branch")
     def extent(clock, expected):
         _integer(expected, "expected clock observations", 1)
         if type(clock.get("captures")) is not list or len(clock["captures"]) != expected:
             raise ValueError("Nap claimed clock extent exceeds its actual captured observation inventory")
-    teacher_count = teacher["steps"]
-    extent(by_id["teacher"], teacher_count)
-    teacher_result = _clock(by_id["teacher"], groups, clock_id="teacher", role="teacher",
-        phases=["teacher-source"] * teacher_count,
-        source_hashes=[proof_sha256(baseline["sourceTextSha256"])] * teacher_count, teacher_hashes=[None] * teacher_count)
-    if not teacher_result["fast"]["changedPublications"] or teacher["frozenSourceSha256"] == baseline["parentParameterSha256"]:
-        raise ValueError("Nap fast teacher did not actually adapt the provided source")
     count, generator_steps = consolidation["steps"], dream["generatorSftSteps"]
     extent(by_id["candidate"], count + generator_steps)
     positive = [trial["sampleSha256"] for trial in dream["innerTrials"] if trial["reward"] == 1]
@@ -658,7 +768,121 @@ def _timescales(value, baseline, *, teacher, consolidation, dream):
     return sum(item["publications"] for item in result.values()), sum(item["changedPublications"] for item in result.values())
 
 
-def _completed_training(training, baseline):
+def _recycling(nap, before, after):
+    """Bind reset receipts to only new or previously inactive native slots."""
+    value = nap["recycling"]
+    fields = {"completed", "temporaryExpertsReset", "records", "permanentBaseReset", "existingActiveExpertsReset",
+        "capacityRetainedForReuse", "extraRetentionGate"}
+    if (type(value) is not dict or set(value) != fields or value["completed"] is not True
+            or value["permanentBaseReset"] is not False or value["existingActiveExpertsReset"] is not False
+            or value["capacityRetainedForReuse"] is not True or value["extraRetentionGate"] is not False
+            or type(value["records"]) is not list
+            or _integer(value["temporaryExpertsReset"], "temporary reset count", 1) != len(value["records"])):
+        raise ValueError("Nap recycling lacks its exact temporary-only native reset receipts")
+    if after["family"] == "mini":
+        prior = {slot["modulePath"]: slot for slot in before["miniNapSlots"]}
+        current = {slot["modulePath"]: slot for slot in after["miniNapSlots"]}
+        seen, senders = set(), []
+        for record in value["records"]:
+            if type(record) is not dict or record.get("format") != "omni-mini-nap-reset":
+                raise ValueError("Nap Mini reset needs its original native cohort receipt")
+            path = record.get("modulePath")
+            now, old = current.get(path), prior.get(path)
+            if (now is None or path in seen or now["state"] != 2 or old is not None and old["state"] != 2
+                    or record.get("resetCount") != now["resetCount"]
+                    or now["resetCount"] != (0 if old is None else old["resetCount"]) + 1
+                    or record.get("transferCompleted") is not True or record.get("reusable") is not True
+                    or record.get("establishedConnectionsReset") is not False
+                    or record.get("newAllocation") is not (old is None)):
+                raise ValueError("Nap Mini reset an established or foreign expert instead of its owned temporary cohort")
+            _hash(record.get("beforeSlotSha256"), "Mini native sender before reset")
+            _hash(record.get("afterSlotSha256"), "Mini native sender after reset")
+            _integer(record.get("packedBytes"), "Mini packed reset bytes", 1)
+            _integer(record.get("masterBytes"), "Mini authoritative factor master bytes", 1)
+            senders.extend(now["ownerPaths"]); seen.add(path)
+        if sorted(senders) != nap["teacherAdaptation"]["targetPaths"]:
+            raise ValueError("Nap Mini reset cohort is not the actual source-adapted sender")
+        if any(current.get(path) != slot for path, slot in prior.items() if path not in seen):
+            raise ValueError("Nap Mini changed a temporary slot outside this invocation")
+        if any(path not in seen for path in current.keys() - prior.keys()):
+            raise ValueError("Nap Mini added undeclared expert capacity")
+        descriptors = nap["teacherAdaptation"]["selectedOwners"]
+        expected = {owner["name"]: owner for owner in after["nativeOwners"] if owner["name"] in senders}
+        if (type(descriptors) is not list or len(descriptors) != len(senders) or len(expected) != len(senders)
+                or any(type(row) is not dict or set(row) != {"name", "shape", "bias", "family"}
+                    or row["name"] not in expected or row["family"] != "mini" or row["bias"] is not False
+                    or row["shape"] != expected[row["name"]]["shape"] for row in descriptors)):
+            raise ValueError("Nap Mini sender census differs from its actual authoritative factor owners")
+        if len({row["name"] for row in descriptors}) != len(descriptors):
+            raise ValueError("Nap Mini sender aliases a native owner instead of its complete cohort")
+        return
+    def states(geometry):
+        state = geometry["legacyNapState"]
+        return {} if state is None else {(row["modulePath"], index): level
+            for row in state["feedForwards"] for index, level in enumerate(row["levels"])}
+    prior, current, seen, sender_paths = states(before), states(after), set(), []
+    for record in value["records"]:
+        if type(record) is not dict: raise ValueError("Nap reset receipt must be native DATA")
+        path = record.get("modulePath")
+        match = re.fullmatch(r"(.+\.feed_forward)\.nap_levels\.([0-9]+)", path) if type(path) is str else None
+        expert = _integer(record.get("expert"), "temporary sender index", 1)
+        if match is None or record.get("format") != {"basic": "omni-basic-nap-reset", "standard": "omni-standard-nap-reset", "ultra": "omni-ultra-nap-reset"}[after["family"]]:
+            raise ValueError("Nap reset does not name its genuine native receiving slot")
+        key = match.group(1), int(match.group(2))
+        if key in seen or key not in current or record.get("active") is not False or record.get("fpWeightMaster") is not False:
+            raise ValueError("Nap reset reused a foreign/duplicate receiving level or floating master")
+        old, now = prior.get(key), current[key]
+        if expert not in now.get("temporaryExperts", ()) or record.get("temporaryExpert") is not True:
+            raise ValueError("Nap reset an expert without its explicit persisted temporary ownership")
+        existed = any(path + ".experts." + str(expert) + ".a" in
+            tuple(owner_path.removesuffix(".owner") for owner_path in owner["paths"])
+            for owner in before["nativeOwners"])
+        if existed and (old is None or expert not in old.get("temporaryExperts", ())):
+            raise ValueError("Nap cannot relabel an established inactive expert as temporary")
+        if tuple(now.get("temporaryExperts", ())) != tuple(sorted(set(() if old is None else old.get("temporaryExperts", ())) | {expert})):
+            raise ValueError("Nap changed temporary ownership outside its exact issued sender")
+        if expert in now["activeExperts"] or old is not None and expert in old["activeExperts"]:
+            raise ValueError("Nap reset an established active expert or left recycled capacity active")
+        if record.get("resetCount") != now["resetCount"]:
+            raise ValueError("Nap reset receipt does not match its actual saved reset frontier")
+        for name in ("stateBeforeSha256", "stateAfterSha256", "constructorRngBeforeSha256", "constructorRngAfterSha256"):
+            _hash(record.get(name), "native reset " + name)
+        sender_paths.extend((path + ".experts." + str(expert) + ".a", path + ".experts." + str(expert) + ".b",
+            path + ".routes." + str(expert)))
+        seen.add(key)
+    if sorted(sender_paths) != nap["teacherAdaptation"]["targetPaths"]:
+        raise ValueError("Nap reset slots are not exactly the source-adapted temporary senders")
+    descriptors = nap["teacherAdaptation"]["selectedOwners"]
+    if type(descriptors) is not list or len(descriptors) != len(sender_paths):
+        raise ValueError("Nap sender omitted its actual native owner census")
+    native = {owner["name"]: owner for owner in after["nativeOwners"]}
+    path_owners = {path: owner for owner in after["nativeOwners"] for path in owner["paths"]}
+    seen_owners = set()
+    for owner in descriptors:
+        if (type(owner) is not dict or set(owner) != {"name", "shape", "bias", "family"}
+                or owner["family"] != after["family"] or type(owner["name"]) is not str):
+            raise ValueError("Nap sender substituted a foreign native family")
+        name = owner["name"]
+        actual = native.get(name) if after["family"] == "ultra" else path_owners.get(
+            "decoder." + name[2:] if name.startswith("0.") else name)
+        if (actual is None or name in seen_owners or list(actual["shape"]) != owner["shape"]
+                or not any(path.removesuffix(".owner") in sender_paths for path in actual["paths"])
+                or owner["bias"] is not False):
+            raise ValueError("Nap sender receipt differs from its actual native temporary owner")
+        seen_owners.add(name)
+    for key, old in prior.items():
+        now = current.get(key)
+        if now is None or now["activeExperts"] != old["activeExperts"]:
+            raise ValueError("Nap changed established active native memory contacts")
+        if any(now[name] != old[name] for name in ("observedTokens", "lastUpdateTokens")):
+            raise ValueError("Nap reset changed an established observation/update frontier")
+        if key not in seen and now != old: raise ValueError("Nap reset a level outside its issued temporary capacity")
+    for key, now in current.items():
+        if key not in prior and (key not in seen or now["activeExperts"] != [0]):
+            raise ValueError("Nap added an undeclared non-recycled receiving-memory level")
+
+
+def _completed_training(training, baseline, geometry):
     recipe = _recipe(baseline["recipe"])
     if not baseline["sourceTextSha256"] or baseline["inputTokens"] < 1:
         raise ValueError("Nap without learning-eligible contexts is a no-op, not completed training")
@@ -675,16 +899,27 @@ def _completed_training(training, baseline):
     fields = {"method", "completed", "sameBrain", "finalHoldoutsUntouched", "recipe", "seed", "teacherAdaptation",
         "consolidation", "dreaming", "developmentSha256", "finalHoldoutBenchmarkSha256", "practiceTextSha256",
         "originalBrainPublished", "improvementEstablished", "publicationRequiresIndependentEvaluation", "placement",
-        "modelTopologyPreserved", "addedMemoryLayerCount", "existingParametersUpdated", "targetPaths", "timescales"}
-    if (type(nap) is not dict or set(nap) != fields or nap["method"] != METHOD or nap["placement"] != "existing-native-core"
+        "modelTopologyPreserved", "addedMemoryLayerCount", "addedExpertCount", "existingParametersUpdated", "targetPaths", "timescales", "recycling"}
+    if (type(nap) is not dict or set(nap) != fields or nap["method"] != METHOD or nap["placement"] != "existing-regional-FFN-temporary-native-experts"
             or any(nap[name] is not True for name in ("completed", "sameBrain", "finalHoldoutsUntouched",
-                "publicationRequiresIndependentEvaluation", "modelTopologyPreserved", "existingParametersUpdated"))
-            or type(nap["addedMemoryLayerCount"]) is not int or nap["addedMemoryLayerCount"] != 0
+                "publicationRequiresIndependentEvaluation", "existingParametersUpdated"))
+            or type(nap["modelTopologyPreserved"]) is not bool
+            or type(nap["addedMemoryLayerCount"]) is not int or nap["addedMemoryLayerCount"] < 0
+            or type(nap["addedExpertCount"]) is not int or nap["addedExpertCount"] < 0
+            or nap["modelTopologyPreserved"] != (nap["addedExpertCount"] == 0)
             or nap["originalBrainPublished"] is not False or nap["improvementEstablished"] is not False):
         raise ValueError("Nap completion is not the operation-only existing-core timescale method")
-    geometry = baseline["nativeGeometry"]
     if _target_paths(nap["targetPaths"]) != geometry["targetPaths"]:
-        raise ValueError("Nap changed its original actual decoder targets")
+        raise ValueError("Nap targets differ from its actual durable native candidate")
+    old_geometry = baseline["nativeGeometry"]
+    new_owners = len(geometry["nativeOwners"]) - len(old_geometry["nativeOwners"])
+    per_expert = 4 if geometry["family"] == "mini" else 3
+    def level_count(data):
+        state = data["legacyNapState"]
+        return 0 if state is None else sum(len(row["levels"]) for row in state["feedForwards"])
+    if (new_owners != nap["addedExpertCount"] * per_expert
+            or level_count(geometry) - level_count(old_geometry) != nap["addedMemoryLayerCount"]):
+        raise ValueError("Nap reported growth differs from its authoritative native owner/level inventory")
     if (_recipe(nap["recipe"]) != recipe or nap["developmentSha256"] != baseline["developmentSha256"]
             or nap["finalHoldoutBenchmarkSha256"] != baseline["finalHoldoutBenchmarkSha256"]):
         raise ValueError("Nap recipe/development/final-holdout identity changed")
@@ -693,15 +928,26 @@ def _completed_training(training, baseline):
     if type(practice) is not list or not practice or any(type(item) is not str for item in practice) or practice != sorted(set(practice)):
         raise ValueError("Nap practice needs its actual distinct source fingerprints")
     for digest in practice: _hash(digest, "generated practice")
-    group_specs = _groups(baseline["timescaleGroups"], geometry, recipe)
-    fast_paths = [geometry["targetPaths"][index] for index in group_specs["fast"]["targetIndices"]]
     teacher = nap["teacherAdaptation"]
-    if (type(teacher) is not dict or set(teacher) != {"completed", "steps", "clockId", "targetPaths", "sourceParameterSha256", "frozenSourceSha256"}
-            or teacher["completed"] is not True or teacher["clockId"] != "teacher" or _target_paths(teacher["targetPaths"]) != fast_paths
+    if (type(teacher) is not dict or set(teacher) != {"completed", "steps", "placement", "targetPaths", "sourceParameterSha256", "frozenSourceSha256", "nativeUpdates", "selectedOwners"}
+            or teacher["completed"] is not True or teacher["placement"] != "explicitly-temporary-native-FFN-sender"
             or _integer(teacher["steps"], "teacher logical observations", 1) != recipe["teacher_steps"]
-            or teacher["sourceParameterSha256"] != baseline["parentParameterSha256"]):
-        raise ValueError("Nap teacher adaptation lost its actual fast-only source or clock")
+            or type(teacher["nativeUpdates"]) is not list or len(teacher["nativeUpdates"]) != teacher["steps"]):
+        raise ValueError("Nap teacher adaptation lost its actual temporary sender source")
+    _hash(teacher["sourceParameterSha256"], "native post-growth teacher source")
     _hash(teacher["frozenSourceSha256"], "adapted frozen teacher")
+    _recycling(nap, baseline["nativeGeometry"], geometry)
+    prior_groups = _groups(baseline["timescaleGroups"], baseline["nativeGeometry"], recipe)
+    current_groups = _groups(nap["timescales"]["groups"], geometry, recipe)
+    def membership(groups, data):
+        return {data["targetPaths"][index]: name for name, group in groups.items() for index in group["targetIndices"]}
+    prior_members, members = membership(prior_groups, baseline["nativeGeometry"]), membership(current_groups, geometry)
+    if any(members.get(path) != name for path, name in prior_members.items()) or any(
+            name != "slow" for path, name in members.items() if path not in prior_members):
+        raise ValueError("Nap changed an established owner's cadence or omitted its new durable slow target")
+    expected_sender = {"targetPathsSha256": proof_sha256(teacher["targetPaths"]),
+        "selectedOwnersSha256": proof_sha256(sorted(teacher["selectedOwners"], key=lambda item: item["name"]))}
+    for update in teacher["nativeUpdates"]: _update(update, expected_sender)
     transfer = nap["consolidation"]
     required = {"completed", "steps", "clockId", "firstObservation", "lastObservation", "teacherSamples", "onPolicyRollouts",
         "sampledTokens", "semanticJudgments", "meanImitationReward", "meanGradientSurrogate", "existingCoreParametersUpdated",
@@ -767,8 +1013,11 @@ def _completed_training(training, baseline):
     if expected_steps:
         _integer(dream["generatorFirstObservation"], "generator first observation", 1)
         _integer(dream["generatorLastObservation"], "generator last observation", 1)
-    updates, changes = _timescales(nap["timescales"], baseline, teacher=teacher, consolidation=transfer, dream=dream)
+    operation = {**baseline, "nativeGeometry": geometry, "timescaleGroups": nap["timescales"]["groups"]}
+    updates, changes = _timescales(nap["timescales"], operation, teacher=teacher, consolidation=transfer, dream=dream)
     if not changes: raise ValueError("Nap only changed a helper; actual candidate publications were a no-op")
+    updates += teacher["steps"]
+    changes += sum(update["changed"] for update in teacher["nativeUpdates"])
     if _integer(training.get("steps"), "actual candidate native publications", 1) != updates:
         raise ValueError("Nap candidate step count includes helper work or omits actual due/final-flush publications")
     _finite(training.get("meanLoss"), "reported final surrogate")
@@ -777,11 +1026,11 @@ def _completed_training(training, baseline):
 
 def seal_nap_training(candidate, signature, training, baseline_proof, *, candidate_id, state_checksum, metadata_sha256):
     _baseline(baseline_proof)
-    updates, changes = _completed_training(training, baseline_proof)
     if type(candidate_id) is not str or _ID.fullmatch(candidate_id) is None: raise ValueError("Nap proof candidate ID is invalid")
     geometry = _live_geometry(candidate)
-    if _capture_groups(candidate, geometry, baseline_proof["recipe"]) != baseline_proof["timescaleGroups"]:
-        raise ValueError("Nap changed the actual existing owner grouping during the operation")
+    updates, changes = _completed_training(training, baseline_proof, geometry)
+    if _capture_groups(candidate, geometry, baseline_proof["recipe"]) != training["nap"]["timescales"]["groups"]:
+        raise ValueError("Nap changed the actual durable owner grouping during the operation")
     _compatible(baseline_proof["nativeGeometry"], geometry, baseline_proof["signature"], signature, baseline_proof["recipe"])
     parameter = candidate.parameter_checksum()
     if parameter != training["parameterChecksumAfter"]: raise ValueError("Nap candidate no longer matches its actual completed training")
@@ -800,7 +1049,7 @@ def seal_nap_training(candidate, signature, training, baseline_proof, *, candida
 
 def verify_nap_proof_bindings(training, baseline_proof, proof, *, candidate_id, state_checksum, metadata_sha256):
     _baseline(baseline_proof); _require_seal(proof, PROOF_FORMAT, _PROOF_FIELDS)
-    updates, changes = _completed_training(training, baseline_proof)
+    updates, changes = _completed_training(training, baseline_proof, proof["nativeGeometry"])
     expected = {"candidateId": candidate_id, "baselineSha256": baseline_proof["sha256"], "trainingSha256": proof_sha256(training),
         "parentParameterSha256": baseline_proof["parentParameterSha256"], "candidateParameterSha256": training["parameterChecksumAfter"],
         "candidateStateSha256": _hash(state_checksum, "candidate state"), "candidateMetadataSha256": _hash(metadata_sha256, "candidate metadata"),
@@ -817,7 +1066,7 @@ def verify_nap_training(candidate, signature, training, baseline_proof, proof, *
     verify_nap_proof_bindings(training, baseline_proof, proof, candidate_id=candidate_id,
         state_checksum=state_checksum, metadata_sha256=metadata_sha256)
     actual = _live_geometry(candidate)
-    if _capture_groups(candidate, actual, baseline_proof["recipe"]) != baseline_proof["timescaleGroups"]:
+    if _capture_groups(candidate, actual, baseline_proof["recipe"]) != training["nap"]["timescales"]["groups"]:
         raise ValueError("Nap reloaded candidate no longer has its original actual parameter groups")
     if (candidate.parameter_checksum() != proof["candidateParameterSha256"] or _copy(signature) != proof["signature"]
             or _copy(actual) != proof["nativeGeometry"]):
@@ -827,9 +1076,9 @@ def verify_nap_training(candidate, signature, training, baseline_proof, proof, *
 
 def read_legacy_nap_proof(value):
     """Read historical Nap proof DATA without issuing current authority."""
-    if type(value) is not dict or type(value.get("version")) is not int or value["version"] not in (1, 2):
+    if type(value) is not dict or type(value.get("version")) is not int or value["version"] not in (1, 2, 3):
         raise ValueError("This is not a historical Nap proof")
-    fields = _BASE_FIELDS - {"timescaleGroups"} if value.get("format") == BASELINE_FORMAT else _PROOF_FIELDS if value.get("format") == PROOF_FORMAT else None
+    fields = (_BASE_FIELDS if value["version"] == 3 else _BASE_FIELDS - {"timescaleGroups"}) if value.get("format") == BASELINE_FORMAT else _PROOF_FIELDS if value.get("format") == PROOF_FORMAT else None
     if fields is None or set(value) != fields | {"format", "version", "sha256"}:
         raise ValueError("Historical Nap proof has another closed schema")
     _hash(value["sha256"], "historical seal")

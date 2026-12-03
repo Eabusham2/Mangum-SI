@@ -1,6 +1,6 @@
 # Develop Omni AGI Studio
 
-This guide covers running the desktop app from source and building packages. For using an installed app, start with the [user guide](v2/USER_GUIDE.md).
+This guide covers running Studio from source, choosing checks, and building packages. For using an installed app, start with the [user guide](v2/USER_GUIDE.md).
 
 ## Requirements
 
@@ -56,7 +56,9 @@ Use a Python runtime and PyTorch distribution compatible with the target machine
 | `mobile/android/`, `mobile/ios/` | Native companion apps |
 | `catalog/`, `tools/` | Catalog and tool declarations |
 | `tests/` | All test suites and their fixtures: desktop, engine, publisher, and mobile |
+| `scripts/checks/` | Test runners and packaging, smoke, and release checks |
 | `docs/` | Manuals and technical references |
+| `docs/development/` | Internal implementation and evidence boundaries |
 
 ## Checks
 
@@ -72,9 +74,11 @@ The full Node and Python suites are available through `npm run test:node` and `n
 Desktop source/unit suites live directly in `tests/`, browser suites in
 `tests/e2e/`, Python engine suites in `tests/engine/`, and material-publisher
 checks in `tests/publisher/`. Android and iOS suites live in `tests/mobile/`;
-Gradle and Xcode reference those locations. Test runners remain in `scripts/`.
+Gradle and Xcode reference those locations. Test runners are in `scripts/checks/`.
+Opt-in engine benchmarks and diagnostic probes are in `tests/engine/tools/`;
+they are not part of normal test discovery.
 
-Public manuals are also included in the initial-learning documentation pack. When changing a bundled manual, update its documentation-pack version and maintain the declaration, content-hash, and relevant documentation checks. Keep user instructions in the manuals and verification reports in development records.
+Public manuals are also included in the initial-learning documentation pack. When changing a bundled manual, update its documentation-pack version and maintain the declaration, content-hash, and relevant documentation checks. Keep user instructions in the manuals and implementation and evidence boundaries in the developer reference.
 
 ## Desktop packages
 
@@ -89,7 +93,7 @@ Build on a native host for the target OS and architecture:
 | Linux x64 | `npm run package:linux:x64` |
 | Linux arm64 | `npm run package:linux:arm64` |
 
-Standard packages are written beneath `release/`. Each desktop package includes its engine worker. The standard Windows ARM64 shell uses an x64 worker under Windows 11 emulation. A separate [native Windows ARM64 qualification package](v2/windows-arm64-native-qualification.md) can use a sealed native worker without changing the release target.
+Standard packages are written beneath `release/`. Each desktop package includes its engine worker. The [Windows ARM64 native-worker guide](v2/windows-arm64-native-qualification.md) describes its source-build route, runtime receipts and compatibility requirements without changing the release target.
 
 See the [release procedure](RELEASE.md) for dependency locks, signing, checksums, licensing files, and verification. A local build does not publish a release.
 
@@ -162,3 +166,10 @@ trains a brain; the app's production disk-reserve policy is unchanged.
 ## Technical references
 
 [Architecture](ARCHITECTURE.md) · [Streaming protocol](STREAMING_PROTOCOL.md) · [Brain archives](OMNI_FORMAT.md) · [Tool and integration APIs](v2/INTEGRATIONS.md) · [Add-on SDK](v2/plugins.md)
+
+## Implementation contracts
+
+- Build and recall: [ground-up native Build](development/GROUND_UP_OMNICORTEX.md), [native text and Ponder](development/NATIVE_TEXT_CONDITIONING_BOUNDARY.md), and [native memory acceptance](development/MULTISTAGE_MEMORY_ACCEPTANCE.md).
+- Storage and integrity: [disk-space admission](development/DISK_SPACE_CONTRACT.md), [resource planning](RESOURCE_MEMORY_PLANNER.md), [substrate persistence](development/SUBSTRATE_PERSISTENCE.md), and [paged dirty journal and checkpoint recovery](development/PAGED_DIRTY_JOURNAL_SEAM.md).
+- Isolation and rollback: [inline media and slow snapshots](development/INLINE_SLOW_SNAPSHOT_BOUNDARY.md) and [parameter diagnostics](development/PARAMETER_DIAGNOSTIC_BOUNDARY.md).
+- Media: [first-use codec gateway](development/CODEC_GATEWAY_BOUNDARY.md), [video runtime provisioning](development/VIDEO_RUNTIME_PROVISIONING.md), and [same-brain voice](development/SAME_BRAIN_VOICE.md).

@@ -158,7 +158,7 @@ shards contain neuron, distributed-assembly, and signed ternary synapse
 records. V3 safe-tensor shards contain authoritative packed neuron/assembly
 vector rows; higher-precision transient activity/eligibility is not a learned
 floating weight shadow. The sharded persistence contract is
-documented in [SUBSTRATE_PERSISTENCE.md](SUBSTRATE_PERSISTENCE.md).
+documented in [the neural substrate persistence contract](development/SUBSTRATE_PERSISTENCE.md).
 
 Each `packed/**` directory is a complete `omni-packed-ternary` inference
 package. Its manifest enumerates every eligible neural projection plus the

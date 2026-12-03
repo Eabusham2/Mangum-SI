@@ -82,7 +82,7 @@ class NativeForwardRequest:
             scope = pager.activate(stopped) if pager is not None else nullcontext()
             recall_owner = nullcontext()
             from .acceleration import acceleration_enabled
-            if (recall_wave is None and self.window.device.type == "mps" and acceleration_enabled()
+            if (recall_wave is None and self.window.device.type in {"mps", "npu", "tpu", "lpu", "xpu"} and acceleration_enabled()
                     and hasattr(self.decoder, "_ultra_native_cortical_registry")):
                 from .connected_regions import ConnectedOmniDecoder
                 if type(self.decoder) is ConnectedOmniDecoder:
@@ -148,7 +148,9 @@ class NativeForwardRequest:
                     # failed epilogue still retires it in request.close().
                     from .basic_shared_ttt import read_logits as shared_logits
                     from .basic_ttt_memory import read_logits as memory_logits
+                    from .basic_request_adaptation import read_logits as request_logits
                     logits = memory_logits(self.decoder, self.window, shared_logits(self.decoder, state, logits))
+                    logits = request_logits(self.decoder, self.window, logits)
                     self.result = (logits, cache, state)
                 if stopped(): raise InterruptedError("private decoder wave stopped before delivery")
                 if self.decoder._generation_signature(self.cue) != self.signature:

@@ -16,7 +16,7 @@ import { validateDeviceResourceSettings } from "./deviceResourcePlan";
 import { hasInvalidMiniProjectionPreferences } from "./miniConnectedCudaChat";
 import { decodeMiniRegionalCudaProjectionCohort, selectMiniRegionalCudaProjectionCohort, selectMiniRegionalProjection } from "./miniRegionalProjection";
 import { calculateDiskSpaceReport } from "./diskSpace";
-import { checkedMiniExpertInventory } from "./miniExpertGrowth";
+import { checkedMiniExpertInventory, checkedMiniNapControlNames } from "./miniExpertGrowth";
 import { checkedMiniConnectedBestWork } from "./miniConnectedBestWork";
 import { checkedMiniConnectedReplayEvidence } from "./miniConnectedReplayScope";
 import { selectedMiniConnectedCapsuleFiles, selectedMiniConnectedDiagnosticFiles } from "./miniConnectedHistoricalExecution";
@@ -814,7 +814,10 @@ async function overlayHost(files: JournalFiles, selected: Receipt, descriptor: M
       packedLearnedStateBytes = plus(packedLearnedStateBytes, ...Object.entries(expected).filter(([key]) => key !== "_mini_fp32_masters").map(([, size]) => size));
     }
     const parameters = normalize ? new Set(seals.keys()) : undefined;
-    const expectedControls = [...plan.nonweightBuffers.filter(spec => spec.persistent), ...routerControls];
+    const napControls = checkedMiniNapControlNames(Object.keys(controls), experts.expertCount).map(name => ({
+      qualifiedName: name.slice("forest.".length), dtype: "I64", shape: [2], persistent: true
+    }));
+    const expectedControls = [...plan.nonweightBuffers.filter(spec => spec.persistent), ...routerControls, ...napControls];
     if (!keys(controls, ["memory_topology", ...expectedControls.map(spec => `forest.${spec.qualifiedName}`)]) || !sha(controls.memory_topology)) {
       throw new Error("Connected Mini regional overlay changed its original control census.");
     }

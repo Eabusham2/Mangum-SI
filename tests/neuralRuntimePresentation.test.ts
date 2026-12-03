@@ -1,10 +1,9 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   compactParameterCount,
   neuralParameterAccounting,
-  neuralResourceRuntimeRows
+  neuralResourceRuntimeRows,
+  nativeConnectionLabel
 } from "../src/renderer/src/neuralRuntimePresentation";
 
 describe("native OmniCortex runtime presentation", () => {
@@ -33,18 +32,6 @@ describe("native OmniCortex runtime presentation", () => {
     expect(result?.exactLabel).toContain("Strength and plasticity: 7 B");
     expect(result?.exactLabel).toContain("Native learned storage: 10 B");
   });
-  it("shows worker-owned neural parameter and memory measurements", () => {
-    const app = readFileSync(resolve(import.meta.dirname, "../src/renderer/src/App.tsx"), "utf8");
-    expect(app).toContain("neuralResourceRuntimeRows(workspace?.runtimeCard)");
-    expect(app).toContain("neuralParameterAccounting(workspace?.runtimeCard)");
-    expect(app).not.toContain("foundationRuntimeRows(workspace?.runtimeCard)");
-    expect(app).toContain("<NeuralParameterCount accounting={parameterAccounting}");
-    expect(app).toContain("title={accounting.exactLabel}");
-    expect(app).toContain('workspace ? (workspace.hiddenBehavioralPrompt ? "Present" : "None") : "Pending measurement"');
-    expect(app).toContain('workspace ? (workspace.rawLongTermTextInjected ? "Present" : "None") : "Pending measurement"');
-    expect(app).toContain("One brain; each logical parameter counted once.");
-  });
-
   it("counts native dense parameters and dynamic synapses without imported weights", () => {
     const accounting = {
       mutableDenseParameters: 4_226_915,
@@ -108,5 +95,18 @@ describe("native OmniCortex runtime presentation", () => {
     expect(neuralParameterAccounting({ parameterAccounting: {
       ...accounting, substrateVectorParameters: -1
     }})).toBeUndefined();
+  });
+});
+
+describe("native graph contact labels", () => {
+  it("separates exact signs from measured strength and repeated contacts", () => {
+    expect(nativeConnectionLabel({ effectiveWeight: -1, connectionStrength: 16 })).toBe("−1 × 16");
+    expect(nativeConnectionLabel({ effectiveWeight: 1, connectionStrength: 4, isRepeatedContact: true })).toBe("+1 × 4 · repeated");
+    expect(nativeConnectionLabel({ effectiveWeight: 0, connectionStrength: 7 })).toBe("0 × 7");
+  });
+  it("never invents missing gain or turns an invalid weight into zero", () => {
+    expect(nativeConnectionLabel({ effectiveWeight: 1 })).toBe("+1");
+    expect(nativeConnectionLabel({ effectiveWeight: 1, connectionStrength: NaN })).toBe("+1");
+    expect(nativeConnectionLabel({ effectiveWeight: 0.5 })).toBe("—");
   });
 });

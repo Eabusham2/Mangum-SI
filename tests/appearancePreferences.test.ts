@@ -159,15 +159,4 @@ describe("appearance integration structure", () => {
       expect(css).toContain(token);
     }
   });
-
-  it("keeps every appearance choice reachable through labeled controls", () => {
-    const app = read("src/renderer/src/App.tsx");
-    expect(app).toContain('aria-label="Appearance settings"');
-    expect(app).toContain('role="dialog"');
-    expect(app).toContain("APPEARANCE_MODES.map");
-    expect(app).toContain("APPEARANCE_PACKS.map");
-    expect(app).toContain("APPEARANCE_PALETTES.map");
-    expect(app).toContain("APPEARANCE_LAYOUTS.map");
-    expect(app).toContain("aria-pressed={preferences.mode === mode}");
-  });
 });

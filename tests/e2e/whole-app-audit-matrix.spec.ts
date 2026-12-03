@@ -421,7 +421,7 @@ function loopbackPreloadInventory() {
   const supplied = process.env.OMNI_AUDIT_LOOPBACK_PRELOAD;
   if (!supplied) return null;
   const path = resolve(supplied);
-  if (path !== resolve(repository, "scripts/qa/audit-loopback-bind.cjs") || !existsSync(path) || lstatSync(path).isSymbolicLink()) throw new Error("Only the explicit owned loopback CLI preload may be recorded.");
+  if (path !== resolve(repository, "scripts/checks/audit-loopback-bind.cjs") || !existsSync(path) || lstatSync(path).isSymbolicLink()) throw new Error("Only the explicit owned loopback CLI preload may be recorded.");
   return { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex"), scope: "test CLI loopback binding only; no OS or product change" };
 }
 function admitAuditCell(output: string, label: string) {
@@ -443,7 +443,7 @@ async function verifyStaticFixture(url: URL, expected: { sourceCommit: string; s
   expect(manifest.buildInputs).toEqual(["tests/e2e/whole-app-state-composition-fixture.html", "tests/e2e/whole-app-state-composition-fixture.tsx",
     "tests/e2e/whole-app-audit-contract.ts", "tests/e2e/whole-app-audit-scope.json", "tests/e2e/whole-app-audit-resources.mjs", "tests/e2e/whole-app-audit-resources.d.mts",
     "tests/e2e/appearance-audit-observation.mjs", "tests/e2e/appearance-audit-observation.d.mts",
-    "tests/e2e/whole-app-audit-matrix.spec.ts", "tests/e2e/control-paint-evidence.ts", "tests/e2e/responsive-main.cjs", "package.json", "package-lock.json", "scripts/qa/u1-static-fixture.mjs"]
+    "tests/e2e/whole-app-audit-matrix.spec.ts", "tests/e2e/control-paint-evidence.ts", "tests/e2e/responsive-main.cjs", "package.json", "package-lock.json", "scripts/checks/u1-static-fixture.mjs"]
     .map(path => { const bytes = readFileSync(resolve(repository, path)); return { path, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }; }));
   expect(manifest.auditSpecSha256).toBe(createHash("sha256").update(readFileSync(resolve(repository, "tests/e2e/whole-app-audit-matrix.spec.ts"))).digest("hex"));
   expect(manifest.productRendererBytesSha256).toBe(rendererFingerprint()); expect(manifest.noHmr).toBe(true);

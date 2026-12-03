@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 import test_native_saved_finalization_worker as N
-from test_ultra_valid_saved_finalization import ValidWarmSavedFinalizationCases as Warm
+import test_ultra_valid_saved_finalization as _fixture_ultra_valid_saved_finalization
 from test_ultra_real_source_factory import global_rng_signature
 from omni_core import config as C
 from omni_core import ultra_private_restore as RESTORE
@@ -56,9 +56,9 @@ def tree_sha(value):
 
 @unittest.skipUnless(SOURCE, "explicit authentic LPwiOt selected source required")
 class ValidColdSavedFinalizationCases(unittest.TestCase):
-    cleanup_sources = Warm.cleanup_sources
-    cleanup_neural_owners = Warm.cleanup_neural_owners
-    request_worker = Warm.request_worker
+    cleanup_sources = _fixture_ultra_valid_saved_finalization.ValidWarmSavedFinalizationCases.cleanup_sources
+    cleanup_neural_owners = _fixture_ultra_valid_saved_finalization.ValidWarmSavedFinalizationCases.cleanup_neural_owners
+    request_worker = _fixture_ultra_valid_saved_finalization.ValidWarmSavedFinalizationCases.request_worker
 
     def setUp(self):
         torch.set_num_threads(1)
@@ -216,7 +216,7 @@ class ValidColdSavedFinalizationCases(unittest.TestCase):
             "storagePoolBytes": 64 * N.O.MIB, "fixtureDiskFloorBytes": N.O.GIB}
 
     def shell_audit(self):
-        expected = ast.parse(textwrap.dedent(inspect.getsource(Warm.initialize_shell))).body[0]
+        expected = ast.parse(textwrap.dedent(inspect.getsource(_fixture_ultra_valid_saved_finalization.ValidWarmSavedFinalizationCases.initialize_shell))).body[0]
         actual = ast.parse(textwrap.dedent(inspect.getsource(type(self).initialize_existing_shell))).body[0]
         expected.name = actual.name
         calls = [node for node in ast.walk(expected) if isinstance(node, ast.Call)

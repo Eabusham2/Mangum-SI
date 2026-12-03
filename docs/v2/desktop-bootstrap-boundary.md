@@ -1,13 +1,9 @@
 # Desktop preload and renderer startup boundary
 
-## Observed defect and scope
-
-Root's actual application check found a sandboxed Studio preload failure:
-`module not found: node:crypto`. The renderer then displayed synthetic design-
-preview identities because the bridge was missing. Root replaced the preload
-UUID import with browser `globalThis.crypto.randomUUID`; sandboxing and
-`nodeIntegration: false` remain intact. Root separately corrected the normal-
-quit destroyed-window access. Neither root fix was changed by this source lane.
+The sandboxed preload uses browser `globalThis.crypto.randomUUID` instead of
+`node:crypto`; sandboxing and `nodeIntegration: false` remain in place. Missing
+desktop IPC must show a startup error rather than synthetic preview identities.
+Normal shutdown must not access a destroyed window's `webContents`.
 
 ## Complete preload-entry contract
 
@@ -50,42 +46,12 @@ Android uses native Activity/XML and iOS uses native SwiftUI entry points;
 their current packaging does not reuse this renderer or asynchronously install
 `window.omni`. No companion bootstrap was changed.
 
-## Evidence and limits
+## Verification limits
 
-The three new preload-entry cases and three new renderer gate cases passed
-**6/6**, in805ms total, with the supported bundled Node runtime and one worker.
-The gate checks render the actual failure component, suppress synthetic child
-rendering, and exercise only its supplied Reload callback. The preload checks
-invoke only inert typed IPC adapters. No old suites were rerun.
-
-This lane did not launch an app, Playwright or browser; construct/load/train a
-brain; invoke a provider; change real-main authority; push; or dispatch CI.
-Root owns the actual-main bridge/platform/no-preview recheck, normal shutdown
-and packaged smoke. Source tests and an explicit fixture flag cannot stand in
-for those real runtime results.
-
-## Actual compiled-main recheck
-
-Root rebuilt only the application shell after the fixes (main/preload/renderer
-bundles exited0). The actual `electron .` application then ran against the
-isolated `/tmp/omni-source-shell-fixed.bzdZwC` data/profile directories, with
-background learning suspended and no preview query. Native computer-use
-inspection showed the real Brain Library with **0 independent identities**,
-not the three synthetic preview entries. Clicking Build a new brain opened the
-actual Identity form. Root stopped before Continue/Create; no brain was created,
-loaded, queried or trained.
-
-Ordinary Cmd+Q completed with process exit0. The process-handle result and a
-subsequent process check showed no surviving owned app/worker and no destroyed-
-`webContents` JavaScript alert. Two AST cases separately exercise the actual
-closed callback with a throwing destroyed-contents getter, checking both the
-matching and newer trusted-owner IDs.
-
-This closes the observed source-shell preload, hidden-preview and normal-quit
-regressions at the local macOS entry point. It is not packaged-platform proof.
-The unlocked local Python environment still lacks `jsonschema` and reports its
-worker initialization failure honestly; this check does not claim working
-neural inference. Locked packaged-worker health and clean artifact startup
-remain CI gates. Both TypeScript projects pass; the integrated fixed non-neural
-Python selector passes93 cases, and the affected seven-file desktop selection
-passes20 cases. No Playwright runner or model test was launched locally.
+Preload and renderer gate tests use inert IPC adapters. A separate local macOS
+run of the compiled source shell with a fresh profile and no preview query
+showed the empty real Brain Library, opened the real Identity form, and exited
+normally without a destroyed-window alert or surviving app/worker process. No
+brain was created or loaded. The unlocked Python environment reported a missing
+`jsonschema` dependency, so this verifies shell behavior, not worker health,
+neural inference or packaged-platform startup.

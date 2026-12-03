@@ -420,6 +420,12 @@ private final class VoiceContractAudio: CompanionVoiceAudio {
 }
 
 private actor FakeGateway: CompanionGateway {
+    func hostSpillDirectories(brainID: String, path: String?, offset: Int?) async throws -> MobileHostFolderPage {
+        throw GatewayError(status: nil, message: "This fixture does not browse host folders.")
+    }
+    func authorizeSpillDirectories(brainID: String, reviewed: MobileResourceSettings, directories: [MobileHostFolderReview]) async throws -> MobileResourceSettings {
+        throw GatewayError(status: nil, message: "This fixture does not authorize host folders.")
+    }
     struct Attachment: Equatable {
         let brainID: String
         let mimeType: String

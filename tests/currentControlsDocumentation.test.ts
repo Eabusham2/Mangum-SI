@@ -4,19 +4,20 @@ import { declaredDocumentationCurriculumPack } from "../src/main/documentationCu
 
 it("declares current controls as ordinary user manuals with exact content hashes", () => {
   const pack = declaredDocumentationCurriculumPack();
-  expect(pack).toMatchObject({ version: 46, id: "omni-v2-user-documentation-35", executedHostActions: false, hiddenPrompt: false, rewardModel: false });
+  expect(pack).toMatchObject({ version: 48, id: "omni-v2-user-documentation-35", executedHostActions: false, hiddenPrompt: false, rewardModel: false });
   const guide = pack.records.find(row => row.id === "user-guide")!.content;
   const integrations = pack.records.find(row => row.id === "integrations")!.content;
   for (const phrase of ["## Start here", "## Conversation", "## Training & Evolution",
     "## Backups and exports", "## Troubleshooting", "Selecting an attachment alone does not start a training job",
     "Saved recordings", "skill-learning.md", "mobile-companions.md", "agent-forks.md", "remote-hosting.md", "/nap", "Nap practice",
-    "existing native connections without adding Nap memory layers", "During Nap only", "no learned group is wiped or recycled"]) {
+    "temporary expert capacity", "During Nap only", "Established connections and permanent",
+    "experts are not reset"]) {
     expect(guide.includes(phrase), phrase).toBe(true);
   }
   for (const phrase of ["Choose from provider models", "Local GGUF teacher", "localTeacher",
     "one sealed container", "entryPath", "Bundled program help", "brain.weights", "baseParameterChecksum",
     "unlearn-status", "not_recalled_in_check", "second boundary", "Clean chat too?", "{cleaned by user request}",
-    "existing-native-core", "addedMemoryLayerCount:0", "accumulated-native-gradients", "ordinaryLearningChanged:false", "recyclingPerformed:false"]) expect(integrations.includes(phrase), phrase).toBe(true);
+    "existing-regional-FFN-temporary-native-experts", "addedMemoryLayerCount", "accumulated-native-gradients", "ordinaryLearningChanged:false", "recyclingPerformed:true"]) expect(integrations.includes(phrase), phrase).toBe(true);
   expect(guide).not.toContain("Parser for the next file or folder");
   expect(guide).not.toMatch(/^#+.*(?:Verification boundary|Recorded evidence|October \d|Current reconciliation)/m);
   for (const row of pack.records) {

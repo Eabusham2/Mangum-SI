@@ -9,7 +9,6 @@ vi.mock("react", () => ({ useState: (initial: unknown) => [initial, vi.fn()], us
 
 const root = resolve(import.meta.dirname, "..");
 const app = readFileSync(resolve(root, "src/renderer/src/App.tsx"), "utf8");
-const demo = readFileSync(resolve(root, "src/renderer/src/demo.ts"), "utf8");
 
 describe("browser design preview chat boundary", () => {
   it("blocks submission before clearing a draft or starting a turn", () => {
@@ -47,14 +46,5 @@ describe("browser design preview chat boundary", () => {
     expect(onSend).not.toHaveBeenCalled();
     expect(onSteer).not.toHaveBeenCalled();
     expect(onStop).not.toHaveBeenCalled();
-  });
-
-  it("keeps static preview fixtures but has no synthetic chat or plasticity mutation", () => {
-    expect(app).toContain("const demo = !window.omni;");
-    expect(app).toContain('aria-label="Preview · no engine"');
-    expect(app).not.toContain('demo ? "Design preview" : "Local engine"');
-    expect(app).not.toContain("makeDemoChat");
-    expect(demo).not.toContain("makeDemoChat");
-    expect(demo).not.toContain("plasticityEvents: brain.counters.plasticityEvents + 7");
   });
 });

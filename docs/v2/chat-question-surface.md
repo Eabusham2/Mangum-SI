@@ -45,9 +45,9 @@ its opt-in default. Copied/suspended questions still require explicit resume.
 
 ## New focused contracts
 
-Five new cases passed in the existing selected files:
+Five cases passed in the earlier focused run:
 
-- `userQuestionPresentation.test.ts`: exact instance/task/conversation filtering.
+- Retired presentation-only fixture: exact instance/task/conversation filtering.
 - `userQuestionPanel.test.tsx`: empty hiding, real pending reveal, event-during-
   scan preservation, API replacement/late-answer retirement, Retry and wrong-
   question receipt refusal, using an inert React hook/API harness.

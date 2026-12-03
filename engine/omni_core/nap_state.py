@@ -51,7 +51,8 @@ def validate_nap_state(value, counts):
             raise ValueError("Nap state omitted/reordered an actual FFN or memory level")
         levels = []
         for level, count in zip(row["levels"], counts[path]):
-            if type(level) is not dict or set(level) != {"activeExperts", "observedTokens", "lastUpdateTokens", "resetCount"}:
+            fields = {"activeExperts", "observedTokens", "lastUpdateTokens", "resetCount"}
+            if type(level) is not dict or set(level) not in (fields, fields | {"temporaryExperts"}):
                 raise ValueError("Nap state level has another closed activation/cadence schema")
             active = level["activeExperts"]
             if (type(active) is not list or not active or active[0] != 0 or len(active) > count or any(type(index) is not int or not 0 <= index < count for index in active)
@@ -59,8 +60,13 @@ def validate_nap_state(value, counts):
                 raise ValueError("Nap active expert indices must retain permanent base 0 and sorted unique members of the actual native level")
             observed, updated, resets = (_counter(level[name]) for name in ("observedTokens", "lastUpdateTokens", "resetCount"))
             if updated > observed: raise ValueError("Nap last-update frontier cannot exceed its actual observed-token frontier")
+            temporary = level.get("temporaryExperts", [])
+            if (type(temporary) is not list or any(type(index) is not int or not 1 <= index < count for index in temporary)
+                    or temporary != sorted(set(temporary))):
+                raise ValueError("Nap temporary ownership must name exact non-base receiving slots")
             levels.append({"activeExperts": list(active), "observedTokens": observed,
-                "lastUpdateTokens": updated, "resetCount": resets})
+                "lastUpdateTokens": updated, "resetCount": resets,
+                **({"temporaryExperts": list(temporary)} if temporary else {})})
         rows.append({"modulePath": path, "levels": levels}); previous = path
     return {"format": FORMAT, "version": VERSION, "feedForwards": rows}
 
@@ -120,7 +126,8 @@ def capture_nap_state(brain):
                 raise ValueError("Nap live active mask must be an immutable exact tuple")
             values.append({"activeExperts": list(range(len(level.experts))) if active is None else list(active),
                 "observedTokens": getattr(level, "observed_tokens", 0),
-                "lastUpdateTokens": getattr(level, "last_update_tokens", 0), "resetCount": getattr(level, "reset_count", 0)})
+                "lastUpdateTokens": getattr(level, "last_update_tokens", 0), "resetCount": getattr(level, "reset_count", 0),
+                **({"temporaryExperts": list(level.temporary_indices())} if level.temporary_indices() else {})})
         rows.append({"modulePath": path, "levels": values})
     return validate_nap_state({"format": FORMAT, "version": VERSION, "feedForwards": rows},
         {path: tuple(len(level.experts) for level in levels) for path, levels in modules.items()})
@@ -144,6 +151,7 @@ def restore_nap_state(brain, value):
             level.observed_tokens = saved["observedTokens"]
             level.last_update_tokens = saved["lastUpdateTokens"]
             level.reset_count = saved["resetCount"]
+            level.temporary_experts = tuple(saved.get("temporaryExperts", ()))
         decoder_path = row["modulePath"].rsplit(".blocks.", 1)[0]
         decoder = brain.decoder if decoder_path == "decoder" else brain.decoder.get_submodule(decoder_path[len("decoder."):])
         decoder.__dict__["_nap_memory_present"] = True
@@ -157,7 +165,9 @@ def prefix_nap_states(states):
         if state is None: continue
         for row in state["feedForwards"]:
             rows.append({"modulePath": "decoder.regions." + str(index) + "." + row["modulePath"],
-                "levels": [{**level, "activeExperts": list(level["activeExperts"])} for level in row["levels"]]})
+                "levels": [{**level, "activeExperts": list(level["activeExperts"]),
+                    **({"temporaryExperts": list(level["temporaryExperts"])} if level.get("temporaryExperts") else {})}
+                    for level in row["levels"]]})
     return None if not rows else {"format": FORMAT, "version": VERSION, "feedForwards": sorted(rows, key=lambda row: row["modulePath"])}
 
 

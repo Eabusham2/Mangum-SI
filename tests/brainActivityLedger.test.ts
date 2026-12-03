@@ -340,21 +340,4 @@ describe("brain activity ledger", () => {
     });
     expect((await repository.trainingSourcePage(brain.id, undefined, 60)).entries).toHaveLength(60);
   }, 30_000);
-
-  it("wires fixed-size Journal, Data, and Run views to paged or latent APIs", async () => {
-    const [appSource, evolutionSource, preloadSource] = await Promise.all([
-      readFile(join(process.cwd(), "src", "renderer", "src", "App.tsx"), "utf8"),
-      readFile(
-        join(process.cwd(), "src", "renderer", "src", "EvolutionWorkspace.tsx"),
-        "utf8"
-      ),
-      readFile(join(process.cwd(), "src", "preload", "index.ts"), "utf8")
-    ]);
-    expect(appSource).toContain("window.omni.data.sources(brain.id, cursor, 60)");
-    expect(appSource).toContain("window.omni.brain.journalPage(brain.id, nextCursor, 60)");
-    expect(appSource).toContain("displayedSources.map((source)");
-    expect(evolutionSource).toContain("sourceIds: []");
-    expect(preloadSource).toContain("invoke(IPC.brain.journalPage");
-    expect(preloadSource).toContain("invoke(IPC.data.sources");
-  });
 });

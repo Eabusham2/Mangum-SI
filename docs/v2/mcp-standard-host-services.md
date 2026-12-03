@@ -1,9 +1,7 @@
 # MCP roots, diagnostics, and App change notifications
 
-Internal source/evidence boundary, October 15, 2026. This extends the existing
-raw MCP client and sandbox host; it is not universal provider/platform
-acceptance. No brain was created, Loaded, trained, sampled or queried, and no
-provider/account or real tool command was invoked by these checks.
+The MCP client and sandbox host expose explicitly reviewed roots, bounded
+operational diagnostics and notifications for eligible App views.
 
 ## Implemented surfaces
 
@@ -97,47 +95,24 @@ epoch and sequence, and contain only an empty protocol notification. Before-read
 closed, wrong-owner, stale-endpoint/session and revoked views get nothing.
 Observer failures never trigger a remote request or replay.
 
-Root owns current trusted IPC/preload, existing Tools controls and renderer
-iframe relay. These host cases do not independently establish visible Electron
-delivery, a remote peer's reaction or every account/platform.
+## Verification limits
 
-## Focused evidence
-
-Sixteen distinct **new** cases passed, without repeating older MCP suites:
-
-- `mcpHostServices.test.ts`: eight passed in 72 ms for empty/explicit selection,
-  dormant restart/session replacement, clear during review, awaited Off, root
-  source/metadata refusal, pending owner cancellation, redaction/rejection,
-  rate/retention and paging.
-- One added affected case passed in 13 ms with those eight skipped: same-server
-  pending-review retirement, unrelated-server preservation and status replacement
-  during policy await.
-- `mcpStandardHostSurfaces.test.ts`: three new production-client cases passed in
-  the initial scoped command. The fourth logging-wrapper case initially failed
-  because its fake repository directory had the wrong brain-owner basename;
-  correcting that fixture made the affected case pass in 59 ms, the other three
-  skipped. It checks real `ToolExecutor` Off/Full, reserved schema/input handling.
-  The other cases cover new method routing, absent/invalid roots, no automatic
-  invocation, credential/account retirement and stale secret-await refusal.
-- `mcpAppHostNotifications.test.ts`: three new cases passed in 8 ms for negotiated
-  current-ready-view forwarding, absent/revoked consumers and notification-only
-  attributed/deduplicated/redacted App logs.
-
-These use owned tiny filesystem data and synthetic in-memory HTTP/SSE through
-production host code, not a live provider. The OAuth case injects a status
-publication, not an account login. Final TypeScript/renderer/UI evidence is
-root-owned and recorded separately. No native/model/package proof is inferred.
+`mcpHostServices.test.ts`, `mcpStandardHostSurfaces.test.ts` and
+`mcpAppHostNotifications.test.ts` cover root selection and retirement, policy
+rechecks, bounded diagnostics and negotiated current-view notification relay.
+They use temporary local files and synthetic HTTP/SSE through production host
+code. The OAuth case injects a status update; it does not exercise account login.
+These checks do not establish visible Electron delivery, a remote peer's
+handling of notifications or compatibility across accounts and platforms.
 
 ## Still unsupported or unqualified
 
-The later [dated durable-task slice](mcp-durable-tasks.md) adds a genuine
+The [durable-task service](mcp-durable-tasks.md) adds a
 2025-11-25 outbound server-owned consumer with original tool permissions,
 explicit local history, unknown/no-resend custody and source-bound final results.
 It does not implement the 2026 Tasks extension draft or client-receiver tasks.
-Its separate scoped source tests and parent-owned UI acceptance do not broaden
-this roots/logging report into universal interoperability evidence.
+That service does not establish interoperability for roots or logging.
 Fullscreen/PIP, raw devices, view-exposed tools, sampling tools/context/video/
 output media and provider-specific authentication extensions remain explicit
 unsupported surfaces. Provider/account behavior, packaged OS sandbox behavior,
-complete accessibility and native competence remain separate gates. Earlier
-bounded App/media proofs are neither reopened nor broadened by this slice.
+complete accessibility and native competence remain separate gates.

@@ -126,16 +126,16 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
     static func validatedSavedTurn(_ value: [String: Any]) throws -> SavedTurnInspection {
         let error = GatewayError(status: nil, message: "Studio returned an invalid saved-reply preview.")
         guard safeInteger(value["schemaVersion"]) == 1 else { throw error }
-        if let rawReview = value["reconnectReview"] {
-            guard value["fileReview"] == nil, value["resume"] is NSNull, let review = rawReview as? [String: Any],
-                  let id = review["id"] as? String, UUID(uuidString: id)?.uuidString.lowercased() == id else { throw error }
-            return .studioReview(SavedTurnStudioReview(id: id, fileCount: nil))
-        }
-        if let rawReview = value["fileReview"] {
+        if let rawReview = value["fileReview"] ?? value["turnReview"] ?? value["reconnectReview"] {
             guard value["resume"] is NSNull, let review = rawReview as? [String: Any],
                   let id = review["id"] as? String, UUID(uuidString: id)?.uuidString.lowercased() == id,
-                  let count = safeInteger(review["fileCount"]), (1...4).contains(count) else { throw error }
-            return .studioReview(SavedTurnStudioReview(id: id, fileCount: count))
+                  let disclosure = review["disclosure"] as? String,
+                  let page = safeInteger(review["page"]), let count = safeInteger(review["pageCount"]), page > 0, count >= page,
+                  let digest = review["pageSha256"] as? String, digest.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else { throw error }
+            let files = safeInteger(review["fileCount"])
+            if value["fileReview"] != nil && (files == nil || files! < 1) { throw error }
+            return .studioReview(SavedTurnStudioReview(id: id, fileCount: files, disclosure: disclosure,
+                page: page, pageCount: count, pageSha256: digest, route: value["reconnectReview"] != nil ? "connection-review" : nil))
         }
         if value["resume"] is NSNull { return .none }
         guard let saved = value["resume"] as? [String: String],
@@ -144,12 +144,14 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
     }
 
     func requestSavedTurnStudioReview(brainID: String, review: SavedTurnStudioReview) async throws -> Bool {
-        let route = review.isConnection ? "connection-review" : "file-review"
+        let route = review.isConnection ? "connection-review" : review.fileCount == nil ? "review" : "file-review"
         let expected = review.isConnection ? "reconnected" : "approved"
+        var body: [String: Any] = ["reviewId": review.id]
+        if let digest = review.pageSha256 { body["pageSha256"] = digest; body["confirmed"] = true }
         let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resume/\(route)",
-            method: "POST", body: ["reviewId": review.id], authorized: true, timeout: 125)
+            method: "POST", body: body, authorized: true, timeout: 125)
         guard Self.safeInteger(value["schemaVersion"]) == 1, let decision = value["status"] as? String,
-              [expected, "declined"].contains(decision) else {
+              [expected, "declined", "more"].contains(decision) else {
             throw GatewayError(status: nil, message: "Studio did not confirm the saved-reply review.")
         }
         return decision == expected
@@ -595,6 +597,26 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         return try Self.validatedSpillDriveRequestReceipt(value, reviewed: reviewed)
     }
 
+    func hostSpillDirectories(brainID: String, path: String?, offset: Int?) async throws -> MobileHostFolderPage {
+        var parts = URLComponents()
+        parts.queryItems = [path.map { URLQueryItem(name: "path", value: $0) }, offset.map { URLQueryItem(name: "offset", value: String($0)) }].compactMap { $0 }
+        let value = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/resources/spill-directories?" + (parts.percentEncodedQuery ?? ""),
+            method: "GET", body: nil, authorized: true)
+        let page = try JSONDecoder().decode(MobileHostFolderPage.self, from: JSONSerialization.data(withJSONObject: value))
+        guard page.schemaVersion == 1, page.brainId == brainID, !page.path.isEmpty,
+              page.review.pathSha256.range(of: #"^[a-f0-9]{64}$"#, options: .regularExpression) != nil else {
+            throw GatewayError(status: nil, message: "The host did not return an exact folder review.")
+        }
+        return page
+    }
+
+    func authorizeSpillDirectories(brainID: String, reviewed: MobileResourceSettings, directories: [MobileHostFolderReview]) async throws -> MobileResourceSettings {
+        guard !directories.isEmpty else { throw GatewayError(status: nil, message: "Select at least one host folder.") }
+        var body = try Self.confirmedSpillDriveRequest(reviewed)
+        body["spillDirectories"] = directories.map { ["reviewId": $0.reviewID, "pathSha256": $0.pathSha256] }
+        return try Self.validatedSpillDriveRequestReceipt(await requestResourceSettings(brainID: brainID, body: body), reviewed: reviewed)
+    }
+
     static func validatedAcceleratorSettings(_ value: [String: Any],
                                              expectedRegionalProjection: MobileRegionalProjectionChange? = nil) throws -> MobileAcceleratorSettings {
         let result = try JSONDecoder().decode(MobileAcceleratorSettings.self, from: JSONSerialization.data(withJSONObject: value))
@@ -711,6 +733,101 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
         guard value["schemaVersion"] as? Int == 1, value["brainId"] as? String == brainID,
               let state = value["state"] as? String, ["applied", "declined"].contains(state) else { throw MobileAccessSnapshot.invalid }
         return state == "applied"
+    }
+
+    func reviewedAccessChange(brainID: String, change: MobileAccessChange,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> Bool {
+        let value = try await reviewedAccessResponse(brainID: brainID, body: change.body, review: review)
+        guard let state = value["state"] as? String, ["applied", "declined"].contains(state) else { throw MobileAccessSnapshot.invalid }
+        return state == "applied"
+    }
+
+    private func reviewedAccessResponse(brainID: String, body: [String: Any],
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> [String: Any] {
+        var value = try await requestJSON(path: accessRoute(brainID), method: "POST", body: body, authorized: true)
+        while true {
+            try Task.checkCancellation()
+            guard value["schemaVersion"] as? Int == 1, value["brainId"] as? String == brainID,
+                  let state = value["state"] as? String else { throw MobileAccessSnapshot.invalid }
+            if ["applied", "declined", "inspected"].contains(state) { return value }
+            guard state == "review-required", let row = value["review"] as? [String: Any] else { throw MobileAccessSnapshot.invalid }
+            let page = try JSONDecoder().decode(MobileAccessReviewPage.self, from: JSONSerialization.data(withJSONObject: row))
+            guard page.valid else { throw MobileAccessSnapshot.invalid }
+            let confirmed = await review(page)
+            try Task.checkCancellation()
+            value = try await requestJSON(path: accessRoute(brainID), method: "POST", body: ["kind": "confirm-review",
+                "reviewId": page.id, "pageSha256": page.pageSha256, "confirmed": confirmed], authorized: true)
+        }
+    }
+
+    func advancedSettings(brainID: String) async throws -> [MobileAdvancedSettingOperation] {
+        let value = try await requestJSON(path: accessRoute(brainID) + "/settings", method: "GET", authorized: true)
+        guard value["schemaVersion"] as? Int == 1, value["brainId"] as? String == brainID,
+              let catalog = value["catalog"] as? [String: Any], let operations = catalog["operations"] as? [[String: Any]] else { throw MobileAccessSnapshot.invalid }
+        return try operations.map { row in
+            guard let id = row["id"] as? String, !id.isEmpty, let label = row["label"] as? String,
+                  let scope = row["scope"] as? String, let mutates = row["mutates"] as? Bool,
+                  let schema = row["inputSchema"] as? [String: Any] else { throw MobileAccessSnapshot.invalid }
+            return MobileAdvancedSettingOperation(id: id, label: label, scope: scope, mutates: mutates,
+                inputSchema: String(decoding: try JSONSerialization.data(withJSONObject: schema, options: [.prettyPrinted, .sortedKeys]), as: UTF8.self))
+        }
+    }
+
+    func runAdvancedSetting(brainID: String, operation: MobileAdvancedSettingOperation, argumentsJSON: String,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> String {
+        guard let args = try JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8)) as? [String: Any] else { throw MobileAccessSnapshot.invalid }
+        let value = try await reviewedAccessResponse(brainID: brainID, body: ["kind": "studio-setting", "operation": operation.id,
+            "action": operation.mutates ? "change" : "inspect", "arguments": args], review: review)
+        return String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]), as: UTF8.self)
+    }
+
+    func pluginSource(brainID: String, pluginID: String, contentSha256: String) async throws -> String {
+        guard MobileAccessPlugin.validHash(contentSha256) else { throw MobileAccessSnapshot.invalid }
+        let value = try await requestJSON(path: accessRoute(brainID) + "/plugins/" + Self.path(pluginID) + "/source?contentSha256=" + contentSha256,
+            method: "GET", authorized: true)
+        guard value["schemaVersion"] as? Int == 1, value["brainId"] as? String == brainID,
+              value["contentSha256"] as? String == contentSha256, let source = value["source"] as? String else { throw MobileAccessSnapshot.invalid }
+        return source
+    }
+
+    private func companionAuthentication(_ value: [String: Any], brainID: String) throws -> MobileCompanionAuthentication {
+        guard value["schemaVersion"] as? Int == 1, value["brainId"] as? String == brainID,
+              let body = (value["authentication"] as? [String: Any]) ?? ((value["result"] as? [String: Any])?["authentication"] as? [String: Any])
+              else { throw MobileAccessSnapshot.invalid }
+        var auth = try JSONDecoder().decode(MobileCompanionAuthentication.self, from: JSONSerialization.data(withJSONObject: body))
+        guard !auth.id.isEmpty, ["codex-cli", "claude-cli", "google-workspace", "mcp-oauth"].contains(auth.provider),
+              ["starting", "waiting", "complete", "cancelled", "error"].contains(auth.state) else { throw MobileAccessSnapshot.invalid }
+        let hosts = auth.provider == "google-workspace" ? ["accounts.google.com"] : auth.provider == "codex-cli"
+            ? ["chatgpt.com", "auth.openai.com", "auth0.openai.com"] : ["claude.ai", "console.anthropic.com", "platform.claude.com", "auth.anthropic.com"]
+        for address in [auth.authUrl, auth.verificationUrl].compactMap({ $0 }) {
+            guard let url = URL(string: address), url.scheme == "https", let host = url.host, auth.provider == "mcp-oauth" || hosts.contains(host),
+                  url.user == nil, url.password == nil else { throw MobileAccessSnapshot.invalid }
+        }
+        auth.detail = String(decoding: try JSONSerialization.data(withJSONObject: body, options: [.prettyPrinted, .sortedKeys]), as: UTF8.self)
+        return auth
+    }
+
+    func startAuthentication(brainID: String, provider: String, revision: String?, serverID: String?,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> MobileCompanionAuthentication? {
+        var body: [String: Any] = ["kind": "auth-start", "provider": provider]
+        if provider == "codex-cli" { body["method"] = "device" }
+        if let revision { body["revision"] = revision }
+        if let serverID { body["serverId"] = serverID }
+        let result = try await reviewedAccessResponse(brainID: brainID, body: body, review: review)
+        if result["state"] as? String == "declined" { return nil }
+        return try companionAuthentication(result, brainID: brainID)
+    }
+
+    func authenticationStatus(brainID: String, authenticationID: String) async throws -> MobileCompanionAuthentication {
+        try companionAuthentication(try await requestJSON(path: accessRoute(brainID) + "/auth/" + Self.path(authenticationID),
+            method: "GET", authorized: true), brainID: brainID)
+    }
+
+    func controlAuthentication(brainID: String, authenticationID: String, callback: String?) async throws -> MobileCompanionAuthentication {
+        var body: [String: Any] = ["kind": callback == nil ? "auth-cancel" : "auth-callback", "authenticationId": authenticationID]
+        if let callback { body["callbackUrl"] = callback }
+        return try companionAuthentication(try await requestJSON(path: accessRoute(brainID), method: "POST", body: body,
+            authorized: true), brainID: brainID)
     }
 
     static func validatedBrainSettings(_ value: [String: Any], brainID: String) throws -> MobileBrainSettings {
@@ -837,8 +954,10 @@ final class GatewayClient: CompanionGateway, MobileLiveObservationGateway, Mobil
     func answerQuestion(brainID: String, question: MobileQuestion, optionIDs: [String], text: String?) async throws {
         var response: [String: Any] = ["optionIds": optionIDs]
         if let text { response = ["text": text] }
+        var body: [String: Any] = ["requestSha256": question.requestSha256, "response": response]
+        if let token = question.reviewToken { body["reviewToken"] = token }
         let reply = try await requestJSON(path: "/v1/brains/\(Self.path(brainID))/questions/\(Self.path(question.id))/respond",
-            method: "POST", body: ["requestSha256": question.requestSha256, "response": response], authorized: true)
+            method: "POST", body: body, authorized: true)
         guard reply["questionId"] as? String == question.id, reply["status"] as? String == "answered" else {
             throw GatewayError(status: nil, message: "Studio did not confirm this answer.")
         }

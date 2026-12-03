@@ -115,7 +115,8 @@ def reset_basic_nap_expert(decoder, feed_forward, level_index, expert_index, *, 
             "constructorRngAfterSha256": hashlib.sha256(domain._rng_state().numpy().tobytes()).hexdigest(),
             "stateBeforeSha256": _sha(before), "stateAfterSha256": _sha(after),
             "ownerEpochsBefore": [row[1] for row in before], "ownerEpochsAfter": [row[1] for row in after],
-            "resetCount": level.reset_count, "fpWeightMaster": False}
+            "resetCount": level.reset_count, "fpWeightMaster": False,
+            "temporaryExpert": expert_index in level.temporary_indices()}
     return _issue_reset_grant(decoder, feed_forward, level_index, expert_index,
         {"a": expert.a, "b": expert.b, "route": route, "expert": expert,
         "level": level, "feedForward": ffn, "record": record})
@@ -158,7 +159,8 @@ def reset_ultra_nap_expert(decoder, feed_forward, level_index, expert_index, *, 
                 "constructorRngAfterSha256": hashlib.sha256(generator.get_state().numpy().tobytes()).hexdigest(),
                 "stateBeforeSha256": _sha(before), "stateAfterSha256": _sha(after),
                 "ownerEpochsBefore": [row[1] for row in before], "ownerEpochsAfter": [row[1] for row in after],
-                "resetCount": level.reset_count, "fpWeightMaster": False}
+                "resetCount": level.reset_count, "fpWeightMaster": False,
+                "temporaryExpert": expert_index in level.temporary_indices()}
             result = {"a": owners[0], "b": owners[1], "route": owners[2], "expert": expert,
                 "level": level, "feedForward": ffn, "record": record}
             try: transaction.commit()

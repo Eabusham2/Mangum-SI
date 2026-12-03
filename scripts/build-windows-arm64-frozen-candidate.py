@@ -107,6 +107,7 @@ def source_inventory(root, environment, destination=None):
     if destination is not None:
         destination.mkdir()
     inventory = {}
+    deleted_scripts = None
     for relative in sorted(paths):
         if not (relative in SOURCE_ROOTS or relative.startswith(("engine/", "scripts/", "licenses/", npm_package + "/"))):
             raise ValueError("Git returned a path outside the native worker source scope.")
@@ -115,7 +116,21 @@ def source_inventory(root, environment, destination=None):
         if relative.startswith("engine/") and (ENGINE_CACHE_DIRECTORIES.intersection(PurePosixPath(relative).parts)
                                                or PurePosixPath(relative).suffix in {".pyc", ".pyo"}):
             continue
-        data = SOURCE["_read"](SOURCE["_file"](root, relative))
+        try:
+            source = SOURCE["_file"](root, relative)
+        except FileNotFoundError:
+            # Local source builds snapshot working bytes. Cached Git entries
+            # still name unstaged script moves/deletions even when absent.
+            if not relative.startswith("scripts/"):
+                raise
+            if deleted_scripts is None:
+                deleted = subprocess.check_output([git, "-C", root, "ls-files", "--deleted", "-z", "--", "scripts"],
+                                                  env=environment, timeout=30)
+                deleted_scripts = set(deleted.decode("utf-8").split("\0")) - {""}
+            if relative not in deleted_scripts:
+                raise
+            continue
+        data = SOURCE["_read"](source)
         if destination is not None:
             copied = destination.joinpath(*PurePosixPath(relative).parts)
             copied.parent.mkdir(parents=True, exist_ok=True)
@@ -302,7 +317,7 @@ def freeze(receipt, receipt_sha, output):
     worker = scratch / "engine-dist" / "omni-engine"
     payload = payload_inventory(scratch / "engine", worker, staged=True)
     exe = worker / "omni-engine.exe"
-    run([pwsh, "-NoProfile", "-NonInteractive", "-File", scratch / "scripts" / "smoke-engine.ps1",
+    run([pwsh, "-NoProfile", "-NonInteractive", "-File", scratch / "scripts" / "checks" / "smoke-engine.ps1",
          "-Executable", exe, "-HealthOnly"], environment, scratch, timeout=300)
     if payload_inventory(scratch / "engine", worker, staged=True) != payload:
         raise ValueError("Native worker health evidence is invalid because the payload changed.")

@@ -45,7 +45,7 @@ Six new constructor-free pager/graph cases passed in separate affected runs:
   and leaves no row after the primary transaction rolls back.
 
 The opt-in helper
-[`compare_paged_recall_membership.py`](../../tests/engine/compare_paged_recall_membership.py)
+[`compare_paged_recall_membership.py`](../../tests/engine/tools/compare_paged_recall_membership.py)
 compares endpoint membership with the read keeper enabled in both variants. It
 checks ordered graph and source-database identity as well as query count and
 component timing. The production resource sampler remains active and can

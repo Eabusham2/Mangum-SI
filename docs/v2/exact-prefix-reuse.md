@@ -364,14 +364,14 @@ materialization lease. Native forward-request construction is forbidden during t
 ordinary checks. These are component/source proofs, not a full Worker/Brain
 chat run or a whole-model speed claim.
 
-`tests/engine/test_mps_prefix_feature_bank.py` uses real tiny MPS data,
+The historical MPS prefix-bank checks used real tiny MPS data,
 resource/pager custody, typed Standard/Ultra components and exact source-byte
 checks, with CPU native projection forbidden. Positive semantic-path tests
-isolate timing election only; they do not fabricate neural/input/Store/RCC
-authority or establish a full normal Worker run. Metadata checks cover
+isolated timing election only; they did not fabricate neural/input/Store/RCC
+authority or establish a full normal Worker run. Metadata checks covered
 third-party/pristine-worker exclusion and lost/interrupted marker cleanup.
 
-`tests/engine/benchmark_mps_prefix_feature_bank.py` measures actual native16
+`tests/engine/tools/benchmark_mps_prefix_feature_bank.py` measures actual native16
 Workspace/DecoderBlock components, not a Brain or full Decoder. A/B/A with
 unchanged 512-token cuts at 1024 tokens ×128 width restored identical bytes.
 Across two isolated paired cases, the minimum avoided-pure/full-bank-cost
@@ -421,8 +421,8 @@ not a normal Worker, typed-cortex, full-Brain or universal performance claim.
 
 `tests/engine/test_execution_instrumentation.py` uses only official interpreter
 metadata, including callbacks that still fire after a tool is freed.
-`tests/engine/test_prefix_code_closure.py` checks actual native component code
-reachability without constructing any model, external-wrapper hotpatches,
+Historical code-closure checks covered native component code reachability
+without constructing any model, external-wrapper hotpatches,
 weak ownership, bounded admission and failed-ACK/Stop cleanup. The original
 raw-loop checks also prove that profile/trace and local method/helper/caller
 callbacks retain original computation with identical outputs. Connected

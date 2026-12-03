@@ -335,9 +335,8 @@ remain scoped runtime receipts, not whole-answer/whole-brain benchmark proof.
 The new focused cases are distinct from the already closed one-shot/perception
 checks and were run in small affected selections, not as a broad model suite:
 
-- `test_cached_operation_layout.py`:4 recorded pure geometry cases.
-- `test_cached_operation_snapshot.py`:4 recorded pure recursive ownership cases.
-- `test_cached_whole_operation_auto.py`:10 inert-controller cases. The first8
+- Retired geometry and recursive ownership fixtures: 4 recorded cases each.
+- Retired inert-controller fixture: 10 cases. The first8
   passed in38ms;2 new pressure/failed-restore cases passed within a15ms affected
   selection. Exact mismatch, fresh range reuse, real page/epoch transition,
   Stop, one-time world delivery and no unstorable-pool loop are covered.
@@ -362,7 +361,7 @@ ownership/controller/source boundaries, not learned capability or performance.
 
 20 distinct new cases:
 
-- `test_scoped_owner_observation.py`: 3/3 in 35ms, constructor-free pager epochs,
+- Retired scoped-owner fixture: 3/3 historically in 35ms, constructor-free pager epochs,
   independent leases, replacement/pressure and no leaked ownership metadata.
 - `test_operation_auto_policy.py`: initial 8/8 in 104ms, then one distinct
   no-metadata-room fallback case in 10ms. Two affected Stop/delivery cases were
@@ -848,8 +847,8 @@ pending the strict shared/main/renderer composition recorded next. Binding the
 new callback cannot enlarge an older eleven-kind review. No new UI, permission, workload,
 Load, brain, manual route or default is introduced by this binding.
 
-Twenty distinct new cases in `test_forward_whole_operation_auto.py` and
-`test_forward_whole_operation_boundaries.py` pass across affected selections.
+The historical affected selections passed 20 distinct cases across
+`test_forward_whole_operation_auto.py` and a retired boundary fixture.
 The initial17-case run exposed fixture-only missing connected configuration
 fields and a synthetic-timing proposal expectation; only the affected five
 cases were rerun (46ms). Two new capture/unprovable-owner cases and their

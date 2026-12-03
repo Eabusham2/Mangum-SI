@@ -77,7 +77,8 @@ internal data class MobileAccessSnapshot(val policyRevision: Long, val permissio
 }
 
 internal data class MobileMcpConnectionNames(val revision: Long, val servers: List<Connection>) {
-    data class Connection(val id: String, val label: String, val scope: String, val connected: Boolean?, val canRequestReconnect: Boolean) {
+    data class Connection(val id: String, val label: String, val scope: String, val connected: Boolean?, val canRequestReconnect: Boolean,
+        val canRequestSignIn: Boolean = false, val oauthRevision: String? = null) {
         val scopeLabel: String get() = if (scope == "all") "All brains on this Studio installation" else "This brain"
     }
 
@@ -86,7 +87,8 @@ internal data class MobileMcpConnectionNames(val revision: Long, val servers: Li
             val servers = value.rows("servers") { row ->
                 Connection(row.getString("id"), row.getString("label"), row.getString("scope"),
                     row.takeIf { it.has("connected") }?.accessFlag("connected"),
-                    row.takeIf { it.has("canRequestReconnect") }?.accessFlag("canRequestReconnect") == true).also {
+                    row.takeIf { it.has("canRequestReconnect") }?.accessFlag("canRequestReconnect") == true,
+                    row.optBoolean("canRequestSignIn", false), row.opt("oauthRevision") as? String).also {
                     require(mcpServerID.matches(it.id) && validMcpLabel(it.label) && it.scope in listOf("all", "instance"))
                 }
             }
@@ -167,19 +169,21 @@ internal data class MobileAgentFamilyPolicy(val policyRevision: String, val conf
 internal data class MobileModelConnections(val revision: Long, val providers: List<Provider>, val channels: List<Channel>) {
     data class Provider(val id: String, val label: String, val custom: Boolean)
     data class Channel(val id: String, val provider: String, val label: String, val endpoint: String?,
-        val model: String, val enabled: Boolean, val maxOutputTokens: Int)
+        val model: String, val enabled: Boolean, val maxOutputTokens: Int, val cliExecutable: String? = null,
+        val localResidentBytes: Long? = null, val context: JSONObject? = null)
 
     companion object {
         fun parse(row: JSONObject): MobileModelConnections {
             val providers = row.rows("providers") {
                 val mode = it.getString("endpointMode")
-                require(mode == "fixed" || mode == "public-https")
-                Provider(it.getString("provider"), it.getString("label"), mode == "public-https")
+                Provider(it.getString("provider"), it.getString("label"), mode in listOf("loopback", "public-https"))
             }
             val channels = row.rows("channels") {
                 Channel(it.getString("channel"), it.getString("provider"), it.getString("label"),
                     if (it.isNull("endpoint")) null else it.getString("endpoint"),
-                    it.getString("model"), it.accessFlag("enabled"), it.getInt("maxOutputTokens")).also { channel ->
+                    it.getString("model"), it.accessFlag("enabled"), it.getInt("maxOutputTokens"),
+                    it.opt("cliExecutable") as? String, (it.opt("localResidentBytes") as? Number)?.toLong(),
+                    it.optJSONObject("context")).also { channel ->
                     require(channel.id in listOf("assistant", "reviewer") && channel.maxOutputTokens in 1..65536 &&
                         providers.any { provider -> provider.id == channel.provider })
                 }
@@ -190,14 +194,14 @@ internal data class MobileModelConnections(val revision: Long, val providers: Li
 }
 
 internal data class MobileModelCredential(val provider: String, val label: String, val configured: Boolean, val revision: Long,
-    val canRemove: Boolean) {
+    val canRemove: Boolean, val endpoint: String? = null) {
     companion object {
         fun parse(row: JSONObject): MobileModelCredential {
             val raw = row.opt("revision") as? Number ?: error("Invalid model credential revision.")
             val revision = raw.toLong()
             require(revision in 0..9_007_199_254_740_991L && raw.toDouble() == revision.toDouble())
             return MobileModelCredential(row.getString("provider"), row.getString("label"), row.accessFlag("configured"), revision,
-                row.has("canRemove") && row.accessFlag("canRemove"))
+                row.has("canRemove") && row.accessFlag("canRemove"), row.opt("endpoint") as? String)
         }
     }
 }
@@ -282,7 +286,7 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             val agentFamilyOption = saved.agentFamily?.let { "Agent family limits · ${if (it.enabled) "On" else "Off"}" }
             val googleWorkspaceOption = saved.googleWorkspaceSignInRevision?.takeIf { writable() }
                 ?.let { "Request Google Workspace sign-in on Studio" }
-            val options = listOf("Installed plugins", "This brain’s tool permissions") +
+            val options = listOf("Installed plugins", "This brain’s tool permissions", "Advanced settings", "Sign in with Codex CLI", "Sign in with Claude CLI") +
                 listOfNotNull(saved.pluginDraftTemplate?.let { "Draft a plugin" }) +
                 (if (saved.modelCredentials.isEmpty()) emptyList() else listOf("Model provider keys")) +
                 listOfNotNull(saved.modelConnections?.takeIf { it.channels.isNotEmpty() }?.let { "Model connections" },
@@ -297,6 +301,12 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                     else choose("Installed plugins", saved.plugins.map { "${it.label} · ${it.version} · ${if (it.enabled) "Enabled" else "Disabled"}" }) {
                         openPlugin(saved.plugins[it].pluginId)
                     }
+                } else if (options[index] == "Advanced settings") {
+                    run({ gateway.advancedSettings(brainId) }) { catalog -> editAdvancedSettings(catalog.getJSONObject("catalog").getJSONArray("operations")) }
+                } else if (options[index] == "Sign in with Codex CLI") {
+                    startAuthentication("codex-cli")
+                } else if (options[index] == "Sign in with Claude CLI") {
+                    startAuthentication("claude-cli")
                 } else if (options[index] == "Draft a plugin" && saved.pluginDraftTemplate != null) {
                     editDraft(saved.pluginDraftTemplate, null)
                 } else if (options[index] == googleWorkspaceOption) {
@@ -340,6 +350,67 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             }
         }
 
+        private fun editAdvancedSettings(operations: JSONArray, selectedIndex: Int = 0, arguments: String = "{}") {
+            if (!current()) return
+            if (operations.length() == 0) { status("No registered advanced settings operations."); return }
+            val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+            val panel = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            form.addView(TextView(activity).apply { text = "Only registered typed operations are available. Native module configure/revoke uses the same source-bound review." })
+            form.addView(Button(activity).apply {
+                text = "Expand / collapse operation editor"
+                setOnClickListener { panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+            })
+            form.addView(panel)
+            val rows = List(operations.length()) { operations.getJSONObject(it) }
+            val choices = Spinner(activity).apply {
+                contentDescription = "Registered settings operation"
+                adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_dropdown_item, rows.map { it.getString("label") + " · " + it.getString("id") })
+                setSelection(selectedIndex.coerceIn(0, rows.lastIndex))
+            }
+            val schema = TextView(activity).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
+            val args = EditText(activity).apply {
+                contentDescription = "Operation arguments JSON object"; setText(arguments)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                typeface = Typeface.MONOSPACE; minLines = 8
+            }
+            panel.addView(choices); panel.addView(schema); panel.addView(args)
+            val editor = dialog("Advanced settings").setView(ScrollView(activity).apply { addView(form) })
+                .setNegativeButton("Close", null).setPositiveButton("Inspect", null).show()
+            fun selected() = rows[choices.selectedItemPosition.coerceIn(0, rows.lastIndex)]
+            fun refreshOperation() {
+                val row = selected()
+                schema.text = "Scope: ${row.getString("scope")}\n${row.getJSONObject("inputSchema").toString(2)}"
+                editor.getButton(AlertDialog.BUTTON_POSITIVE).text = if (row.getBoolean("mutates")) "Review exact change" else "Inspect"
+            }
+            choices.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, index: Int, itemId: Long) = refreshOperation()
+                override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            }
+            refreshOperation()
+            editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (!current()) { editor.dismiss(); return@setOnClickListener }
+                val row = selected(); val mutates = row.getBoolean("mutates")
+                if (mutates && !writable()) { status("Wait for this brain to finish working before changing settings."); return@setOnClickListener }
+                val text = args.text.toString()
+                val body = runCatching { JSONObject(text) }.getOrNull()
+                if (body == null) { args.error = "Enter a complete JSON object."; return@setOnClickListener }
+                val command = JSONObject().put("kind", "studio-setting").put("operation", row.getString("id"))
+                    .put("action", if (mutates) "change" else "inspect").put("arguments", body)
+                val index = choices.selectedItemPosition
+                editor.dismiss()
+                run({ gateway.prepareAccessChange(brainId, command) }) { initial ->
+                    reviewResult(initial, null, {}, completed = { result ->
+                        val output = TextView(activity).apply {
+                            this.text = result.toString(2); typeface = Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(24, 12, 24, 12)
+                        }
+                        present(dialog("Actual server result").setView(ScrollView(activity).apply { addView(output) })
+                            .setNegativeButton("Close", null).setPositiveButton("Back to editor") { _, _ -> editAdvancedSettings(operations, index, text) }.show())
+                    })
+                }
+            }
+            present(editor)
+        }
+
         private fun editStudioInterface(settings: MobileStudioInterfacePreferences) {
             if (!current() || !writable()) return
             val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
@@ -363,7 +434,7 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             form.addView(notifications)
             val composer = field("Composer button during replies", MobileStudioInterfacePreferences.composerActions, settings.busyComposerAction)
             val editor = dialog("Studio appearance and workspace").setView(ScrollView(activity).apply { addView(form) })
-                .setNegativeButton("Cancel", null).setPositiveButton("Request save in Studio", null).show()
+                .setNegativeButton("Cancel", null).setPositiveButton("Review and save", null).show()
             editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
                 val draft = settings.copy(mode = mode(), palette = palette(), layout = layout(),
@@ -388,7 +459,7 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             }
             form.addView(enabled); form.addView(seconds)
             val editor = dialog("Ordinary question timeout").setView(form).setNegativeButton("Cancel", null)
-                .setPositiveButton("Request save in Studio", null).show()
+                .setPositiveButton("Review and save", null).show()
             editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
                 val duration = seconds.text.toString().toLongOrNull()
@@ -413,8 +484,13 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                 setSingleLine(true); filters = arrayOf(android.text.InputFilter.LengthFilter(120)); setText(row.label)
             }
             val connection = row.connected?.let { if (it) "\nConnected for this brain." else "\nNo live connection for this brain." } ?: ""
-            val builder = dialog("MCP connection").setView(name)
-                .setMessage("${row.scopeLabel} · ${row.id}$connection\n\nStudio reviews the old and new names. Use plain text without paths, URLs, or credentials.")
+            val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; addView(name) }
+            if (row.canRequestSignIn && row.oauthRevision != null) form.addView(Button(activity).apply {
+                text = "Sign in with configured MCP provider"
+                setOnClickListener { startAuthentication("mcp-oauth", row.oauthRevision, row.id) }
+            })
+            val builder = dialog("MCP connection").setView(form)
+                .setMessage("${row.scopeLabel} · ${row.id}$connection\n\nReview the old and new names here. Use plain text without paths, URLs, or credentials.")
             if (row.canRequestReconnect) builder.setNeutralButton("Reconnect in Studio") { _, _ ->
                 request(JSONObject().put("kind", "mcp-connection-reconnect").put("serverId", row.id)
                     .put("revision", settings.revision)) { load() }
@@ -436,21 +512,83 @@ internal class CompanionAccessControls(private val activity: Activity, private v
 
         private fun requestGoogleWorkspaceSignIn(saved: MobileAccessSnapshot) {
             if (!current() || !writable()) return
-            val command = saved.googleWorkspaceSignInRequest() ?: return
-            present(dialog("Request Google Workspace sign-in on Studio?")
-                .setMessage("Signing in can replace the Google Workspace account shared by this Studio installation. Tool permissions don’t change. " +
-                    "Approve this request and finish consent on Studio. Your phone does not receive credentials or a sign-in link.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Request on Studio") { _, _ ->
-                    if (!current() || !writable()) return@setPositiveButton
-                    status("Approve opening Google Workspace consent locally on Studio.")
-                    run({ runCatching { gateway.requestAccessChange(brainId, command) }.getOrNull() }) { opened ->
-                        status(when (opened) {
-                            true -> "Studio opened Google Workspace consent. Finish signing in on Studio."
-                            false -> "Studio declined the sign-in request or the review expired."
-                            null -> "Could not confirm that Studio opened Google Workspace consent. Check Studio before trying again."
-                        })
+            val revision = saved.googleWorkspaceSignInRevision ?: return
+            startAuthentication("google-workspace", revision)
+        }
+
+        private fun startAuthentication(provider: String, revision: String? = null, serverId: String? = null) {
+            val body = JSONObject().put("kind", "auth-start").put("provider", provider)
+            if (provider == "codex-cli") body.put("method", "device")
+            if (revision != null) body.put("revision", revision)
+            if (serverId != null) body.put("serverId", serverId)
+            request(body, completed = { result ->
+                if (result.optString("state") != "declined") showAuthentication(extractAuthentication(result))
+            }) { load() }
+        }
+
+        private fun extractAuthentication(result: JSONObject): JSONObject =
+            result.optJSONObject("authentication") ?: result.getJSONObject("result").getJSONObject("authentication")
+
+        private fun showAuthentication(auth: JSONObject) {
+            if (!current()) return
+            val provider = auth.getString("provider"), authId = auth.getString("id"), state = auth.getString("state")
+            require(provider in listOf("codex-cli", "claude-cli", "google-workspace", "mcp-oauth") && state in listOf("starting", "waiting", "complete", "cancelled", "error"))
+            val pending = state in listOf("starting", "waiting")
+            val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+            form.addView(TextView(activity).apply { text = "Credentials remain owned by the installed provider. Sign-in does not enable a model or grant tools." })
+            form.addView(TextView(activity).apply { text = auth.toString(2); typeface = Typeface.MONOSPACE; setTextIsSelectable(true) })
+            val address = (auth.opt("authUrl") as? String) ?: auth.opt("verificationUrl") as? String
+            if (address != null) {
+                val url = java.net.URI(address)
+                val hosts = when (provider) {
+                    "google-workspace" -> listOf("accounts.google.com")
+                    "codex-cli" -> listOf("chatgpt.com", "auth.openai.com", "auth0.openai.com")
+                    else -> listOf("claude.ai", "console.anthropic.com", "platform.claude.com", "auth.anthropic.com")
+                }
+                require(url.scheme == "https" && url.userInfo == null && (provider == "mcp-oauth" || url.host in hosts))
+                form.addView(Button(activity).apply {
+                    text = "Open official provider sign-in"
+                    setOnClickListener { if (current()) activity.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(address))) }
+                })
+            }
+            val callback = EditText(activity).apply {
+                hint = if (provider == "claude-cli") "Claude authorization code" else "Complete final localhost callback URL"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                isSaveEnabled = false; importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            }
+            val builder = dialog("Provider sign-in · $provider").setView(ScrollView(activity).apply { addView(form) })
+                .setNegativeButton(if (pending) "Close and cancel" else "Close") { _, _ ->
+                    if (pending && current()) run({ gateway.prepareAccessChange(brainId, JSONObject().put("kind", "auth-cancel").put("authenticationId", authId)) }) { status("Sign-in cancelled.") }
+                }.setPositiveButton("Refresh status", null)
+            if (pending) builder.setNeutralButton("Cancel sign-in", null)
+            val view = builder.show()
+            if (pending && auth.optBoolean("callbackRequired", false)) {
+                form.addView(TextView(activity).apply { text = if (provider == "claude-cli") "Paste only the single provider authorization code." else "If the final localhost page cannot load here, paste its complete address to this exact flow." })
+                form.addView(callback)
+                form.addView(Button(activity).apply {
+                    text = "Complete this sign-in"
+                    setOnClickListener {
+                        val value = callback.text.toString().trim(); callback.text.clear()
+                        if (!current() || value.isEmpty()) return@setOnClickListener
+                        view.dismiss()
+                        run({ gateway.prepareAccessChange(brainId, JSONObject().put("kind", "auth-callback")
+                            .put("authenticationId", authId).put("callbackUrl", value)) }) { showAuthentication(extractAuthentication(it)) }
                     }
-                }.show())
+                })
+            }
+            view.setOnDismissListener { callback.text.clear() }
+            view.setOnCancelListener {
+                if (pending && current()) run({ gateway.prepareAccessChange(brainId, JSONObject().put("kind", "auth-cancel").put("authenticationId", authId)) }) { status("Sign-in cancelled.") }
+            }
+            view.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                view.dismiss(); run({ gateway.authenticationStatus(brainId, authId) }) { showAuthentication(extractAuthentication(it)) }
+            }
+            if (pending) view.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                view.dismiss(); run({ gateway.prepareAccessChange(brainId, JSONObject().put("kind", "auth-cancel").put("authenticationId", authId)) }) {
+                    showAuthentication(extractAuthentication(it))
+                }
+            }
+            present(view)
         }
 
         private fun showAgentFamily(policy: MobileAgentFamilyPolicy) {
@@ -553,7 +691,7 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                 form.addView(TextView(activity).apply { text = label })
                 return EditText(activity).apply { hint = label; inputType = type; setSingleLine(true); setText(value); form.addView(this) }
             }
-            form.addView(TextView(activity).apply { text = "A new provider or URL starts disabled. Set local server addresses, sign-in, and RAM reservations in Studio." })
+            form.addView(TextView(activity).apply { text = "Optional helper, not Omni’s brain. Review local/private URLs, model paths, CLI and memory reservations here. New providers and URLs start disabled." })
             val provider = Spinner(activity).apply {
                 contentDescription = "Provider"
                 adapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, settings.providers.map { it.label })
@@ -563,6 +701,9 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             form.addView(provider)
             val model = field("Model ID", row.model, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS)
             val output = field("Maximum output tokens", row.maxOutputTokens.toString(), InputType.TYPE_CLASS_NUMBER)
+            val cli = field("CLI executable (optional)", row.cliExecutable ?: "", InputType.TYPE_CLASS_TEXT)
+            val resident = field("Local resident bytes (optional)", row.localResidentBytes?.toString() ?: "", InputType.TYPE_CLASS_NUMBER)
+            val context = field("Context JSON: includeTask, includeActivity, maxCharacters (optional)", row.context?.toString() ?: "", InputType.TYPE_CLASS_TEXT)
             val endpoint = EditText(activity).apply {
                 hint = "API base URL"; contentDescription = hint
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -589,28 +730,31 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             })
             refresh()
             val editor = dialog("${accessTitle(row.id)} model").setView(ScrollView(activity).apply { addView(form) })
-                .setNegativeButton("Cancel", null).setPositiveButton("Request save in Studio", null).show()
+                .setNegativeButton("Cancel", null).setPositiveButton("Review and save", null).show()
             editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 if (!current() || !writable()) { editor.dismiss(); return@setOnClickListener }
                 val value = selected() ?: return@setOnClickListener
                 val count = output.text.toString().toIntOrNull()
                 if (count == null || count !in 1..65536) { output.error = "Enter 1–65,536."; return@setOnClickListener }
                 val url = endpoint.text.toString().trim()
-                if (value.custom && (!url.startsWith("https://") || url.length > 2048)) {
-                    endpoint.error = "Enter the HTTPS API base URL."; return@setOnClickListener
+                if (value.custom && (!(url.startsWith("https://") || url.startsWith("http://")) || url.length > 2048)) {
+                    endpoint.error = "Enter the HTTP(S) API base URL (local/private addresses allowed)."; return@setOnClickListener
                 }
                 val modelId = model.text.toString().trim()
                 val active = enabled.isChecked && !moved(value)
-                if (modelId.length > 200 || active && modelId.isEmpty()) { model.error = "Enter a valid model ID."; return@setOnClickListener }
+                if (active && modelId.isEmpty()) { model.error = "Enter a valid model ID or path."; return@setOnClickListener }
+                val bytes = resident.text.toString().takeIf { it.isNotBlank() }?.toLongOrNull()
+                if (resident.text.isNotBlank() && (bytes == null || bytes < 0)) { resident.error = "Enter a nonnegative byte count."; return@setOnClickListener }
+                val contextValue = context.text.toString().takeIf { it.isNotBlank() }?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (context.text.isNotBlank() && contextValue == null) { context.error = "Enter complete context JSON."; return@setOnClickListener }
                 val change = JSONObject().put("kind", "model-connection").put("channel", row.id).put("revision", settings.revision)
                     .put("provider", value.id).put("endpoint", if (value.custom) url else JSONObject.NULL)
                     .put("model", modelId).put("enabled", active).put("maxOutputTokens", count)
+                if (cli.text.isNotBlank()) change.put("cliExecutable", cli.text.toString())
+                if (bytes != null) change.put("localResidentBytes", bytes)
+                if (contextValue != null) change.put("context", contextValue)
                 editor.dismiss()
-                status("Review this change in Studio within 45 seconds.")
-                run({ gateway.requestAccessChange(brainId, change) }) { saved ->
-                    status(if (saved) "Studio saved the model connection." else "Studio declined the change or the review expired.")
-                    load()
-                }
+                request(change) { load() }
             }
             present(editor)
         }
@@ -624,18 +768,17 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                 importantForAutofill = android.view.View.IMPORTANT_FOR_AUTOFILL_NO
                 isSaveEnabled = false
             }
-            val builder = dialog(provider.label).setView(key)
-                .setMessage("Studio must approve saving this key. Existing keys are never sent here.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Request save in Studio", null)
+            val endpoint = EditText(activity).apply { hint = "Optional custom/local endpoint"; setText(provider.endpoint ?: ""); setSingleLine(true) }
+            val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; addView(endpoint); addView(key) }
+            fun scoped(body: JSONObject) = body.apply { endpoint.text.toString().trim().takeIf { it.isNotEmpty() }?.let { put("endpoint", it) } }
+            val builder = dialog(provider.label).setView(form)
+                .setMessage("Review saving this key here. Existing keys are never sent here.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Review and save", null)
             if (provider.configured && provider.canRemove) builder.setNeutralButton("Request key removal in Studio") { _, _ ->
                 if (current() && writable()) {
                     key.text.clear()
-                    status("Review this change in Studio within 45 seconds.")
-                    run({ gateway.requestAccessChange(brainId, JSONObject().put("kind", "model-credential-remove")
-                        .put("provider", provider.provider).put("revision", provider.revision)) }) { saved ->
-                        status(if (saved) "Studio removed the provider key." else "Studio declined the change or the review expired.")
-                        load()
-                    }
+                    request(scoped(JSONObject().put("kind", "model-credential-remove")
+                        .put("provider", provider.provider).put("revision", provider.revision))) { load() }
                 }
             }
             val editor = builder.show()
@@ -646,12 +789,8 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                 val value = key.text.toString()
                 if (value.isBlank() || value.length > 8192) { key.error = "Enter an API key."; return@setOnClickListener }
                 key.text.clear(); editor.dismiss()
-                status("Review this change in Studio within 45 seconds.")
-                run({ gateway.requestAccessChange(brainId, JSONObject().put("kind", "model-credential")
-                    .put("provider", provider.provider).put("revision", provider.revision).put("credential", value)) }) { saved ->
-                    status(if (saved) "Studio saved the provider key. No model was enabled." else "Studio declined the change or the review expired.")
-                    load()
-                }
+                request(scoped(JSONObject().put("kind", "model-credential")
+                    .put("provider", provider.provider).put("revision", provider.revision).put("credential", value))) { load() }
             }
             present(editor)
         }
@@ -662,6 +801,16 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             val plugin = saved.plugin
             val versions = saved.versions.filter { it.hash != plugin.contentSha256 }
             val options = buildList<Pair<String, () -> Unit>> {
+                add("Load / export complete installed source" to {
+                    run({ gateway.pluginSource(brainId, plugin.pluginId, plugin.contentSha256) }) { source ->
+                        val text = TextView(activity).apply { this.text = source; typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
+                        present(dialog("Complete installed package").setView(ScrollView(activity).apply { addView(text) })
+                            .setNegativeButton("Close", null).setNeutralButton("Share / export") { _, _ ->
+                                activity.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND)
+                                    .setType("application/json").putExtra(android.content.Intent.EXTRA_TEXT, source), "Export plugin package"))
+                            }.setPositiveButton("Edit new version") { _, _ -> editDraft(source, plugin) }.show())
+                    }
+                })
                 saved.pluginDraftTemplate?.let { template -> add("Draft a new version" to { editDraft(template, plugin) }) }
                 if (plugin.enabled || saved.canEnableGlobally) add((if (plugin.enabled) "Disable for all brains" else "Enable on Studio") to {
                     confirm("${if (plugin.enabled) "Disable" else "Enable"} ${plugin.label} ${plugin.version} for this Studio installation?",
@@ -683,7 +832,7 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             }
             val builder = dialog("${plugin.label} · ${plugin.version}").setNegativeButton("Close", null)
                 .setNeutralButton("Back") { _, _ -> load() }
-            if (options.isEmpty()) builder.setMessage("Enable this plugin using Studio’s local native-module controls.")
+            if (options.isEmpty()) builder.setMessage("This package cannot pass the current activation safety gate.")
             else builder.setItems(options.map { it.first }.toTypedArray()) { _, index -> if (current()) options[index].second() }
             present(builder.show())
         }
@@ -697,8 +846,8 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             }
             val note = TextView(activity).apply {
                 text = (if (plugin == null) "Edit the starter or paste a complete package. " else
-                    "Enter a new version and the complete source; installed source is not downloaded. ") +
-                    "Use small text packages without credentials. Studio reviews the full source before saving."
+                    "Enter a new version and the complete source. ") +
+                    "Paste complete JSON including native backend/application/training source. Review every server page here; saving does not activate code."
             }
             val source = EditText(activity).apply {
                 setText(template); contentDescription = "Plugin package JSON"
@@ -709,7 +858,7 @@ internal class CompanionAccessControls(private val activity: Activity, private v
             form.addView(note); form.addView(source); form.addView(feedback)
             val review = dialog(if (plugin == null) "Draft a plugin" else "Draft a new version of ${plugin.label}")
                 .setView(ScrollView(activity).apply { addView(form) }).setNegativeButton("Close", null)
-                .setPositiveButton("Request save in Studio", null).show()
+                .setPositiveButton("Review and save", null).show()
             val submit = review.getButton(AlertDialog.BUTTON_POSITIVE)
             val close = review.getButton(AlertDialog.BUTTON_NEGATIVE)
             submit.setOnClickListener {
@@ -717,22 +866,10 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                 val text = source.text.toString()
                 if (text.isBlank()) { source.error = "Enter the complete plugin JSON."; return@setOnClickListener }
                 val body = JSONObject().put("kind", "plugin-draft").put("source", text).put("target", plugin?.target() ?: JSONObject.NULL)
-                feedback.text = "Review this exact package in Studio within 45 seconds."
-                submit.isEnabled = false; close.isEnabled = false; source.isEnabled = false; review.setCancelable(false)
-                executor.execute {
-                    val result = runCatching { gateway.requestAccessChange(brainId, body) }
-                    main.post {
-                        if (!current() || !review.isShowing) return@post
-                        submit.isEnabled = true; close.isEnabled = true; source.isEnabled = true; review.setCancelable(true)
-                        result.onSuccess { applied ->
-                            if (applied) {
-                                review.dismiss(); status("Studio saved the draft. No code was activated.")
-                                if (plugin == null) load() else openPlugin(plugin.pluginId)
-                            } else feedback.text = "Studio declined the change or the review expired."
-                        }.onFailure { failure ->
-                            feedback.text = (failure as? Exception)?.let(errorMessage) ?: "Studio could not confirm this draft."
-                        }
-                    }
+                review.dismiss()
+                request(body, onDecline = { editDraft(text, plugin) }) {
+                    status("Studio saved the draft. No code was activated.")
+                    if (plugin == null) load() else openPlugin(plugin.pluginId)
                 }
             }
             present(review)
@@ -761,7 +898,7 @@ internal class CompanionAccessControls(private val activity: Activity, private v
                 picker
             }
             present(dialog("Per-brain plugin access").setView(ScrollView(activity).apply { addView(form) })
-                .setNegativeButton("Cancel", null).setPositiveButton("Review in Studio") { _, _ ->
+                .setNegativeButton("Cancel", null).setPositiveButton("Review here") { _, _ ->
                     val body = saved.request(enabled.isChecked, capabilities.map { it.isChecked },
                         tools.map { accessLevels[it.selectedItemPosition] })
                     request(body) { openPlugin(saved.plugin.pluginId) }
@@ -770,16 +907,41 @@ internal class CompanionAccessControls(private val activity: Activity, private v
 
         private fun confirm(text: String, body: JSONObject, refresh: () -> Unit) {
             if (!current()) return
-            present(dialog("Request access change").setMessage("$text\n\nStudio must approve this exact change.")
-                .setNegativeButton("Cancel", null).setPositiveButton("Review in Studio") { _, _ -> request(body, refresh) }.show())
+            present(dialog("Request access change").setMessage("$text\n\nReview the full server detail here before approving.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Review here") { _, _ -> request(body, refresh = refresh) }.show())
         }
 
-        private fun request(body: JSONObject, refresh: () -> Unit) {
+        private fun request(body: JSONObject, onDecline: (() -> Unit)? = null, completed: ((JSONObject) -> Unit)? = null, refresh: () -> Unit) {
             if (!current() || !writable()) return
-            status("Review this exact change in Studio within 45 seconds.")
-            run({ gateway.requestAccessChange(brainId, body) }) { applied ->
-                status(if (applied) "Studio applied the approved change." else "Studio declined the change or the review expired.")
-                refresh()
+            status("Preparing the exact change for review here.")
+            run({ gateway.prepareAccessChange(brainId, body) }) { result -> reviewResult(result, onDecline, refresh, completed) }
+        }
+
+        private fun reviewResult(result: JSONObject, onDecline: (() -> Unit)?, refresh: () -> Unit, completed: ((JSONObject) -> Unit)? = null) {
+            if (!current()) return
+            when (result.getString("state")) {
+                "applied", "inspected" -> { status(if (result.getString("state") == "inspected") "Inspection returned." else "Studio applied the approved change."); if (completed != null) completed(result) else refresh() }
+                "declined" -> { status("Change declined or review expired."); if (completed != null) completed(result) else if (onDecline != null) onDecline() else refresh() }
+                "review-required" -> {
+                    if (!writable()) return
+                    val page = result.getJSONObject("review")
+                    val reviewId = page.getString("id")
+                    val hash = page.getString("pageSha256")
+                    val index = page.getInt("page"); val count = page.getInt("pageCount")
+                    require(reviewId.isNotEmpty() && exactHash.matches(hash) && index in 1..count && page.getString("scope") in listOf("brain", "installation"))
+                    val text = TextView(activity).apply { this.text = page.getString("detail"); setTextIsSelectable(true); typeface = Typeface.MONOSPACE; setPadding(24, 12, 24, 12) }
+                    fun answer(confirmed: Boolean) {
+                        if (!current() || !writable()) return
+                        run({ gateway.prepareAccessChange(brainId, JSONObject().put("kind", "confirm-review")
+                            .put("reviewId", reviewId).put("pageSha256", hash).put("confirmed", confirmed)) }) {
+                            reviewResult(it, onDecline, refresh, completed)
+                        }
+                    }
+                    present(dialog("Review page $index of $count · ${page.getString("scope")}")
+                        .setView(ScrollView(activity).apply { addView(text) }).setCancelable(false)
+                        .setNegativeButton("Decline change") { _, _ -> answer(false) }
+                        .setPositiveButton("Approve this exact page") { _, _ -> answer(true) }.show())
+                }
             }
         }
     }

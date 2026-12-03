@@ -57,6 +57,8 @@ export const EVOLUTION_PROTECTED_PATHS = [
   "engine/omni_core/nap_snapshot.py",
   "engine/omni_core/nap_evolution_proof.py",
   "engine/omni_core/nap_native_reset.py",
+  "engine/omni_core/nap_recycling.py",
+  "engine/omni_core/mini_nap_recycling.py",
   "engine/omni_core/basic_nap_layout.py",
   "engine/omni_core/nap_objectives.py",
   "engine/omni_core/nap_selection.py",

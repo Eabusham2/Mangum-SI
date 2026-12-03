@@ -373,7 +373,8 @@ export class CliModelClient {
       } finally { if (process) await this.finish(process); }
     });
   }
-  async login(request: CliModelLoginRequest, onProgress: CliModelLoginProgressHandler, signal: AbortSignal): Promise<CliModelAuthStatus> {
+  async login(request: CliModelLoginRequest, onProgress: CliModelLoginProgressHandler, signal: AbortSignal,
+    companionCodeReceiver?: (submit: (code: string) => Promise<void>) => void): Promise<CliModelAuthStatus> {
     const provider = selectedProvider(request.provider);
     if (provider === "opencode-cli") throw new Error("OpenCode provider sign-in is interactive. Run 'opencode auth login' in your terminal, then Check CLI sign-in. Omni never collects OpenCode credentials.");
     if (request.method !== undefined && request.method !== "browser" && request.method !== "device") throw new Error("Choose browser or device-code sign-in.");
@@ -405,12 +406,36 @@ export class CliModelClient {
           if (!status.authenticated) throw new Error("Codex did not confirm a signed-in account.");
           await onProgress({ provider, state: "complete", message: "Codex sign-in completed." }); return status;
         }
-        await onProgress({ provider, state: "waiting", message: "Finish sign-in in the browser opened by Claude Code. Credentials remain in Claude Code." });
-        process.child.stdin.end();
-        for await (const line of lines(process.child.stdout, signal)) {
-          const url = line.match(/https:\/\/[^\s<>"']+/)?.[0];
-          if (url && this.authUrl(provider, url)) await onProgress({ provider, state: "waiting", message: "Finish Claude Code sign-in in your browser.", authUrl: url });
-        }
+        await onProgress({ provider, state: "waiting", message: "Finish sign-in using Claude Code's official browser flow. Credentials remain in Claude Code." });
+        let pendingProgress = Promise.resolve(), receivedCode = false, authState: string | undefined;
+        const seen = new Set<string>(); let stderrText = "";
+        const publish = (text: string, complete = true) => {
+          for (const match of text.matchAll(/https:\/\/[^\s<>"'\x00-\x20\x7f]+/g)) {
+            const url = match[0];
+            if (!complete && match.index! + url.length === text.length) continue;
+            if (!this.authUrl(provider, url) || seen.has(url)) continue;
+            seen.add(url); authState = new URL(url).searchParams.get("state") ?? undefined;
+            pendingProgress = pendingProgress.then(async () => {
+              await onProgress({ provider, state: "waiting", message: "Open Claude's official link, then paste its returned code into this companion.", authUrl: url });
+              companionCodeReceiver?.(async code => {
+                signal.throwIfAborted();
+                if (receivedCode || typeof code !== "string" || !/^[A-Za-z0-9_~.+/=-]{1,8192}(?:#[A-Za-z0-9_-]{1,1024})?$/.test(code) ||
+                    code.includes("#") && authState !== undefined && code.split("#")[1] !== authState)
+                  throw new Error("Paste the single authorization code from this Claude sign-in.");
+                receivedCode = true;
+                await write(process.child, code + "\n");
+              });
+            });
+            void pendingProgress.catch(() => process.cancel(new Error("Companion sign-in progress was cancelled.")));
+          }
+        };
+        // Some official CLI versions emit their OSC-8 sign-in hyperlink on stderr.
+        // Extract only allowlisted official HTTPS URLs; never return their raw logs.
+        const stderr = (chunk: Buffer) => { stderrText += String(chunk); if (stderrText.length <= 64 * 1024) publish(stderrText, false); };
+        process.child.stderr.on("data", stderr);
+        if (!companionCodeReceiver) process.child.stdin.end();
+        try { for await (const line of lines(process.child.stdout, signal)) publish(line); publish(stderrText); await pendingProgress; }
+        finally { process.child.stderr.removeListener("data", stderr); }
         const exit = await process.closed; if (exit.error) throw exit.error;
         if (exit.code !== 0) throw new Error("Claude Code sign-in did not complete. You can also run 'claude auth login' yourself.");
       } finally { await this.finish(process); }
@@ -421,6 +446,7 @@ export class CliModelClient {
   }
   private authUrl(provider: CliModelProvider, value: string): boolean {
     try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password &&
+      ![...url.searchParams.keys()].some(key => /^(?:access[_-]?token|refresh[_-]?token|api[_-]?key|password|client[_-]?secret)$/i.test(key)) &&
       (provider === "codex-cli" ? ["chatgpt.com", "auth.openai.com", "auth0.openai.com"].includes(url.hostname)
         : ["claude.ai", "console.anthropic.com", "platform.claude.com", "auth.anthropic.com"].includes(url.hostname)); }
     catch { return false; }

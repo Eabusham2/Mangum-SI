@@ -3,7 +3,17 @@ import { MINI_NATIVE_RUNTIME_PROFILE, MINI_POOLED_RUNTIME_PROFILE, miniFactorLay
   type MiniFactorPlan, type MiniNativeArchitectureDescriptor } from "./miniNativeArchitecture";
 
 const isExpertName = (name: string): boolean => name.startsWith("decoder.experts.") || name.startsWith("decoder.expert_prototypes.");
-export const isMiniExpertHostTensor = (name: string): boolean => name.startsWith("forest.") && isExpertName(name.slice("forest.".length));
+export const isMiniExpertHostTensor = (name: string): boolean => name.startsWith("forest.") && isExpertName(name.slice("forest.".length)) && !name.endsWith("._mini_nap_slot");
+
+/** Ownership/cadence controls are not learned factor bytes or a rank change. */
+export function checkedMiniNapControlNames(names: readonly string[], expertCount: number): readonly string[] {
+  return names.filter(name => name.endsWith("._mini_nap_slot")).map(name => {
+    const match = /^forest\.decoder\.experts\.(0|[1-9][0-9]*)\._mini_nap_slot$/.exec(name);
+    if (!match || !Number.isSafeInteger(Number(match[1])) || Number(match[1]) >= expertCount)
+      throw new Error("Mini Nap ownership names a foreign or nonexistent expert.");
+    return name;
+  });
+}
 
 const exact = (value: bigint): number => {
   if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Mini expert inventory exceeds exact arithmetic.");

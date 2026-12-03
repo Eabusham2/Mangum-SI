@@ -141,6 +141,18 @@ def basic_sensory_generation_read(brain):
     return nullcontext() if basic_domain_for_brain(brain) is None else torch.no_grad()
 
 
+@contextmanager
+def basic_chat_read_scope(brain):
+    """One Basic read frontier for both execution and verified cache restore."""
+    from .basic_query_memory import scope as query_memory_scope
+    from .basic_ttt_memory import chat_scope
+    from .basic_shared_ttt import chat_scope as shared_memory_scope
+    from .basic_request_adaptation import chat_scope as request_adaptation_scope
+    with chat_scope(brain), shared_memory_scope(brain), request_adaptation_scope(brain), (
+            query_memory_scope(brain) if brain.config.online_learning else nullcontext()):
+        yield
+
+
 def basic_chat_lifetime(method):
     """One real chat session, with distinct actual saved observation phases.
 
@@ -154,11 +166,7 @@ def basic_chat_lifetime(method):
         if basic_domain_for_brain(brain) is None:
             return method(brain, *args, **kwargs)
         from .brain import ChatGenerationCancelled
-        from .basic_query_memory import scope as query_memory_scope
-        from .basic_ttt_memory import chat_scope
-        from .basic_shared_ttt import chat_scope as shared_memory_scope
-        with basic_operation_session(brain), chat_scope(brain), shared_memory_scope(brain), (
-                query_memory_scope(brain) if brain.config.online_learning else nullcontext()):
+        with basic_operation_session(brain), basic_chat_read_scope(brain):
             try:
                 result = method(brain, *args, **kwargs)
             except (ChatGenerationCancelled, InterruptedError):
@@ -171,4 +179,4 @@ def basic_chat_lifetime(method):
 
 
 __all__ = ["basic_observed_sensory_phase", "commit_basic_observed_phase", "basic_neural_live_lifetime",
-    "basic_sensory_generation_read", "basic_chat_lifetime"]
+    "basic_sensory_generation_read", "basic_chat_read_scope", "basic_chat_lifetime"]

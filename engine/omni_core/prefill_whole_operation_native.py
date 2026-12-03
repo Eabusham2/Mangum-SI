@@ -211,6 +211,15 @@ class NativeFullPrefixOperationOps(NativeCachedWholeOperationOps):
                 # actual streamed ordinary/connected prefix implementation.
                 logits, returned = self.brain.decoder._generation_step_bounded(window, cue, None)
                 fork.cache = returned
+                from .basic_request_adaptation import read_binding, read_logits as request_logits
+                if read_binding(self.brain) is not None:
+                    from .basic_shared_ttt import read_logits as shared_logits
+                    from .basic_ttt_memory import read_logits as memory_logits
+                    decoder = self.brain.decoder
+                    # Read the private prefix's own state inside placement,
+                    # before its prior decoder activity is restored.
+                    logits = shared_logits(decoder, decoder.last_generation_neural_state, logits)
+                    logits = request_logits(decoder, window, memory_logits(decoder, window, logits))
                 if returned is None or returned.length != window.shape[1]:
                     raise RuntimeError("full-prefix candidate did not return the entire new cache")
                 nodes = list(self._cache_nodes(self.brain.decoder, returned))

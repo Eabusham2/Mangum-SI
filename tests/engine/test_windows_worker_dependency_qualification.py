@@ -6,7 +6,7 @@ import runpy
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "qualify-windows-worker-dependencies.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "checks" / "qualify-windows-worker-dependencies.py"
 PYTHON = (3, 11, 9)
 X64_DIGEST = "a" * 64
 ARM64_DIGEST = "b" * 64

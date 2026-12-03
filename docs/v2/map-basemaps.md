@@ -1,8 +1,8 @@
 # Optional retained basemaps
 
-Updated October 17, 2026. This adds to the existing private Photon search and
-offline GeoJSON view; neither is replaced. No external map provider, account,
-key, public endpoint, or paid plan becomes a default.
+Optional basemaps complement private Photon search and the offline GeoJSON
+view. No external provider, account, key, public endpoint or paid plan is a
+default.
 
 ## Supported optional sources
 
@@ -102,15 +102,11 @@ schemas and two declared examples for future initial/supplementary learning.
 It is not an execution transcript, preference tuning, hidden persona, or proof
 that an untrained brain understands these tools.
 
-## Evidence boundary
+## Verification limits
 
-Eight new host-service cases passed in 144 ms using tiny synthetic HTTP
-responses and temporary databases. They cover absent defaults, source/rights
-review, exact bytes/cache/provenance, main-only keys, Mapbox branding and fitted
-extent labeling, source replacement/tombstones, authority revocation,
-per-instance cancellation, Stop/backoff, physical pre-admission, corrupt cache,
-and non-raster refusal. Four static presentation/schema cases passed in 25 ms.
-These are not public-provider/account, trained-use, cross-platform package,
-large-state, visual interaction, or real-world license qualification. Root's
-separate native Electron UI audit and host bridge results have their own
-evidence records; no new model or training was started for this addition.
+Host-service tests with synthetic HTTP responses and temporary databases cover
+source and rights review, attribution, cache integrity, credential custody,
+revocation, resource admission and non-raster refusal. Those and static
+presentation checks do not establish live provider access, visual behavior,
+trained use, large-state or packaged-platform operation, or licensing rights
+for a particular source.

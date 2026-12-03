@@ -11,7 +11,7 @@ import unittest
 import zipfile
 
 
-path = Path(__file__).resolve().parents[2] / "scripts/inspect-ios-broadcast.py"
+path = Path(__file__).resolve().parents[2] / "scripts/checks/inspect-ios-broadcast.py"
 spec = importlib.util.spec_from_file_location("_ios_broadcast_inspector", path)
 inspector = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(inspector)

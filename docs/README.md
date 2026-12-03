@@ -40,12 +40,14 @@ Start with the [v2 user guide](v2/USER_GUIDE.md) for a walkthrough from creating
 
 ## Developer reference
 
-- [Run from source and build packages](DEVELOPMENT.md)
+- [Run from source, select checks, and build packages](DEVELOPMENT.md)
 - [Architecture](ARCHITECTURE.md)
+- [Model card](MODEL_CARD.md)
 - [Worker streaming protocol](STREAMING_PROTOCOL.md)
 - [Brain archive format](OMNI_FORMAT.md)
 - [Catalog formats](CATALOG_FORMATS.md)
 - [Native kernel reference](v2/native-kernels.md)
+- [Internal implementation contracts](DEVELOPMENT.md#implementation-contracts)
 - [Release procedure](RELEASE.md)
 
 [Project home](../README.md) · [Report an issue](https://github.com/Eabusham2/Omni-AGI/issues)

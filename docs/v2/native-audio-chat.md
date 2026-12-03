@@ -1,9 +1,8 @@
 # Same-brain raw audio conversation input
 
-This is a source/contract implementation, not a claim of trained speech
-understanding. No native model was constructed, trained or run for these
-checks. Paired audio/language training and real-device qualification remain
-separate acceptance work.
+Native conversation input delivers the captured audio to the same brain as
+the chat. Paired audio/language training and real-device behavior are not yet
+qualified.
 
 ## Input is audio, not an STT transcript
 
@@ -110,42 +109,15 @@ stored answer. Completed retries preserve ordinary no-effect-replay behavior.
   hashes must not be rewritten to a newly rekeyed public attachment manifest.
   Unadmitted copied work cannot inherit a live capture grant.
 
-## Scoped evidence
+## Verification boundaries
 
-Across the targeted runs, not a broad suite or CI:
+Component checks decode WAV and encode supplied PCM without a microphone.
+Synthetic neural admission and worker replies exercise sample coverage, tamper
+and resource refusal, exact no-effect retries, authority checks, and
+Queue/Steer/Stop and suspension identity. They do not run a native model.
 
-- Nine new constructor-free Python cases passed: actual small WAV decoding with
-  an explicitly synthetic encoder/admission, full sample coverage, source
-  tamper/resource/cancel rejection, one ordinary admission contract, accepted
-  packed-cue retry, exact original-owner suspension identity and typed
-  audio/Fresh handoff. The original eight ran in 0.273 s; the added handoff
-  case passed separately.
-- Twenty-eight new host/capture/control cases passed across targeted runs:
-  typed staging/hash/receipt/public projection, current per-brain lease,
-  no-recognizer input, refresh/route locking, real supplied PCM/WAV encoding,
-  late permission cleanup, pending-stage Stop, normal Queue/Steer/Stop and
-  safe saved-continuation projection. Host encoders/worker results in these
-  fixtures are explicitly synthetic, not claimed neural output.
-- All 32 affected existing browser/controller cases passed across runs. Three
-  obsolete expectations that Native still used assisted STT were updated to
-  the genuine raw-input or explicit-unavailable contract; platform cases were
-  not rewritten to pretend Native worked.
-- Four existing private host Steer cases passed. Eight Python text-handoff
-  cases passed across the initial run and one surgical assertion update:
-  the trace now correctly lives in the shared continuation finisher, rather
-  than being required as source text inside `chat` itself.
-- Node and renderer TypeScript, Python compilation and affected whitespace
-  checks passed. No model run, real microphone capture, user corpus, provider
-  call, CI, commit or release was performed in this lane.
-
-This does not establish trained speech comprehension, coherent audio-conditioned
-answers, real-device/package permissions/playback, model-level exact continuation
-under audio input or paired training quality. Those remain explicit acceptance
-boundaries. Earlier native media proof evidence in
-`native-app-observation-media.md` remains separate and is not relabeled as
-an audio-chat inference proof.
-
-Durable compact Steer presentation is also a separate task: existing
-`turnMetadata` was transient ActiveTurn/stream/result state, not an authoritative
-history record. Audio input receipts do not falsely claim to implement that UI
-history requirement.
+Trained speech comprehension, meaningful audio-conditioned replies, packaged
+device permission and playback behavior, and exact native continuation from
+audio input remain unqualified. [Native App media observation](native-app-observation-media.md)
+tests a different path. Audio input receipts are not a durable history record
+for the compact Steer presentation.

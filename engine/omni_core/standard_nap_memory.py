@@ -92,7 +92,9 @@ def standard_nap_metadata(decoder):
             registered.add(id(child))
         rows.append({"modulePath": path, "width": _width(ffn), "levels": [
             {"rank": level.rank, "updateInterval": level.interval, "experts": len(level.experts),
-                "activeExperts": list(level.active_indices()), **_level_controls(level)} for level in levels]})
+                "activeExperts": list(level.active_indices()), **_level_controls(level),
+                **({"temporaryExperts": list(level.temporary_indices())} if level.temporary_indices() else {})}
+            for level in levels]})
     actual = {id(module) for module in decoder.modules() if type(module) in (NapMemoryLevel, NapLowRankExpert)}
     if not actual.issubset(registered):
         raise ValueError("Standard Nap has receiving memory outside its declared FFN paths")
@@ -118,8 +120,8 @@ def validate_standard_nap_metadata(value, decoder, *, core_specs=None, prefix="d
             raise ValueError("Standard Nap declaration differs from its original FFN")
         levels = []
         for index, level in enumerate(row["levels"]):
-            if (type(level) is not dict or set(level) !=
-                    {"rank", "updateInterval", "experts", "activeExperts", "observedTokens", "lastUpdateTokens", "resetCount"}):
+            fields = {"rank", "updateInterval", "experts", "activeExperts", "observedTokens", "lastUpdateTokens", "resetCount"}
+            if type(level) is not dict or set(level) not in (fields, fields | {"temporaryExperts"}):
                 raise ValueError("Standard Nap level metadata has an unknown field")
             rank, interval, experts = (_integer(level[key], key) for key in ("rank", "updateInterval", "experts"))
             if rank > width or actual is not None and experts > len(actual) // 3:
@@ -132,6 +134,10 @@ def validate_standard_nap_metadata(value, decoder, *, core_specs=None, prefix="d
             counters = {key: _integer(level[key], key, 0) for key in ("observedTokens", "lastUpdateTokens", "resetCount")}
             if counters["lastUpdateTokens"] > counters["observedTokens"]:
                 raise ValueError("Standard Nap update counter exceeds its observed source tokens")
+            temporary = level.get("temporaryExperts", [])
+            if (type(temporary) is not list or any(type(slot) is not int or not 1 <= slot < experts for slot in temporary)
+                    or temporary != sorted(set(temporary))):
+                raise ValueError("Standard Nap temporary ownership has a foreign/base expert")
             for expert in range(experts):
                 base = prefix + path + ".nap_levels." + str(index)
                 owners = ((base + ".experts." + str(expert) + ".a", rank, width),
@@ -148,7 +154,8 @@ def validate_standard_nap_metadata(value, decoder, *, core_specs=None, prefix="d
                         if spec is None or tuple(spec.shape) != shape or spec.dtype != dtype:
                             raise ValueError("Standard Nap saved contact shape/dtype disagrees with its declared native16 owner")
             levels.append({"rank": rank, "updateInterval": interval, "experts": experts,
-                "activeExperts": list(active), **counters})
+                "activeExperts": list(active), **counters,
+                **({"temporaryExperts": list(temporary)} if temporary else {})})
         validate_update_intervals(tuple(level["updateInterval"] for level in levels))
         rows.append({"modulePath": path, "width": width, "levels": levels}); previous = path
     if actual is not None and actual != expected:
@@ -242,6 +249,7 @@ def restore_standard_nap_memory(decoder, value, *, core_specs, core_pager=None):
                 _append_native16(ffn, index, declaration["updateInterval"], declaration["rank"],
                     generator=generator, pager=core_pager, restoring=True)
             ffn.nap_levels[index].active_experts = tuple(declaration["activeExperts"])
+            ffn.nap_levels[index].temporary_experts = tuple(declaration.get("temporaryExperts", ()))
             for key, attribute in (("observedTokens", "observed_tokens"), ("lastUpdateTokens", "last_update_tokens"), ("resetCount", "reset_count")):
                 setattr(ffn.nap_levels[index], attribute, declaration[key])
     if standard_nap_metadata(decoder) != clean:
@@ -375,6 +383,7 @@ def _reset_native16(ffn, level_index, expert_index, *, generator, pager=None, ac
         "constructorRngAfterSha256": hashlib.sha256(generator.get_state().numpy().tobytes()).hexdigest(),
         "stateBeforeSha256": before, "stateAfterSha256": after, "fpWeightMaster": False}
     record["resetCount"] = level.reset_count
+    record["temporaryExpert"] = expert_index in level.temporary_indices()
     result = {"a": expert.a, "b": expert.b, "route": route, "expert": expert, "level": level, "feedForward": ffn, "record": record}
     if pager is not None:
         retirement = StandardNapRetirement(pager, owners)
@@ -437,7 +446,8 @@ def grow_standard_nap_expert(brain, decoder, feed_forward_index, level_index, in
         level = levels[level_index]
         if (level.rank, level.interval) != (rank, interval):
             raise ValueError("Standard Nap growth cannot reinterpret an existing memory level")
-        inactive = [index for index in range(1, len(level.experts)) if index not in level.active_indices()]
+        inactive = [index for index in level.temporary_indices()
+            if index not in level.active_indices() and level.reset_count > 0]
         if inactive:
             result = reset_standard_nap_expert(brain, decoder, feed_forward_index, level_index, inactive[0], generator, activate=True)
             result["record"]["reusedSlot"] = True

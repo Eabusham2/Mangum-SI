@@ -31,7 +31,7 @@ class BenchmarkSourceCases(unittest.TestCase):
         import ast
         from pathlib import Path
 
-        directory = Path(__file__).parent
+        directory = Path(__file__).parent / "tools"
         for name in ("benchmark_staged_readout.py", "benchmark_pure_generation_delta.py"):
             tree = ast.parse((directory / name).read_text())
             calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]

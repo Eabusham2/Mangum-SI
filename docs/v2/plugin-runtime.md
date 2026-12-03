@@ -129,30 +129,12 @@ by the 64 KiB merge transfer page. Archive lookup verifies source SHA, owner,
 size and file identity, then checks again before publishing read data. This does
 not claim atomic OS-level attestation against unrestricted hostile host code.
 
-## Evidence and remaining gates
+## Verification limits
 
-New source fixtures only; no model, neural load, corpus, provider, personal file,
-real host command, or real device operation was used in this lane.
+Synthetic host tests cover activation, typed calls, cancellation and shutdown;
+custody tests cover export, dormant copies, merge conflicts, retries and tamper
+refusal. They do not establish packaged behavior, arbitrary third-party module
+quality, every host capability or trained native tool comprehension.
 
-- Initial runtime fake-host run: 11 passed in 638 ms; one fixture format constant
-  failed and was corrected. Its affected retry plus the distinct startup-family
-  pressure case passed (2 checks, 16 ms).
-- Original seven small custody checks completed in 493 ms; the original live
-  test handle was recovered after interruption, not restarted. They cover the
-  actual export envelope, dormant copy, full-state conflicts, exact archive retry,
-  recovery history, oversized descriptor-first reads, cancellation/tamper refusal,
-  and newest-first session paging.
-- The distinct ready/error/typed-input/maximal-ID affected run passed 3 checks in
-  170 ms. The final focused async-schema/concurrent-ACK/large-retry/source-race
-  run passed 3 checks in 187 ms (21 unrelated cases skipped).
-- Owned file syntax transpilation and scoped tracked-file whitespace check passed.
-  Shutdown fixtures cover ACK/cancellation, timeout/refused diagnostic
-  persistence, and throwing observers. No brain or provider ran.
-
-At the lifecycle-runtime slice freeze, the older **interactive scripted-panel**
-transport still had its separate `MAX_REQUESTS_PER_VIEW=256` lifetime guard.
-That was subsequently addressed in a distinct source slice, documented in
-[scripted-panel durable replay](plugin-panel-durable-replay.md); it was not
-implicitly removed by this new runtime. Platform packaging,
-arbitrary third-party module quality, all host capabilities, and trained native
-tool comprehension remain separate evidence boundaries.
+The separate interactive scripted-panel transport is documented in
+[scripted-panel durable replay](plugin-panel-durable-replay.md).

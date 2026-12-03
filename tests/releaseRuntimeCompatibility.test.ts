@@ -30,7 +30,7 @@ function workflowStep(job: string, stepName: string): string {
 
 describe("native release Python compatibility", () => {
   it("restricts allocation-failure package diagnostics to approved numeric boolean and cause-class fields", async () => {
-    const { packagedWorkerRpcDiagnostic } = await import(pathToFileURL(resolve("scripts/packaged-worker-health.mjs")).href) as {
+    const { packagedWorkerRpcDiagnostic } = await import(pathToFileURL(resolve("scripts/checks/packaged-worker-health.mjs")).href) as {
       packagedWorkerRpcDiagnostic(error: unknown): unknown;
     };
     const diagnostic = packagedWorkerRpcDiagnostic({ code: -32010, message: "OWNED_PRIVATE_MESSAGE",
@@ -44,8 +44,8 @@ describe("native release Python compatibility", () => {
     expect(JSON.stringify(diagnostic)).not.toContain("OWNED_PRIVATE");
     expect(packagedWorkerRpcDiagnostic({ code: "private", data: { causeClass: "OWNED_PRIVATE_CLASS", status: { ramReserveBytes: "private" } } }))
       .toEqual({ code: null, causeClass: "unclassified", status: {} });
-    expect(read("scripts/smoke-engine.mjs")).toContain("packagedWorkerRpcDiagnostic(message.error)");
-    expect(read("scripts/smoke-engine.mjs")).not.toContain("${message.error.message}");
+    expect(read("scripts/checks/smoke-engine.mjs")).toContain("packagedWorkerRpcDiagnostic(message.error)");
+    expect(read("scripts/checks/smoke-engine.mjs")).not.toContain("${message.error.message}");
   });
 
   it("pins source checks and package tooling to the shipped Node24 SQLite behavior", () => {
@@ -63,7 +63,7 @@ describe("native release Python compatibility", () => {
     const scheme = read("mobile/ios/OmniCompanion.xcodeproj/xcshareddata/xcschemes/OmniCompanion.xcscheme");
     expect(scheme).toMatch(/<TestAction[^>]*shouldUseLaunchSchemeArgsEnv="YES"/);
     expect(scheme).toContain('<EnvironmentVariable key="OMNI_GATEWAY_ENDPOINT" value="$(OMNI_GATEWAY_ENDPOINT)" isEnabled="YES"/>');
-    expect(read("scripts/test-ios.sh")).toContain('"OMNI_GATEWAY_ENDPOINT=${OMNI_GATEWAY_ENDPOINT:-}"');
+    expect(read("scripts/checks/test-ios.sh")).toContain('"OMNI_GATEWAY_ENDPOINT=${OMNI_GATEWAY_ENDPOINT:-}"');
     for (const name of ["ios", "release"]) {
       expect(read(`.github/workflows/${name}.yml`)).toContain("OMNI_GATEWAY_ENDPOINT: http://127.0.0.1:41838");
     }

@@ -1,6 +1,4 @@
-# Weighted native connections: implementation and evidence
-
-Updated 2026-10-02. This note covers the native projection changes in this lane. It does not mark the complete v2 plan, sparse-router extension, large-model performance, or learned capability as complete.
+# Weighted native connections
 
 ## Representation and computation
 
@@ -17,7 +15,7 @@ Forward and input-gradient paths consume the same state for linear, embedding, c
 
 The native projection objects expose no floating `nn.Parameter` weight array or Adam moments. Activations, transient derivatives and existing scalar controls retain their appropriate arithmetic types.
 
-Linear/convolution forward and input gradients now call the direct packed CPU/Metal kernels supplied by the root lane. They decode signs and strengths inside the kernel, without constructing expanded weight rows. Unsupported accelerator calls transfer admitted, bounded raw-packed CPU tiles. Repeated contacts add bounded activation-vector contributions; embedding processes only touched rows. The obsolete decoded-weight matrix fallback helpers were removed.
+Linear/convolution forward and input gradients use direct packed CPU/Metal kernels. They decode signs and strengths inside the kernel, without constructing expanded weight rows. Unsupported accelerator calls transfer admitted, bounded raw-packed CPU tiles. Repeated contacts add bounded activation-vector contributions; embedding processes only touched rows.
 
 ## APIs and persistence
 
@@ -56,7 +54,7 @@ Ordinary matrix/conv state shape is `[shape[0], product(shape[1:])]`; a bias vec
 
 Repeated contacts use a companion file of strictly ordered 26-byte records: little-endian `uint64 row`, `uint64 column`, `uint64 ordinal`, `uint8 packedSign`, `uint8 connectionState`. Export streams a `ParallelConnectionSource` and does not collect all contacts into a Python list. Checks cover hashes, lengths, geometry, sign/padding codes, ordered unique identities, and unexpected or reused shards. Selective verification still verifies unretained connection and contact shards. Connection export detects concurrent state mutation. Retained connection state is returned from the verified stream instead of rereading unverified bytes.
 
-`VerifiedTernaryBundle` now returns `connection_states` and `parallel_connections` alongside sign tensors and the manifest. Root integration owns `.omni` installation, desktop validation, whole-brain accounting, and lineage/export decisions.
+`VerifiedTernaryBundle` returns `connection_states` and `parallel_connections` alongside sign tensors and the manifest.
 
 ## Mutation, distributed state, and resources
 
@@ -79,40 +77,14 @@ Raw storage and runtime cost are distinct:
 
 The 8 KiB estimate is an admission allowance, not a measured constant. `parallelConnectionRegistryStorage` reports `packed-record-pages`; `parallelConnectionBackingAllocationIncluded` is false. Stats report allocated page capacity, so a partly filled page is not mislabeled as only its active slots' bit cost.
 
-## Verification completed in the first correctness pass
+## Verification limits
 
-One final affected run passed **84 tests** in 3.647 seconds:
+Small native-component tests cover exact forward and gradient results,
+strength learning, state migration and round trips, paged contact identity,
+resource rollback and two-rank collective synchronization. A small Metal
+functional check exercised a weighted projection with a CPU/pager-backed contact
+pool; it was not a throughput benchmark or training qualification.
 
-```sh
-PYTHONPATH=engine .venv/bin/python -m unittest \
-  tests.engine.test_weighted_native_connections \
-  tests.engine.test_packed_adaptive_linear \
-  tests.engine.test_packed_adaptive_embedding \
-  tests.engine.test_packed_adaptive_conv \
-  tests.engine.test_ternary_packing \
-  tests.engine.test_native_core_paging \
-  tests.engine.test_packed_collective \
-  tests.engine.test_parameter_diagnostics \
-  tests.engine.test_packed_mutation_snapshot -q
-```
-
-Coverage includes exact forward gains/input gradients; all convolution dimensions and both directions; a tiny loss-backward fixture decreasing loss from 4 to 1 to 0 through learned strength bytes; unit migration; saved-state and inference companion round trips; corruption rejection; canonical seeded replay; contact birth admission; RAM/disk/journal rollback; aborted small-head transactions; and actual two-rank Gloo synchronization with exact rollback. The Gloo fixture used loopback after a hostname-resolution warning.
-
-A separate real MPS check on this host produced output `[[1.0]]` and input gradient `[[4.0, -3.0]]` for a weighted/repeated two-input projection and reported an empty learned-parameter list. It is a small functional check, not a speed benchmark or broad MPS training qualification.
-
-`git diff --check` passed after these changes. No saved user brain or full corpus was built or trained; the tests instantiate only tiny temporary native components.
-
-## Pooled-storage and direct-kernel follow-through
-
-The additional small fixtures verify more than 1024 contacts crossing a page boundary, bounded saved-state loading into cold pages, stable IDs across deletion/reload, deep-copy isolation, streamed export, exact transfer into a wider region, rewiring-sensitive checksums, and forward/backward with weight-unpacking and Torch matmul patched to fail. A two-rank fixture crosses the 128-record collective transfer boundary and verifies rollback.
-
-The final affected command passed **96 tests in 5.290 seconds**, spanning the original nine files plus `test_pooled_parallel_connections`, `test_weighted_brain_accounting` and `test_packed_integer_kernel`. This overlaps and supersedes the earlier 84-test pass; the totals must not be added together. One subsequently added nonalphabetical-page-order checksum/reload test passed separately in 0.037 seconds. Python compilation and `git diff --check` also passed.
-
-On this Mac, the integrated model path using real Metal returned `[[1.0]]` with gradient `[[4.0, -3.0]]`, while the contact pool remained CPU/pager-backed. This does not establish large-model throughput.
-
-## Still required by the wider v2 plan
-
-1. **Large-scale performance measurements.** Pooled storage and direct CPU/Metal routing are implemented. Full-size peak memory, sustained paging, million-contact update rate and multi-device transfer throughput still require measured qualification. No such benchmark is implied by the short fixtures.
-2. **Other hardware backends and release packaging.** The root kernel lane owns CUDA/other acceleration and bundling the native libraries. Unsupported accelerator fallback remains direct packed CPU computation; it does not reinstate decoded weights.
-3. **Weighted sparse-router integration.** That separate lane owns sparse STDP state and its evidence. This lane supplied strength-byte export and sparse zero-birth diagnostics, but its projection tests do not certify the whole router.
-4. **Whole-brain and product evidence.** The root lane owns full accounting, resource estimates, desktop import/export, merge preservation, viewer integration, and broader audits. Full trained quality/retention remains outside these component checks.
+Full-size memory, sustained paging, million-contact updates, multi-device
+transfer, other accelerator and package targets, sparse-router behavior, and
+whole-brain learned quality and retention require separate verification.

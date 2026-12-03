@@ -24,21 +24,21 @@ During a reply, queue a follow-up. You can remove queued messages or send the ne
 
 **Stop** sends a request to Studio. Wait for its result before assuming the work stopped. If the connection drops, inspect the conversation and Studio's status before resending a message.
 
-Use **Resume saved reply** to continue an exact detached turn on the host without sending the original message again. The same button on phone and browser also continues the next inherited text reply when the brain is loaded and any retained files have been approved in Studio. A reply that was paused again can resume when its checkpoint has no prior tool or media activity and needs no reconnection. For multiple inherited replies, use **Resume saved reply** again after each finishes. The queue runs in its saved order; it does not skip a reply that needs Studio review. The brain picker shows the saved architecture and, for a Mini, its verified BPW presets.
+Use **Resume saved reply** to continue an exact detached or inherited turn on the host without sending the original message again. Phone and browser show the saved input, retained files, and prior tool or media receipts for review. Confirm each complete disclosure page on the paired device. The host rechecks the checkpoint, permissions and source before continuing; it does not replay completed tools. For multiple inherited replies, use **Resume saved reply** again after each finishes. The queue keeps its saved order. The brain picker shows the saved architecture and, for a Mini, its BPW presets.
 
-If the next eligible inherited text reply is waiting to use up to four retained files, **Resume saved reply** offers to ask Studio for review. Only Studio displays the exact file identities and can approve their use by that reply. Approval does not start the reply, restore parent permissions, or grant access to original paths. After Studio approves, choose **Resume saved reply** again. Declining leaves the reply paused.
+Retained-file review is paged without a four-file limit. It shows the exact saved file identities and their permissions. Approval does not start the reply, restore parent permissions, or grant access to original paths. After approval, choose **Resume saved reply** again. Declining leaves the reply paused.
 
-If a paused-again inherited text reply has exactly one eligible previously disconnected HTTPS MCP app, the same control can ask Studio to review the reconnection. Studio shows the exact configured app and address. Approval restores only that app's connection; it does not sign in, run a tool, replay a subscription, or resume the reply. Choose **Resume saved reply** again to check the checkpoint. Other reconnects, including OAuth sign-in and resource subscriptions, still need Studio.
+If saved work needs configured MCP connections, review and reconnect each exact app on the companion. Existing HTTP, OAuth and local stdio configurations retain their host-side credentials and source checks. Complete a fresh provider sign-in separately when requested, then review the reconnection again. Reconnecting does not run a tool, replay historical subscriptions or resume the reply. Choose **Resume saved reply** again to check the next requirement.
 
 During a reply you started or resumed on this device, expand **Best Work** to see branch drafts. Select one branch or **All branches**, type a direction in the message field, and choose **Steer with draft**. **Queue** still sends a follow-up only after the current turn ends.
 
 Outside Best Work, use **Steer reply with draft** to redirect an open reply you started on this device. If that reply has already finished or Studio cannot hand it off, the draft is not sent as a new turn.
 
-When **Review tool** is available, it shows the exact request that this companion can **Approve once** or **Decline**, even if the reply finishes before the review expires. Studio checks that the pairing and the exact approval are still current before the action runs. If they change, review the request again. For an already-enabled plugin delegating to the offline calculator or unit converter, the review shows the plugin version, the exact delegated arguments, and both permissions. An approval does not enable plugins or change future permissions. Other delegated plugin actions and actions that need separate consent, such as administrator access, are still reviewed in Studio.
+When **Review tool** is available, it shows the complete exact request that this companion can **Approve once** or **Decline**, even if the reply finishes before the review expires. Studio checks the pairing, current permissions, proposed action, delegated invocation and one-use approval before dispatch. Plugin and sensitive tool requests use the same full disclosure rather than a calculator-only subset. An approval does not enable plugins or change future permissions. Operating-system prompts remain owned by the host OS.
 
 Companions can also review a read from an already-linked Obsidian vault or an Adobe Creative Cloud library or element lookup. The review shows the exact read and both required permissions. This adds no access to other files, credentials, account linking, or connector writes.
 
-Open **Questions** to answer ordinary task choices saved for the selected brain. Your answer is saved to the same brain on the host. Sensitive confirmations still open in Studio.
+Open **Questions** to answer task choices and explicit confirmations saved for the selected brain. Sensitive confirmations require a deliberate response to the exact current request; timeout preferences cannot approve them. Your answer is saved to the same brain on the host.
 
 **Brain controls** shows the current host state and lets you explicitly Load or Unload a ready brain, review RAM and context, create and restore Recovery Points, and export a backup. Studio validates resource changes against the selected brain. **Brain Map** shows saved regions and bridges. **Inspect saved modules** lists compatible committed modules. Open a connection module to read stored contacts, including sign, strength and resistance when the format supplies them. These views neither load a brain nor show live activity.
 
@@ -48,10 +48,11 @@ Use **Storage budget** in the same controls to choose Auto or enter an exact
 Manual amount in GB. Where offered, **Use existing spill storage** enables or
 disables spilling without revoking drive permissions. Disabling spill also
 turns off **Auto-increase storage**. This is a separate confirmed save: Studio refuses a change that
-would resize RAM or context. With the brain unloaded, **Request spill drives
-on Studio** asks for local approval. Choose the new folders in Studio's
-picker. They are added to the existing drive selection without sending folder
-paths to the companion or turning spill on.
+would resize RAM or context. With the brain unloaded, browse folders on the
+host from the companion, select one or more, and confirm their exact paths.
+The host rechecks each folder's identity, native grant and current RCC
+configuration. Approved folders are added without turning spill on or granting
+ordinary tools access to their contents.
 
 In **Accelerators**, review the host's devices and the brain's allocations. For a merged Mini, **Mini regional projections** lets you review the fixed device selection and original region assignments together. Unassigned regions stay on CPU while the restriction is enabled. Each selected device needs a region, and groups of two or more use dedicated NVIDIA GPUs. To remove the restriction, keep at most one selected device. Finish held work and unload the brain before saving. Studio still checks capacity, device availability, and acceleration eligibility; RAM and spill limits are unchanged.
 
@@ -85,29 +86,31 @@ On compatible routers, turn on **Observe contact transmissions** before starting
 
 Open **Brain settings** under **Brain controls** (then **More** on Android), or in the browser companion, to review Active mode, Best Work, the extra Best Work candidate count, and Auto-load. Chat learning stays enabled for saved brains. Confirm one change at a time; if Studio settings changed since your review, refresh before trying again. Changing Auto-load saves the preference without loading a brain now.
 
-Open **Plugins and tool permissions** to review the selected brain's grants and installed plugins. You can request a tool permission, installed plugin version, or plugin access change. Studio shows the exact change on its own screen and does not apply it until approved there.
+Open **Plugins and tool permissions** to review the selected brain's grants and installed plugins. Tool permissions, installed plugin versions and plugin access changes are reviewed on the paired device. Confirm every page of the exact change before the host can apply it. An expired pairing or changed source invalidates the review.
 
 Use **Edit Studio appearance and workspace** in the same panel to change the Studio installation’s color mode, palette, visual style, workspace layout, in-app notifications, or composer button during replies. The companion interface, saved profiles and plugin theme selection are unchanged. **Edit ordinary question timeout** requests a separate change for the selected brain. It can affect eligible pending questions, but cannot answer an explicit confirmation or change a tool approval.
 
 For a main brain, the same panel shows its saved **Agent family** settings.
 You can turn agent forking on or off, set the simultaneous fork limit, or
 change whether agents can override the inherited Best Work preference. Approve
-the exact change in Studio. Saving does not start a task or bypass resource
+the exact change on the companion. Saving does not start a task or bypass resource
 limits; excess native forks can pause without losing their work.
 
-The **Acceleration** control in the same panel shows and changes the host's master switch. The change applies to the entire Studio installation, not just the selected brain. Studio must approve it, and it does not change model weights, tools, or permissions.
+The **Acceleration** control in the same panel shows and changes the host's master switch. Review the installation-wide change on the paired device. It does not change model weights, tools, or permissions.
 
-On a paired browser, iPhone, or Android device, use **Draft a plugin** or open an installed manual plugin and choose **Draft a new version**. Edit the starter or paste a complete small [Omni plugin package](plugins.md). A version draft uses the selected package ID and needs a new version number; the companion never retrieves its installed source. Press **Request save in Studio** and review the full source in the local Studio window. Approval saves a new package disabled or a new version inactive. It does not run code or change any grants. Use Studio's local maker for larger packages, compiled parsers, and trusted application or native backend modules. Keep credentials out of package source.
+On a paired browser, iPhone, or Android device, use **Draft a plugin** or open an installed manual plugin and choose **Draft a new version**. Edit, paste, import or export the complete [Omni plugin package](plugins.md), including its installed source. A version draft retains the package ID and needs a new version number. Review every source page on the companion. Approval saves a new package disabled or a new version inactive; it does not run code or change grants. Larger packages use metadata RAM admission rather than a separate small-draft limit. Keep credentials out of package source.
 
-Under **Model provider keys**, you can save, replace, or request removal of a key for a supported fixed-endpoint provider. Studio must approve the app-wide change; the companion never receives an existing key. Removing a key from Studio does not revoke it at the provider. These changes do not enable a model or call the provider. Custom endpoint credentials, custom OAuth and CLI sign-in, and filesystem roots still use Studio's local controls.
+Under **Model provider keys**, save, replace or remove a key for a supported provider, including endpoint-scoped keys. The companion never receives an existing key. Removing a stored key does not revoke it at the provider. These reviewed app-wide changes neither enable a model nor call it.
 
-Under **Model connections**, paired clients can request app-wide changes to Assistant and Reviewer models, including local server and CLI presets, model IDs, and output limits. Save a new provider or custom HTTPS endpoint disabled first, then request a separate enable change. Set private server addresses, executable paths, sign-in, and local RAM reservations in Studio. These details are not sent to a companion. Studio reviews each save; context sharing and brain permissions stay unchanged, and saving neither runs a CLI nor calls a provider.
+Under **Model connections**, configure Assistant and Reviewer models, including local servers, CLI presets, model paths, executable paths, local RAM reservations and context sharing. Save a new provider or endpoint disabled first, then review enabling it separately. Saving a connection neither runs a CLI nor calls the model; existing RCC and permission checks still apply.
 
-If an enabled Google Workspace service is already installed for the selected brain, **Request Google Workspace sign-in in Studio** asks Studio to open the shared account sign-in. After approving on Studio, finish sign-in in Studio’s browser. The companion never receives the sign-in link, credentials, or authorization code. Signing in can replace the shared account for Gmail, Drive, Docs, Sheets, Slides and Calendar; it does not enable a service or grant a tool permission. Ending that companion pairing cancels an unfinished sign-in.
+Use the provider sign-in controls for Google Workspace or installed Codex and Claude CLIs. Open the provider-owned link on your device, enter a device code where offered, or paste the requested callback/code into the same sign-in panel. Credentials remain owned by the host/provider. Google Workspace uses one shared account for Gmail, Drive, Docs, Sheets, Slides and Calendar. Signing in changes no tool permissions or enabled services. Cancel or end the pairing to stop an unfinished sign-in.
 
-Under **MCP connection names**, choose a configured connection and enter a new plain-text display name. Studio shows the current name, new name, and whether the label applies to this brain or to the whole installation. Approving a rename does not reconnect, change credentials, or grant access. Connection addresses and executable paths stay in Studio. If the MCP settings changed while you were editing, refresh before requesting the rename again.
+Under **MCP connection names**, choose a configured connection and enter a new plain-text display name. Review its old and new names and whether the label applies to this brain or the installation. A rename does not reconnect, change credentials or grant access. Refresh if its settings changed while editing.
 
-An eligible disconnected HTTPS MCP app can also offer **Reconnect in Studio**. Studio shows the exact configured endpoint and reconnects that existing app for this brain after approval. It does not discover or run tools, replay subscriptions, or sign you in. Connections requiring OAuth or a local executable still use Studio’s connection controls.
+A disconnected configured MCP app can offer reconnection and, for HTTP OAuth, provider sign-in on the companion. Review its complete current connection source before reconnecting. A fresh sign-in and a connection handshake are separate explicit actions; neither replays saved tools or subscriptions.
+
+**Advanced settings** lists the same registered host operations and input schemas as Studio. Inspect a read-only operation directly, or edit its JSON arguments and review a change page by page. This includes native backend and trusted application-module settings. Results remain fully expandable and copyable; this is not arbitrary IPC or a permission bypass.
 
 Open **Generated media** in the same menu on a phone to browse saved images, audio, and videos for the selected brain. Choose a file explicitly to verify and download it, then open it in a supported viewer or save a copy. Refresh the list if the file's playback access expires. Use Studio for files over 1 GiB.
 
@@ -204,15 +207,9 @@ from the pending attachments before sending.
 
 For skills with supporting references or scripts, upload the complete ZIP or `.skill` bundle. Scripts are read as learning material; uploading them does not run them.
 
-## Actions to complete in Studio
+## Host and device boundaries
 
-Use the desktop workspace to:
-
-- Handle sensitive approvals or confirmations that are not available on the phone.
-- Resume inherited work that needs prior tool or live-media review, an unsupported reconnection, or a file review with more than four retained files. Advanced device, connection, and permission settings are also available in Studio.
-- Use Studio's additional Brain Map inspection controls.
-
-The companion shows status when work needs attention in Studio.
+The host still runs the brain and owns its files, credentials and operating-system permissions. Companion confirmations do not bypass an OS security prompt or install a missing vendor runtime. **Brain Map** provides full catalog, cortex and substrate controls, source-specific filters, cursor paging and complete saved-record details; these inspect the same saved sources rather than inventing live activity.
 
 ## Disconnect or revoke access
 

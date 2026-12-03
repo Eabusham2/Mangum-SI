@@ -419,7 +419,12 @@ private struct Composer: View {
         VStack(spacing: 8) {
             if let review = model.resumeStudioReview {
                 VStack(alignment: .leading, spacing: 4) {
-                    if let count = review.fileCount {
+                    if let disclosure = review.disclosure {
+                        Text("Exact saved-reply review · page \(review.page)/\(review.pageCount)").font(.headline)
+                        ScrollView { Text(verbatim: disclosure).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
+                            .frame(maxHeight: 360)
+                        Text("No prior actions are replayed and no tool permissions are expanded. The reply remains paused.").font(.footnote)
+                    } else if let count = review.fileCount {
                         Text("This saved reply needs Studio to review \(count) retained \(count == 1 ? "file" : "files"). Asking won't start the reply.")
                             .font(.footnote)
                     } else {
@@ -427,7 +432,7 @@ private struct Composer: View {
                             .font(.footnote)
                     }
                     HStack {
-                        Button("Ask Studio to review") { model.requestResumeStudioReview(review) }
+                        Button(review.page < review.pageCount ? "Confirm page" : review.isConnection ? "Reconnect exact configured app" : "Approve exact review") { model.requestResumeStudioReview(review) }
                             .disabled(model.isChatting || model.isLearning || model.isCheckingResume)
                         Button("Not now", action: model.dismissResumeStudioReview)
                     }.buttonStyle(.bordered)
@@ -941,6 +946,21 @@ private struct MobileBrainMapView: View {
     @State private var savedViewport = MobileBrainMapViewport()
     @State private var liveViewport = MobileBrainMapViewport()
     @State private var expandedGraph: ExpandedGraph?
+    @State private var inspectionSource = "catalog"
+    @State private var inspectionFacet = "all"
+    @State private var inspectionFilters: [String: String] = [:]
+    private var inspectionFacets: [String] {
+        switch inspectionSource {
+        case "cortex": ["modules", "rows", "elements", "links", "boundaries"]
+        case "substrate": ["neurons", "assemblies", "synapses", "overview"]
+        default: ["all", "overview", "members", "owner"]
+        }
+    }
+    private var inspectionKeys: [String] {
+        ["regionId"] + (inspectionSource == "catalog" ? ["ownerId"] : inspectionSource == "cortex"
+            ? ["search", "group", "moduleId", "row", "offset"]
+            : ["search", "region", "connectedTo", "membersOf", "sourceRegion", "targetRegion", "activationBand", "zoom"])
+    }
 
     private enum ExpandedGraph { case saved, live }
 
@@ -1116,6 +1136,26 @@ private struct MobileBrainMapView: View {
                     .disabled(model.isCheckingMap)
                 Button("Read combined Brain Map") { model.readBrainMap(regionID: nil, view: "combined") }
                     .disabled(model.isCheckingMap)
+                DisclosureGroup("Complete saved-source inspector") {
+                    Picker("Source", selection: $inspectionSource) {
+                        ForEach(["catalog", "cortex", "substrate"], id: \.self) { Text($0).tag($0) }
+                    }.onChange(of: inspectionSource) { _ in inspectionFacet = inspectionFacets[0] }
+                    Picker("Facet", selection: $inspectionFacet) {
+                        ForEach(inspectionFacets, id: \.self) { Text($0).tag($0) }
+                    }
+                    ForEach(inspectionKeys, id: \.self) { key in
+                        TextField(key, text: Binding(get: { inspectionFilters[key] ?? "" }, set: { inspectionFilters[key] = $0 }))
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    Text("Exact source filters: activationBand quiet/medium/high; zoom 0–1. Catalog region and substrate region are distinct. All source records and details are cursor-paged.").font(.caption)
+                    Button("Inspect exact stored source") {
+                        var filters = inspectionFilters.filter { !$0.value.isEmpty && inspectionKeys.contains($0.key) }
+                        filters["entity"] = inspectionSource; filters["facet"] = inspectionFacet
+                        if let data = try? JSONSerialization.data(withJSONObject: filters, options: [.sortedKeys]), let subject = String(data: data, encoding: .utf8) {
+                            model.readBrainMap(regionID: nil, view: "inspect", subjectID: subject)
+                        }
+                    }.disabled(model.isCheckingMap)
+                }
                 ForEach(page.records) { record in
                     savedMapRecord(record, page: page, scope: scope)
                 }
@@ -1178,7 +1218,11 @@ private struct MobileBrainMapView: View {
 
     @ViewBuilder
     private func savedMapRecord(_ record: MobileBrainMapPage.Record, page: MobileBrainMapPage, scope: String?) -> some View {
-        if record.kind == "region" && record.id != page.regionId {
+        if record.kind == "detail" {
+            DisclosureGroup(record.label) {
+                Text(verbatim: record.detail).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+            }
+        } else if record.kind == "region" && record.id != page.regionId {
             Button { model.readBrainMap(regionID: record.id, view: "owners") } label: {
                 Label(record.label, systemImage: "square.stack.3d.up")
             }.disabled(model.isCheckingMap)
@@ -1944,6 +1988,11 @@ private struct MobileSpillDriveRequestButton: View {
     let brainID: String
     let reviewID: UUID
     @State private var pending: Review?
+    @State private var folderPage: MobileHostFolderPage?
+    @State private var selectedFolders: [String: MobileHostFolderReview] = [:]
+    @State private var hostPath = ""
+    @State private var browsing = false
+    @State private var folderError: String?
 
     private struct Review: Identifiable {
         let id: UUID
@@ -1956,31 +2005,74 @@ private struct MobileSpillDriveRequestButton: View {
     }
 
     var body: some View {
-        Button("Request spill drives on Studio") { pending = Review(id: reviewID, brainName: model.selectedBrainName) }
+        Button("Add host spill folders") {
+            selectedFolders = [:]; folderPage = nil; hostPath = ""; folderError = nil
+            pending = Review(id: reviewID, brainName: model.selectedBrainName)
+        }
             .disabled(!canRequest)
             .onChange(of: reviewID) { _ in pending = nil }
             .sheet(item: $pending) { review in
                 NavigationStack {
                     Form {
                         Text(verbatim: review.brainName)
-                        Text("Unload this brain before sending the request.")
-                        Text("Approve this request locally in Studio, then select folders there. The companion does not send or receive folder paths.")
-                        Text("No drives are added if you decline. This request doesn’t turn on spill or change RAM and context settings.")
+                        Text("Choose folders on the Studio host while this brain is unloaded. This does not enable spill or change RAM and context.")
+                        Section("Host folder") {
+                            TextField("Absolute host path", text: $hostPath).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            Button("Browse") { Task { await browse(hostPath) } }.disabled(browsing)
+                            if let page = folderPage {
+                                Text(verbatim: page.path).font(.footnote).textSelection(.enabled)
+                                if let parent = page.parent { Button("Parent folder") { Task { await browse(parent) } } }
+                                ForEach(page.entries) { entry in
+                                    Button(entry.name) { Task { await browse(entry.path) } }
+                                }
+                                if let offset = page.nextOffset { Button("More folders") { Task { await browse(page.path, offset: offset) } } }
+                                Button("Select this folder") {
+                                    selectedFolders[page.path] = MobileHostFolderReview(reviewID: page.review.id,
+                                        pathSha256: page.review.pathSha256, path: page.path)
+                                }.disabled(browsing)
+                            }
+                            if browsing { ProgressView() }
+                            if let folderError { Text(verbatim: folderError).foregroundStyle(.red) }
+                        }
+                        if !selectedFolders.isEmpty {
+                            Section("Selected folders") {
+                                ForEach(selectedFolders.keys.sorted(), id: \.self) { path in
+                                    HStack {
+                                        Text(verbatim: path).font(.footnote).textSelection(.enabled)
+                                        Spacer()
+                                        Button("Remove", role: .destructive) { selectedFolders.removeValue(forKey: path) }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    .navigationTitle("Request spill drives")
+                    .navigationTitle("Add spill folders")
                     .navigationBarTitleDisplayMode(.inline)
+                    .task { await browse(nil) }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Cancel") { pending = nil } }
                         ToolbarItem(placement: .confirmationAction) {
-                            Button("Send request") {
+                            Button("Authorize") {
                                 guard canRequest else { return }
                                 pending = nil
-                                model.refreshResources(brainID: brainID, reviewedID: review.id, requestSpillDrives: true)
-                            }.disabled(!canRequest)
+                                model.refreshResources(brainID: brainID, reviewedID: review.id, requestSpillDrives: true,
+                                    spillDirectories: selectedFolders.values.sorted { $0.path < $1.path })
+                            }.disabled(!canRequest || selectedFolders.isEmpty || browsing)
                         }
                     }
                 }
             }
+    }
+
+    @MainActor private func browse(_ path: String?, offset: Int? = nil) async {
+        guard canRequest, !browsing, pending?.id == reviewID else { return }
+        browsing = true; folderError = nil
+        defer { browsing = false }
+        do {
+            let page = try await model.hostSpillDirectories(brainID: brainID, reviewedID: reviewID, path: path, offset: offset)
+            guard canRequest, pending?.id == reviewID else { return }
+            folderPage = page; hostPath = page.path
+        } catch { folderError = error.localizedDescription }
     }
 }
 
@@ -2416,7 +2508,7 @@ private struct MobileQuestionForm: View {
                     }
                 }
             }
-            Button("Send answer") {
+            Button(question.explicitResponseRequired == true ? "Confirm choice" : "Send answer") {
                 model.answerQuestion(question, optionIDs: writing ? [] : question.options.map(\.id).filter { selected.contains($0) },
                     text: writing ? trimmed : nil)
             }

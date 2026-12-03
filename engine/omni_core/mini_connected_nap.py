@@ -110,7 +110,7 @@ def _targets(decoder, paths, updates):
             shape = 1, owner.length, False
         else:
             raise ValueError("Connected Mini Nap can capture only actual LittleBit factors or FP16 masters")
-        owners[path] = (*shape, _FAMILY)
+        owners[path] = (*shape, _FAMILY if hasattr(decoder, "regions") else "mini")
         identities.add(id(owner))
         # The joined native owner scope has already authenticated these
         # actual packed/master streams under its original pins.
@@ -122,10 +122,11 @@ def _targets(decoder, paths, updates):
             streams.append((path, role, value))
     if not owners or not streams or len({(path, role) for path, role, _ in streams}) != len(streams):
         raise ValueError("Connected Mini Nap has no complete unaliased native factor cohort")
-    for region in decoder.regions:
-        if not region.decoder.blocks:
+    regional_decoders = tuple(region.decoder for region in decoder.regions) if hasattr(decoder, "regions") else (decoder,)
+    for regional in regional_decoders:
+        if not regional.blocks:
             raise ValueError("Connected Mini Nap needs each original regional FFN stack")
-        for block in region.decoder.blocks:
+        for block in regional.blocks:
             ffn = block.feed_forward
             if type(ffn) is not SwiGLU or any(type(value) is not MiniNativeLinear or id(value.owner) not in identities
                     for value in (ffn.up, ffn.down)):
@@ -140,7 +141,7 @@ def _bounded_objective(brain, loss_fn, stopped):
     """Retire each real objective graph's pager hold before building its next term."""
     source = None
     working = brain.working_attention_pager
-    view = brain.decoder.regions[0].memory_bridge
+    view = brain.decoder.regions[0].memory_bridge if hasattr(brain.decoder, "regions") else brain.memory_bridge
     sentinel = object()
     try:
         while True:

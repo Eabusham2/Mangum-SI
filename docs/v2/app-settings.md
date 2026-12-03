@@ -32,6 +32,14 @@ subagents available. Auto placement keeps the current device instead of
 benchmarking alternatives. Explicit device choices and RCC admission still
 apply, and the app can still display detected devices and existing readings.
 
+With Acceleration on, eligible Standard regional and connected brains and
+Ultra cortical brains can join private Best Work branches on their supported
+backends. RCC determines how many lanes fit; remaining work stays queued.
+The complete branch results, recurrent state and random draws must match the
+ordinary path, and measured joined execution must be faster. Unsupported,
+over-budget or slower combinations keep ordinary scheduling. Parallel branches
+still stop before effects; only the selected continuation can execute tools.
+
 ## Ask a brain to change settings
 
 Enable **Omni interface settings** in that brain’s **Tools & permissions**.

@@ -301,7 +301,7 @@ class NativeSeededSamplerCases(unittest.TestCase):
         transaction.abort()
 
     def test_existing_research_probe_uses_only_fixed_logits_not_target_or_training(self):
-        path = Path(__file__).with_name("benchmark_native_drafting.py")
+        path = Path(__file__).parent / "tools" / "benchmark_native_drafting.py"
         node = next(value for value in ast.parse(path.read_text()).body
             if isinstance(value, ast.FunctionDef) and value.name == "seeded_sampler_probe")
         namespace = dict(torch=torch, sample_native_token=sample_native_token, TargetOnlySeededSampler=D.TargetOnlySeededSampler)

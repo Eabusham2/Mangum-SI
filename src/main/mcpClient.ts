@@ -85,7 +85,7 @@ export interface McpSettingsExpected {
   brainId: string; settingsSha256: string; assertCurrent?(): Promise<void>;
 }
 
-interface CompanionSavedMcpReview { revision: string; label: string; endpoint: string; }
+interface CompanionSavedMcpReview { revision: string; label: string; endpoint: string; disclosure?: string; }
 interface CompanionSavedMcpGuard { signal: AbortSignal; assertCurrent(): Promise<void>; }
 
 interface JsonRpcResponse {
@@ -1143,20 +1143,24 @@ export class McpClientService {
     return this.serialize(async () => this.settingsProjection(brainId));
   }
 
-  /** Metadata only: never attach a brain, discover a tool, or reveal connection settings. */
-  inspectCompanionConnectionNames(brainId: string) {
+  /** Metadata only: never attach a brain, connect/discover a tool, refresh an
+   * account, or reveal credential values. OAuth revisions identify sources. */
+  async inspectCompanionConnectionNames(brainId: string) {
     safeId(brainId, "brain id");
-    return { revision: this.document.settingsRevision ?? 0,
-      servers: this.document.servers.filter(server =>
+    const revision = this.document.settingsRevision ?? 0;
+    const servers = await Promise.all(this.document.servers.filter(server =>
         (!server.onlyBrainId || server.onlyBrainId === brainId) && isCompanionMcpLabel(server.label))
-        .map(server => {
+        .map(async server => {
           const runtime = this.runtimes.get(runtimeKey(brainId, server.id));
           const source = this.companionMcpReconnectionSource(brainId, server, runtime);
+          const oauth = await this.inspectCompanionMcpOAuth(brainId, server.id).catch(() => undefined);
           return { id: server.id, label: server.label, scope: server.onlyBrainId ? "instance" as const : "all" as const,
             connected: runtime?.initialized === true && !runtime.controller.signal.aborted,
-            canRequestReconnect: !!source && this.disconnectedCompanionRuntime(source.runtime) };
-        })
-        .sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id)) };
+            canRequestReconnect: !!source && this.disconnectedCompanionRuntime(source.runtime),
+            canRequestSignIn: !!oauth, ...(oauth ? { oauthRevision: oauth.revision } : {}) };
+        }));
+    if ((this.document.settingsRevision ?? 0) !== revision) throw new Error("The configured connection source changed during inspection.");
+    return { revision, servers: servers.sort((left, right) => left.label.localeCompare(right.label) || left.id.localeCompare(right.id)) };
   }
 
   async renameCompanionConnection(brainId: string, serverId: string, label: string, revision: number,
@@ -1166,7 +1170,7 @@ export class McpClientService {
       if ((this.document.settingsRevision ?? 0) !== revision) throw new Error("The reviewed MCP connection settings changed.");
     };
     await guard();
-    const target = this.inspectCompanionConnectionNames(brainId).servers.find(server => server.id === serverId);
+    const target = (await this.inspectCompanionConnectionNames(brainId)).servers.find(server => server.id === serverId);
     if (!target || !isCompanionMcpLabel(label) || label === target.label) throw new Error("The reviewed MCP display name is unavailable.");
     await this.rename(brainId, serverId, label, { brainId,
       settingsSha256: this.settingsProjection(brainId).expectedSettingsSha256, assertCurrent: guard });
@@ -1512,12 +1516,22 @@ export class McpClientService {
 
   private companionMcpReconnectionSource(brainId: string, server: McpRegistryServer,
     runtime = this.runtimes.get(runtimeKey(brainId, server.id))) {
-    if (!runtime || server.googleWorkspace || runtime.config.transport !== "http" ||
-        !runtime.config.url || runtime.config.url.length > 512 || !mcpAccess(this.document, brainId, server).effectiveEnabled ||
+    if (!runtime || !mcpAccess(this.document, brainId, server).effectiveEnabled ||
         runtime.credentialsUpdating || runtime.controller.signal.aborted) return;
-    const endpoint = new URL(runtime.config.url);
-    if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash) return;
-    return { runtime, server, endpoint: runtime.config.url, controller: runtime.controller };
+    let endpoint: string;
+    if (runtime.config.transport === "stdio") {
+      if (!runtime.config.command) return;
+      endpoint = runtime.config.command;
+    } else {
+      if (!runtime.config.url) return;
+      const url = new URL(runtime.config.url);
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash) return;
+      // Query values can contain stored credentials. Their exact configuration
+      // remains bound by the source hash, never copied to a companion display.
+      for (const key of [...url.searchParams.keys()]) url.searchParams.set(key, "[stored value]");
+      endpoint = url.href;
+    }
+    return { runtime, server, endpoint, controller: runtime.controller };
   }
 
   private savedMcpConnectionSource(brainId: string, serverId: string) {
@@ -1528,27 +1542,86 @@ export class McpClientService {
   }
 
   private disconnectedCompanionRuntime(runtime: McpRuntime): boolean {
-    return !runtime.initialized && !runtime.initialization && !runtime.refresh && !runtime.sessionId && !runtime.legacySse;
+    return !runtime.initialized && !runtime.initialization && !runtime.refresh && !runtime.sessionId && !runtime.legacySse && !runtime.stdio;
   }
 
   private async savedMcpConnectionAuthority(brainId: string, serverId: string) {
     const before = this.savedMcpConnectionSource(brainId, serverId);
     if (!before) return;
-    const [credential, oauth] = await Promise.all([
-      this.secrets.revision(before.server.credentialId), this.oauth.authorizationIdentity(serverId)
+    const [credential, environment, oauth] = await Promise.all([
+      this.secrets.revision(before.server.credentialId), this.secrets.revision(mcpEnvironmentKey(serverId)),
+      before.runtime.config.transport === "http" ? this.oauth.authorizationIdentity(this.authKey(serverId)) : undefined
     ]);
     const after = this.savedMcpConnectionSource(brainId, serverId);
-    if (oauth !== undefined || !after || after.runtime !== before.runtime || after.controller !== before.controller ||
+    if (!after || after.runtime !== before.runtime || after.controller !== before.controller ||
         after.settings !== before.settings) return;
-    return { ...after, scope: sha256(JSON.stringify(["omni-companion-mcp-reconnect-v1", brainId, serverId, after.settings, credential ?? null])) };
+    return { ...after, scope: sha256(JSON.stringify(["omni-companion-mcp-reconnect-v2", brainId, serverId, after.settings,
+      credential ?? null, environment ?? null, oauth ?? null])) };
   }
 
-  /** Local-only disclosure; no registration, credential refresh, or network call. */
+  /** Exact configured-source disclosure; no registration, credential refresh, or network call. */
   async inspectCompanionSavedConnection(brainId: string, serverId: string): Promise<CompanionSavedMcpReview | undefined> {
     const source = await this.savedMcpConnectionAuthority(brainId, serverId);
     if (!source || !this.disconnectedCompanionRuntime(source.runtime)) return;
     const connection = this.hostConnection(brainId, serverId);
-    return { revision: sha256(JSON.stringify([source.scope, connection.connectionId])), label: source.server.label, endpoint: source.endpoint };
+    const revision = sha256(JSON.stringify([source.scope, connection.connectionId]));
+    const settings = this.settingsProjection(brainId).servers.find(server => server.id === serverId);
+    return { revision, label: source.server.label, endpoint: source.endpoint,
+      disclosure: JSON.stringify({ format: "omni-paired-saved-connection-review", version: 1, brainId, serverId,
+        revision, label: source.server.label, transport: source.runtime.config.transport, endpoint: source.endpoint,
+        arguments: source.runtime.config.transport === "stdio" ? source.runtime.config.args ?? [] : undefined,
+        environmentKeys: settings?.environmentKeys ?? [], scope: settings?.scope, accessOverride: settings?.accessOverride,
+        toolSchemaSha256: settings?.toolSchemaSha256,
+        authentication: source.runtime.config.transport === "http" ? await this.serverAuthStatus(source.runtime) : undefined,
+        notice: "Reconnect this exact existing configuration only. Stored credentials stay on the host; existing account refresh may run. No tools, resource subscriptions, permissions or saved reply are replayed or started." }, null, 2) };
+  }
+
+  /** Configured HTTP sources only. Google keeps its separately installed shared
+   * consent flow. No client identity, issuer or endpoint comes from the phone. */
+  async inspectCompanionMcpOAuth(brainId: string, serverId: string): Promise<{ revision: string; label: string; endpoint: string } | undefined> {
+    const source = await this.savedMcpConnectionAuthority(brainId, serverId);
+    if (!source || source.server.googleWorkspace || source.runtime.config.transport !== "http") return;
+    return { revision: sha256(JSON.stringify(["omni-companion-mcp-oauth-v1", source.scope,
+      this.hostConnection(brainId, serverId).connectionId])), label: source.server.label, endpoint: source.endpoint };
+  }
+
+  async beginCompanionMcpOAuthRelay(brainId: string, serverId: string, revision: string, guard: {
+    signal: AbortSignal; assertCurrent(): void;
+  }, onAuthorizationUrl: (url: string) => void | Promise<void>): Promise<McpOAuthStatus> {
+    guard.assertCurrent(); guard.signal.throwIfAborted();
+    const source = await this.savedMcpConnectionAuthority(brainId, serverId);
+    if (!source || source.server.googleWorkspace || source.runtime.config.transport !== "http" ||
+        sha256(JSON.stringify(["omni-companion-mcp-oauth-v1", source.scope, this.hostConnection(brainId, serverId).connectionId])) !== revision)
+      throw new Error("The exact configured MCP sign-in source changed. Review it again.");
+    const assertSource = () => {
+      guard.assertCurrent(); guard.signal.throwIfAborted();
+      const current = this.savedMcpConnectionSource(brainId, serverId);
+      if (!current || current.runtime !== source.runtime || current.controller !== source.controller || current.settings !== source.settings)
+        throw new Error("The configured MCP sign-in source changed or was disabled.");
+      this.requireEnabled(source.runtime);
+    };
+    assertSource();
+    // OAuth reuses the host's configured client metadata (or its standard DCR),
+    // and its owned PKCE listener. Account replacement deliberately retires old
+    // sessions; a later reviewed handshake is still a separate user action.
+    return this.oauth.begin(serverId, source.runtime.config.url!, {}, assertSource, guard.signal, onAuthorizationUrl);
+  }
+
+  async companionMcpOAuthRelayStatus(serverId: string, flowId: string): Promise<McpOAuthStatus> {
+    safeId(serverId, "server id");
+    const status = await this.oauth.status(serverId);
+    if (status.flowId !== flowId) throw new Error("This configured MCP sign-in was replaced or cancelled.");
+    return status;
+  }
+
+  completeCompanionMcpOAuthRelay(serverId: string, flowId: string, callbackUrl: string): Promise<McpOAuthStatus> {
+    safeId(serverId, "server id");
+    return this.oauth.completeCompanionRelay(serverId, flowId, callbackUrl);
+  }
+
+  cancelCompanionMcpOAuthRelay(serverId: string, flowId: string): boolean {
+    safeId(serverId, "server id");
+    return this.oauth.cancelCompanionRelay(serverId, flowId);
   }
 
   /** Reuses Studio's standard handshake, never the tool refresh/replay path. */
@@ -1577,7 +1650,11 @@ export class McpClientService {
       return this.hostConnection(brainId, serverId).ready;
     } catch (error) {
       // Retire a partial local handshake without retrying or dispatching another request.
-      if (source.runtime.controller === source.controller && !source.runtime.initialized && source.runtime.sessionId) this.expireHttpSession(source.runtime);
+      if (source.runtime.controller === source.controller && !source.runtime.initialized) {
+        if (source.runtime.sessionId) this.expireHttpSession(source.runtime);
+        source.runtime.stdio?.stop(); source.runtime.stdio = undefined;
+        source.runtime.legacySse?.stop(); source.runtime.legacySse = undefined;
+      }
       throw error;
     }
   }
@@ -1608,14 +1685,42 @@ export class McpClientService {
     handedOff = true;
   }
 
-  private async beginGoogleWorkspace(runtime: McpRuntime, review?: { signal: AbortSignal; assertCurrent(): void }): Promise<McpOAuthStatus> {
+  async beginCompanionGoogleWorkspaceRelay(brainId: string, revision: string, guard: {
+    signal: AbortSignal; assertCurrent(): void;
+  }, onAuthorizationUrl: (url: string) => void | Promise<void>): Promise<McpOAuthStatus> {
+    guard.assertCurrent();
+    const target = this.companionGoogleWorkspaceTarget(brainId);
+    if (!target || target.revision !== revision) throw new Error("The reviewed Google Workspace connection changed.");
+    return this.beginGoogleWorkspace(target.runtime, { signal: guard.signal, assertCurrent: () => {
+      guard.assertCurrent();
+      if (this.companionGoogleWorkspaceTarget(brainId)?.revision !== revision)
+        throw new Error("The reviewed Google Workspace connection changed.");
+    } }, onAuthorizationUrl);
+  }
+
+  async companionGoogleWorkspaceRelayStatus(flowId: string): Promise<McpOAuthStatus> {
+    const status = await this.oauth.status(GOOGLE_WORKSPACE_ACCOUNT);
+    if (status.flowId !== flowId) throw new Error("This Google sign-in was replaced or cancelled.");
+    return status;
+  }
+
+  completeCompanionGoogleWorkspaceRelay(flowId: string, callbackUrl: string): Promise<McpOAuthStatus> {
+    return this.oauth.completeCompanionRelay(GOOGLE_WORKSPACE_ACCOUNT, flowId, callbackUrl);
+  }
+
+  cancelCompanionGoogleWorkspaceRelay(flowId: string): boolean {
+    return this.oauth.cancelCompanionRelay(GOOGLE_WORKSPACE_ACCOUNT, flowId);
+  }
+
+  private async beginGoogleWorkspace(runtime: McpRuntime, review?: { signal: AbortSignal; assertCurrent(): void },
+    relayAuthorizationUrl?: (url: string) => void | Promise<void>): Promise<McpOAuthStatus> {
     const client = this.authOptions.googleWorkspace;
     if (!client) throw new Error("Google Workspace sign-in is not configured for this Omni build.");
     if (this.googleWorkspaceLogin) throw new Error("Google Workspace already has a pending sign-in.");
     this.googleWorkspaceLogin = runtime;
     try {
       return await this.oauth.begin(GOOGLE_WORKSPACE_ACCOUNT, GOOGLE_WORKSPACE_RESOURCE, client,
-        () => { this.requireEnabled(runtime); review?.assertCurrent(); }, review?.signal);
+        () => { this.requireEnabled(runtime); review?.assertCurrent(); }, review?.signal, relayAuthorizationUrl);
     } catch (error) {
       if (this.googleWorkspaceLogin === runtime) this.googleWorkspaceLogin = undefined;
       throw error;
@@ -1789,7 +1894,7 @@ export class McpClientService {
     const id = notification ? undefined : randomUUID();
     this.requireEnabled(runtime);
     if (checkStudioReconnect) { signal?.throwIfAborted(); await checkStudioReconnect(); signal?.throwIfAborted(); }
-    const token = checkStudioReconnect ? await this.secrets.get(this.definition(runtime.config.id).credentialId) : await this.tokenFor(runtime);
+    const token = await this.tokenFor(runtime, signal);
     this.requireEnabled(runtime);
     const body = encodeRpcMessage({ jsonrpc: "2.0", ...(id ? { id } : {}), method, params });
     const sessionId = runtime.sessionId;
@@ -1837,14 +1942,14 @@ export class McpClientService {
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        if (!checkStudioReconnect && method === "initialize" && !sessionId && [400, 404, 405].includes(response.status) &&
+        if (method === "initialize" && !sessionId && [400, 404, 405].includes(response.status) &&
           this.authKey(runtime.config.id) !== GOOGLE_WORKSPACE_ACCOUNT) {
           const legacy: McpLegacySseSession = new McpLegacySseSession({ endpoint, fetcher: this.fetcher,
             maximumBytes: MAX_MCP_MESSAGE_BYTES, signal: runtime.controller.signal,
-            headers: async () => { const current = await this.tokenFor(runtime); return {
+            headers: async () => { if (!runtime.initialized) await checkStudioReconnect?.(); const current = await this.tokenFor(runtime, runtime.initialized ? undefined : signal); return {
               "mcp-protocol-version": runtime.protocolVersion ?? MCP_PROTOCOL_VERSION,
               ...(current ? { authorization: `Bearer ${current}` } : {}) }; },
-            onMessage: message => runtime.legacySse === legacy ? this.serverMessage(runtime, message) : undefined,
+            onMessage: message => runtime.legacySse === legacy && (!checkStudioReconnect || runtime.initialized) ? this.serverMessage(runtime, message) : undefined,
             onClosed: () => {
               if (runtime.legacySse !== legacy) return;
               runtime.legacySse = undefined; runtime.initialized = false;
@@ -2090,21 +2195,23 @@ export class McpClientService {
     if (runtime.config.transport === "http") {
       response = await this.httpRpc(runtime, method, params, false, combinedSignal, context, checkStudioReconnect);
     } else {
+      await checkStudioReconnect?.(); combinedSignal.throwIfAborted();
       if (!runtime.stdio) {
         const session: StdioRpcSession = new StdioRpcSession(runtime.config.command!, runtime.config.args ?? [],
-          (message): void | Promise<void> => runtime.stdio === session ? this.serverMessage(runtime, message) : undefined, () => {
+          (message): void | Promise<void> => runtime.stdio === session && (!checkStudioReconnect || runtime.initialized) ? this.serverMessage(runtime, message) : undefined, () => {
             if (runtime.stdio !== session) return;
             runtime.stdio = undefined;
             runtime.initialized = false;
             runtime.pagination?.clear(); this.loseSubscriptions(runtime);
             runtime.summary = this.summary(runtime.config, false, "The local MCP connection closed.");
           }, async () => {
+            await checkStudioReconnect?.(); combinedSignal.throwIfAborted();
             this.requireEnabled(runtime);
             const encoded = await this.secrets.get(mcpEnvironmentKey(runtime.config.id));
             const environment = mcpEnvironment(encoded ? JSON.parse(encoded) : undefined);
             const expected = [...(this.definition(runtime.config.id).environmentKeys ?? [])].sort();
             if (JSON.stringify(Object.keys(environment).sort()) !== JSON.stringify(expected)) throw new Error("Local MCP environment credentials are missing or inconsistent. Configure them again.");
-            this.requireEnabled(runtime); return environment;
+            await checkStudioReconnect?.(); combinedSignal.throwIfAborted(); this.requireEnabled(runtime); return environment;
           });
         runtime.stdio = session;
       }
@@ -2114,7 +2221,7 @@ export class McpClientService {
       const deadline = new McpRequestDeadline(120_000);
       const requestSignal = AbortSignal.any([combinedSignal, deadline.signal]);
       const finish = this.beginCall(runtime, { id: requestId, method, signal: requestSignal, deadline, ...(context ? { context } : {}) });
-      try { await context?.beforeSend?.(); requestSignal.throwIfAborted(); this.requireEnabled(runtime); response = await stdio.request(method, params, requestSignal, requestId, deadline, !context?.task); }
+      try { await checkStudioReconnect?.(); await context?.beforeSend?.(); requestSignal.throwIfAborted(); this.requireEnabled(runtime); response = await stdio.request(method, params, requestSignal, requestId, deadline, !context?.task); }
       finally { finish(); deadline.close(); }
     }
     if (response?.error) {
@@ -2178,6 +2285,7 @@ export class McpClientService {
     if (runtime.config.transport === "http") {
       await this.httpRpc(runtime, "notifications/initialized", {}, true, signal, undefined, checkStudioReconnect);
     } else {
+      await checkStudioReconnect?.(); signal.throwIfAborted();
       runtime.stdio!.notify("notifications/initialized");
     }
     await checkStudioReconnect?.();
@@ -2333,10 +2441,11 @@ export class McpClientService {
       ...(authentication ? { authentication } : {}) };
   }
 
-  private async tokenFor(runtime: McpRuntime): Promise<string | undefined> {
+  private async tokenFor(runtime: McpRuntime, signal?: AbortSignal): Promise<string | undefined> {
     this.requireEnabled(runtime);
     const id = this.authKey(runtime.config.id);
-    const token = runtime.config.transport === "http" ? await this.oauth.accessToken(id, runtime.config.url!, () => this.requireEnabled(runtime), runtime.controller.signal) : undefined;
+    const token = runtime.config.transport === "http" ? await this.oauth.accessToken(id, runtime.config.url!, () => this.requireEnabled(runtime),
+      AbortSignal.any([runtime.controller.signal, signal ?? new AbortController().signal])) : undefined;
     if (id === GOOGLE_WORKSPACE_ACCOUNT) {
       if (!token) throw new McpAuthenticationRequiredError();
       return token;

@@ -302,6 +302,8 @@ class Harness:
             "perf_counter_ns": lambda: self.clock,
             "connected_standard_routes": lambda decoder: getattr(decoder, "_test_connected_routes", ()),
             "requires_serial_standard_fence": lambda decoder: getattr(decoder, "standard_owner_lane", False),
+            "standard_cohort_eligible": lambda brain: False,
+            "optional_storage_execution": lambda device: device.split(":", 1)[0] in {"npu", "tpu", "lpu", "xpu"},
             "WholePathRecorder": lambda: self.recorder,
             "NeuralStateResourcePause": Pause, "capture_execution_compatibility": lambda _device: {"sha256": digest(self.code)},
             "topology_identity": copy.deepcopy}

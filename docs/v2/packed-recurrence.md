@@ -73,7 +73,7 @@ brain loading, user corpus, training curriculum, commit, CI, or release run.
 Run the opt-in comparison with:
 
 ```sh
-PYTHONPATH=engine .venv/bin/python -m tests.engine.benchmark_packed_float_recurrence
+PYTHONPATH=engine .venv/bin/python -m tests.engine.tools.benchmark_packed_float_recurrence
 ```
 
 The benchmark retains the decoded-tile/`torch.mv` path only as a comparison

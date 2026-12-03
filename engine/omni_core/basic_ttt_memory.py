@@ -7,18 +7,20 @@ the existing observed chat/learning transactions publish the new state.
 from base64 import b64decode, b64encode
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import torch
 from torch.nn import functional as F
+
+from . import basic_weight_protection as ewc
 
 
 FIELD = "basic_ttt_memory"
 OWNER = "_basic_ttt_memory"
 WIDTH, INNER, ALPHABET, HISTORY, CHUNK = 32, 24, 256, 32, 64
 SHAPES = ((ALPHABET, WIDTH), (INNER, WIDTH), (ALPHABET, INNER))
-SCRATCH = 1024 * 1024
+SCRATCH = 1024 * 1024 + ewc.working_ram(SHAPES)
 READ_RAM = 384 * 1024
 MLP_PERIOD = 4
 _CHAT = ContextVar("basic_ttt_chat", default=None)
@@ -33,6 +35,7 @@ class Memory:
     momentum: tuple
     writes: int = 0
     surprise: float = math.log(ALPHABET)
+    protection: ewc.Protection | None = None
 
     @property
     def weights(self):
@@ -64,6 +67,12 @@ def _predictions(weights, x):
     return F.linear(x, linear), F.linear(F.gelu(F.linear(x, down)), up)
 
 
+def _score_errors(scores, targets, scale):
+    error = scores.detach().softmax(dim=-1)
+    error[torch.arange(len(targets)), targets] -= 1
+    return error * scale
+
+
 def read(memory, prefix):
     return sum(_predictions(memory.weights, torch.tensor(_features(prefix), dtype=torch.float32))) * 0.5
 
@@ -88,7 +97,8 @@ def _update(memory, examples):
             linear, mlp = _predictions(params, x)
             loss = 0.5 * (F.cross_entropy(linear, y) + F.cross_entropy(mlp, y))
         else:
-            loss = F.cross_entropy(F.linear(x, params[0]), y)
+            linear = F.linear(x, params[0])
+            loss = F.cross_entropy(linear, y)
         error = float(loss.detach())
         if not math.isfinite(error):
             return memory
@@ -98,9 +108,25 @@ def _update(memory, examples):
         decay = 0.0002 * min(2.0, surprise)
         velocities = tuple(0.65 * past - rate * grad.clamp(-0.5, 0.5)
                            for past, grad in zip(memory.momentum, gradients)) + memory.momentum[count:]
-        updated = tuple((weight.detach() * (1 - decay) + velocity).clamp(-4, 4)
-                        for weight, velocity in zip(params, velocities)) + memory.weights[count:]
-    return Memory(*updated, velocities, memory.writes + 1, 0.95 * memory.surprise + 0.05 * error)
+        updated = tuple(ewc.protect(weight.detach() * (1 - decay) + velocity,
+                            memory.protection, index).clamp(-4, 4)
+                        for index, (weight, velocity) in enumerate(zip(params, velocities))) + memory.weights[count:]
+        with torch.no_grad():
+            if deep_write:
+                hidden = F.linear(x, params[1])
+                inner = F.gelu(hidden)
+                derivative = 0.5 * (1 + torch.erf(hidden / math.sqrt(2))) + (
+                    hidden * torch.exp(-0.5 * hidden.square()) / math.sqrt(2 * math.pi))
+                output = _score_errors(mlp, y, 0.5)
+                diagonal = (ewc.outer_diagonal(_score_errors(linear, y, 0.5), x),
+                            ewc.outer_diagonal((output @ params[2]) * derivative, x),
+                            ewc.outer_diagonal(output, inner))
+            else:
+                diagonal = (ewc.outer_diagonal(_score_errors(linear, y, 1.0), x),)
+            next_protection = ewc.consolidate(memory.protection, updated, diagonal)
+    if next_protection is None:
+        return memory
+    return Memory(*updated, velocities, memory.writes + 1, 0.95 * memory.surprise + 0.05 * error, next_protection)
 
 
 def observe(memory, source, *, guided=False, preceding=b""):
@@ -129,12 +155,15 @@ def observe(memory, source, *, guided=False, preceding=b""):
 def encode_state(memory, fence):
     values = [b64encode(value.detach().contiguous().numpy().tobytes()).decode("ascii")
               for value in (*memory.weights, *memory.momentum)]
-    return {"version": 1, "fence": fence, "writes": memory.writes,
-            "surprise": memory.surprise, "values": values}
+    record = {"version": 1, "fence": fence, "writes": memory.writes,
+              "surprise": memory.surprise, "values": values}
+    if memory.protection is not None:
+        record[ewc.FIELD] = ewc.encode(memory.protection)
+    return record
 
 
-def decode_state(record, fence):
-    if (type(record) is not dict or record.get("version") != 1 or record.get("fence") != fence
+def decode_state(record, fence, *, include_protection=True):
+    if (type(record) is not dict or record.get("version") != 1 or "fence" not in record or record["fence"] != fence
             or type(record.get("writes")) is not int or not 0 < record["writes"] < (1 << 53)
             or type(record.get("surprise")) not in (int, float) or not 0 < record["surprise"] <= 32
             or type(record.get("values")) is not list or len(record["values"]) != 6):
@@ -154,7 +183,12 @@ def decode_state(record, fence):
         if not bool((tensor.abs() <= 4).all()):
             return None
         tensors.append(tensor)
-    return Memory(*tensors[:3], tuple(tensors[3:]), record["writes"], float(record["surprise"]))
+    prior = None
+    if include_protection and ewc.FIELD in record:
+        prior = ewc.decode(record[ewc.FIELD], SHAPES, limit=4)
+        if prior is None:
+            return None
+    return Memory(*tensors[:3], tuple(tensors[3:]), record["writes"], float(record["surprise"]), prior)
 
 
 def _fence(brain):
@@ -168,8 +202,10 @@ def metadata(brain):
 
 
 def restore(brain, record):
-    if decode_state(record, _fence(brain)) is not None:
-        setattr(brain, OWNER, record)
+    fence = _fence(brain)
+    with ewc.reserve_restore(brain, record, fence, SHAPES):
+        if decode_state(record, fence) is not None and _fence(brain) == fence:
+            setattr(brain, OWNER, record)
 
 
 @contextmanager
@@ -178,7 +214,7 @@ def chat_scope(brain):
     reservation = (brain.resource_policy.reserve_ram(READ_RAM, "Basic fast-weight read workspace")
                    if record is not None or brain.config.online_learning else nullcontext())
     with reservation:
-        work = [brain, record, decode_state(record, _fence(brain))]
+        work = [brain, record, decode_state(record, _fence(brain), include_protection=False)]
         token = _CHAT.set(work)
         try:
             yield
@@ -215,9 +251,11 @@ def remember(brain, text, *, guided=False):
             state = observe(state, source, guided=guided, preceding=preceding)
             preceding = (preceding + source)[-HISTORY:]
         if state.writes:
-            setattr(brain, OWNER, encode_state(state, fence))
-            if run is not None and run[0] is brain:
-                run[1:] = [getattr(brain, OWNER), state]
+            record = encode_state(state, fence)
+            if _fence(brain) == fence:
+                setattr(brain, OWNER, record)
+                if run is not None and run[0] is brain:
+                    run[1:] = [record, replace(state, protection=None)]
 
 
 def read_logits(owner, window, logits):
@@ -238,8 +276,8 @@ def read_logits(owner, window, logits):
             # Best Work borrows the foreground binding. A private request
             # must not publish a refreshed cache into that owner's scope.
             with brain.resource_policy.reserve_ram(READ_RAM, "Basic private fast-weight read workspace"):
-                return _apply_read_logits(brain, window, logits, decode_state(record, fence))
-        state = decode_state(record, fence)
+                return _apply_read_logits(brain, window, logits, decode_state(record, fence, include_protection=False))
+        state = decode_state(record, fence, include_protection=False)
         run[1:] = [record, state]
     return _apply_read_logits(brain, window, logits, state)
 

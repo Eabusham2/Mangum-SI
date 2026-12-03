@@ -133,6 +133,7 @@ function disconnect() {
 }
 
 function resetBrainPanels() {
+  byId("saved-resume-review")?.close();
   stopMapActivity();
   voice.end();
   void liveInput.end(!!token);
@@ -520,6 +521,22 @@ for (const [button, action] of [["stop", "cancel"], ["pause", "pause"]])
       if (turn === own) { own.stopOrPauseRequested = false; updateSteering(); displayError(error); }
     }
   });
+async function confirmExactResumePage(review, files) {
+  return new Promise(resolve => {
+    const dialog = document.createElement("dialog"), title = document.createElement("h3"), disclosure = document.createElement("pre");
+    dialog.id = "saved-resume-review"; dialog.style.maxWidth = "min(94vw, 60rem)";
+    title.textContent = `Exact ${review.route === "connection-review" ? "connection" : files ? "retained-file" : "saved-turn"} review — page ${review.page}/${review.pageCount}`;
+    disclosure.textContent = review.disclosure; disclosure.tabIndex = 0;
+    disclosure.style.cssText = "max-height:60vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere";
+    const notice = document.createElement("p"); notice.textContent = "No historical actions are replayed or tool permissions expanded. The reply remains paused.";
+    const approve = document.createElement("button"), cancel = document.createElement("button");
+    approve.textContent = review.page < review.pageCount ? "Confirm page" : review.route === "connection-review" ? "Reconnect exact configured app" : "Approve exact review";
+    cancel.textContent = "Not now";
+    approve.addEventListener("click", () => dialog.close("confirmed")); cancel.addEventListener("click", () => dialog.close());
+    dialog.addEventListener("close", () => { const confirmed = dialog.returnValue === "confirmed"; dialog.remove(); resolve(confirmed); }, { once: true });
+    dialog.append(title, disclosure, notice, cancel, approve); document.body.append(dialog); dialog.showModal(); cancel.focus();
+  });
+}
 click("resume", async () => {
   if (working || turn || warmingSteer || !token || voice.isActive()) return;
   const id = control("brains"), generation = revision;
@@ -527,38 +544,24 @@ click("resume", async () => {
   await operation(async () => {
     const path = brainPath(id) + "/resume", preview = await get(path);
     if (generation !== revision || control("brains") !== id) return;
-    if (preview.reconnectReview) {
-      const { id: reviewId } = preview.reconnectReview;
-      if (preview.schemaVersion !== 1 || preview.resume !== null || preview.fileReview || typeof reviewId !== "string" ||
-          !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(reviewId))
-        throw new Error("Studio returned an invalid saved app review.");
-      if (!window.confirm("Ask Studio to review the saved app reconnection?\n\nOnly Studio can approve the exact connection. No tools or subscriptions are replayed.")) {
-        status("The saved reply is still paused.");
-        return;
-      }
-      status("Waiting for the app reconnection review in Studio…");
-      const decision = await post(path + "/connection-review", { reviewId });
-      if (generation !== revision || control("brains") !== id) return;
-      if (decision.schemaVersion !== 1 || !["reconnected", "declined"].includes(decision.status)) throw new Error("Studio did not confirm the connection review.");
-      status(decision.status === "reconnected" ? "Studio restored the app connection. Choose Resume saved reply to check the checkpoint again."
-        : "Studio did not reconnect the app. The saved reply is still paused.");
-      return;
-    }
-    if (preview.fileReview) {
-      const { id: reviewId, fileCount } = preview.fileReview;
+    if (preview.fileReview || preview.turnReview || preview.reconnectReview) {
+      const review = preview.fileReview || preview.turnReview || preview.reconnectReview;
+      const { id: reviewId, fileCount, disclosure, page, pageCount, pageSha256 } = review;
       if (preview.schemaVersion !== 1 || preview.resume !== null || typeof reviewId !== "string" ||
           !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(reviewId) ||
-          !Number.isInteger(fileCount) || fileCount < 1 || fileCount > 4) throw new Error("Studio returned an invalid saved-file review.");
-      if (!window.confirm(`Ask Studio to review ${fileCount} retained ${fileCount === 1 ? "file" : "files"} for this reply?\n\nOnly Studio can approve the exact files. The reply will remain paused.`)) {
+          preview.fileReview && (!Number.isSafeInteger(fileCount) || fileCount < 1) || typeof disclosure !== "string" ||
+          !Number.isSafeInteger(page) || !Number.isSafeInteger(pageCount) || page < 1 || page > pageCount ||
+          !/^[a-f0-9]{64}$/.test(pageSha256)) throw new Error("Studio returned an invalid saved-reply review.");
+      if (!await confirmExactResumePage(review, !!preview.fileReview)) {
         status("The saved reply is still paused.");
         return;
       }
-      status("Waiting for the retained-file review in Studio…");
-      const decision = await post(path + "/file-review", { reviewId });
       if (generation !== revision || control("brains") !== id) return;
-      if (decision.schemaVersion !== 1 || !["approved", "declined"].includes(decision.status)) throw new Error("Studio did not confirm the saved-file review.");
-      status(decision.status === "approved" ? "Studio approved the retained files. Choose Resume saved reply to continue."
-        : "Studio did not approve the retained files. The saved reply is still paused.");
+      const decision = await post(path + (preview.reconnectReview ? "/connection-review" : preview.fileReview ? "/file-review" : "/review"), { reviewId, pageSha256, confirmed: true });
+      if (generation !== revision || control("brains") !== id) return;
+      if (decision.schemaVersion !== 1 || ![preview.reconnectReview ? "reconnected" : "approved", "more"].includes(decision.status)) throw new Error("Studio did not confirm the exact review.");
+      status(decision.status === "more" ? "Page confirmed. Choose Resume saved reply to review the next page."
+        : "Exact review approved. Choose Resume saved reply to check the checkpoint and continue.");
       return;
     }
     saved = preview.resume;
@@ -645,14 +648,59 @@ click("review-resources", () => operation(async () => {
   const id = control("brains"), generation = revision;
   showResources(id, generation, await get(brainPath(id) + "/resources"));
 }));
+async function chooseHostSpillFolders(review) {
+  const dialog = document.createElement("dialog"), title = document.createElement("h3"), path = document.createElement("input");
+  title.textContent = "Add host spill folders"; path.placeholder = "Host folder path";
+  const note = document.createElement("p"), folders = document.createElement("div"), chosen = document.createElement("pre");
+  note.textContent = "Choose folders on the Studio host. This does not enable spill or change RAM and context.";
+  const browse = document.createElement("button"), up = document.createElement("button"), select = document.createElement("button"),
+    more = document.createElement("button"), apply = document.createElement("button"), cancel = document.createElement("button");
+  browse.textContent = "Browse"; up.textContent = "Parent"; select.textContent = "Select this folder";
+  more.textContent = "More folders"; apply.textContent = "Authorize selected folders"; cancel.textContent = "Cancel";
+  const selected = new Map(); let listing;
+  apply.disabled = true;
+  const current = () => currentResourceReview(review);
+  const load = async (directory, offset) => {
+    if (!current()) { dialog.close("cancel"); return; }
+    const query = new URLSearchParams(); if (directory) query.set("path", directory); if (offset !== undefined) query.set("offset", String(offset));
+    const value = await get(brainPath(review.id) + "/resources/spill-directories?" + query);
+    if (!current()) { dialog.close("cancel"); return; }
+    if (value.schemaVersion !== 1 || value.brainId !== review.id || value.configSha256 !== review.sha ||
+        typeof value.path !== "string" || !Array.isArray(value.entries) || !value.review?.id || !validResourceSha(value.review.pathSha256))
+      throw new Error("The host folders changed. Refresh resources and browse again.");
+    listing = value; path.value = value.path; up.disabled = !value.parent; more.hidden = value.nextOffset === undefined;
+    folders.replaceChildren(...value.entries.map(entry => {
+      const button = document.createElement("button"); button.type = "button"; button.textContent = entry.name;
+      button.onclick = () => load(entry.path).catch(displayError); return button;
+    }));
+  };
+  browse.onclick = () => load(path.value).catch(displayError);
+  up.onclick = () => load(listing?.parent).catch(displayError);
+  more.onclick = () => load(listing?.path, listing?.nextOffset).catch(displayError);
+  select.onclick = () => {
+    if (!listing || !current()) return;
+    selected.set(listing.path, { reviewId: listing.review.id, pathSha256: listing.review.pathSha256 });
+    chosen.textContent = [...selected.keys()].join("\n"); apply.disabled = false;
+  };
+  apply.onclick = () => { if (current() && selected.size) dialog.close("apply"); };
+  cancel.onclick = () => dialog.close("cancel");
+  dialog.append(title, note, path, browse, up, folders, more, select, chosen, apply, cancel); document.body.append(dialog);
+  const closed = new Promise(resolve => dialog.addEventListener("close", () => {
+    const result = dialog.returnValue === "apply" && current() ? [...selected.values()] : null; dialog.remove(); resolve(result);
+  }, { once: true }));
+  dialog.showModal();
+  try { await load(); } catch (error) { dialog.close("cancel"); throw error; }
+  return closed;
+}
+byId("request-spill-drives").textContent = "Add host spill folders";
 click("request-spill-drives", () => operation(async () => {
   const review = resourceReview;
   if (!currentResourceReview(review) || !review.canRequestSpillDrives) return;
   const { id, generation, sha } = review;
-  if (!window.confirm("Request more spill drives for the selected brain?\n\nSomeone on the Studio host must approve this request and select folders on Studio. No folder paths are sent by this browser.") ||
-      !currentResourceReview(review)) return;
-  status("Waiting for approval and folder selection on Studio…");
-  const updated = await post(brainPath(id) + "/resources", { configSha256: sha, confirmed: true, requestSpillDrives: true });
+  const spillDirectories = await chooseHostSpillFolders(review);
+  if (!spillDirectories || !currentResourceReview(review)) return;
+  status("Authorizing the selected host folders…");
+  const updated = await post(brainPath(id) + "/resources", { configSha256: sha, confirmed: true, requestSpillDrives: true, spillDirectories });
   if (!currentResourceReview(review)) return;
   if (updated?.schemaVersion !== 1 || !validResourceSha(updated.configSha256)) {
     clearResourceReview();
@@ -1090,7 +1138,7 @@ async function listQuestions() {
       form.append(label);
     }
     const save = document.createElement("button");
-    save.type = "submit"; save.textContent = "Save answer"; form.append(save); row.append(form);
+    save.type = "submit"; save.textContent = question.explicitResponseRequired ? "Confirm choice" : "Save answer"; form.append(save); row.append(form);
     form.onsubmit = async event => {
       event.preventDefault();
       if (!isCurrent() || save.disabled) return;
@@ -1103,7 +1151,8 @@ async function listQuestions() {
       save.disabled = true;
       try {
         const result = await post(path + "/" + encodeURIComponent(question.id) + "/respond", {
-          requestSha256: question.requestSha256, response: text ? { text } : { optionIds }
+          requestSha256: question.requestSha256, response: text ? { text } : { optionIds },
+          ...(question.reviewToken ? { reviewToken: question.reviewToken } : {})
         });
         if (!isCurrent()) return;
         if (result.questionId !== question.id || result.status !== "answered") throw new Error("Studio did not confirm this answer.");
@@ -1419,6 +1468,13 @@ async function readMap(scope = {}, cursor) {
   const regionId = selectedRegion && selectedRegion !== "root" ? { regionId: selectedRegion } : {};
   const controlRows = page.view === "controls";
   const list = (page.records ?? []).map(row => {
+    if (row.kind === "detail") {
+      const item = document.createElement("li"), details = document.createElement("details");
+      const summary = document.createElement("summary"), content = document.createElement("pre");
+      summary.textContent = row.label; content.textContent = row.detail;
+      content.style.whiteSpace = "pre-wrap"; content.style.overflowWrap = "anywhere";
+      details.append(summary, content); item.append(details); return item;
+    }
     const moduleView = row.kind === "control-module" ? "controls" : row.kind === "module" ? "connections" : undefined;
     const storedView = row.kind === "control-row" ? "controls" : row.kind === "module-row" ? "connections" : undefined;
     const storedRow = Number(row.id);
@@ -1475,6 +1531,41 @@ click("map-assemblies", () => operation(() => readMap({ view: "assemblies" })));
 click("map-aggregates", () => operation(() => readMap({ view: "aggregates" })));
 click("map-activation-bands", () => operation(() => readMap({ view: "activation-bands" })));
 click("map-more", () => operation(() => readMap(mapScope, mapCursor)));
+// Full committed inspection uses the same typed source filters as Studio.
+// The viewport is paged by the host and never approximates missing graph data.
+{
+  const form = document.createElement("form"), title = document.createElement("h3");
+  title.textContent = "Complete saved-source inspector"; form.append(title);
+  const fields = {};
+  for (const [key, label, choices] of [
+    ["entity", "Source", ["catalog", "cortex", "substrate"]], ["facet", "Facet", []],
+    ["regionId", "Exact catalog region"], ["search", "Source label/ID search"], ["group", "Cortical group"],
+    ["moduleId", "Stored module ID"], ["row", "Inspector stored row"], ["offset", "Initial stored column offset"], ["ownerId", "Catalog owner ID"],
+    ["region", "Substrate region"], ["connectedTo", "Synapse endpoint"], ["membersOf", "Assembly membership"],
+    ["sourceRegion", "Pathway source region"], ["targetRegion", "Pathway target region"],
+    ["activationBand", "Saved activation band", ["", "quiet", "medium", "high"]], ["zoom", "Substrate zoom (0–1)"]
+  ]) {
+    const wrapper = document.createElement("label"), input = document.createElement(choices ? "select" : "input");
+    wrapper.textContent = label + " "; input.setAttribute("aria-label", label);
+    if (choices) for (const choice of choices) { const option = document.createElement("option"); option.value = choice; option.textContent = choice || "All"; input.append(option); }
+    else input.maxLength = 1024;
+    fields[key] = input; wrapper.append(input); form.append(wrapper);
+  }
+  const applicable = () => ["entity", "facet", "regionId", ...({ catalog: ["ownerId"], cortex: ["search", "group", "moduleId", "row", "offset"],
+    substrate: ["search", "region", "connectedTo", "membersOf", "sourceRegion", "targetRegion", "activationBand", "zoom"] })[fields.entity.value]];
+  const update = () => {
+    const facets = { catalog: ["all", "overview", "members", "owner"], cortex: ["modules", "rows", "elements", "links", "boundaries"], substrate: ["neurons", "assemblies", "synapses", "overview"] };
+    fields.facet.replaceChildren(...facets[fields.entity.value].map(value => { const option = document.createElement("option"); option.value = option.textContent = value; return option; }));
+    for (const [key, input] of Object.entries(fields)) input.parentElement.hidden = !applicable().includes(key);
+  };
+  fields.entity.addEventListener("change", update); update();
+  const apply = document.createElement("button"); apply.type = "submit"; apply.textContent = "Inspect exact stored source"; form.append(apply);
+  form.addEventListener("submit", event => { event.preventDefault(); operation(() => {
+    const filters = Object.fromEntries(Object.entries(fields).filter(([key, input]) => applicable().includes(key) && input.value).map(([key, input]) => [key, input.value]));
+    return readMap({ view: "inspect", subjectId: JSON.stringify(filters) });
+  }); });
+  byId("map-records").before(form);
+}
 submit("map-row-selection", () => operation(async () => {
   const selection = mapRowSelection;
   if (!selection) return;

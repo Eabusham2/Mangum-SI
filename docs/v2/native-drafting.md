@@ -82,7 +82,7 @@ The tree verifier runs a real target request per prefix. Its Standard fixture
 with two active experts matches serial readouts, KV state, and regional history;
 wrong branches and a Stop before delivery cannot commit a successor.
 The standalone lookup improved, but the joined staged component was slower
-than serial execution. The [staged benchmark](../../tests/engine/benchmark_staged_readout.py)
+than serial execution. The [staged benchmark](../../tests/engine/tools/benchmark_staged_readout.py)
 includes actual lookup, target projections, commit-before-sampling, and cleanup.
 In the small M1 CPU fixture it matched the raw readouts, sampled tokens, and RNG
 state but reached only 0.21× serial speed. Live chat does not call that prototype.
@@ -93,19 +93,12 @@ CPU-home staging can also borrow a current, already-timed graph NPU projection
 receipt. It does not compile an accelerator plan inside a private draft. The
 normal decoder stays in use unless the exact-output timing gate passes.
 
-On the M1, [the portable packed component benchmark](../../tests/engine/benchmark_mps_portable_lookahead.py)
+On the M1, [the portable packed component benchmark](../../tests/engine/tools/benchmark_mps_portable_lookahead.py)
 matched the serial output, KV state and seeded RNG, but ran at 0.54–0.61× stock
 throughput. A separate tiny Standard Metal tree with active regional state also
 matched serial exactly and lost the full timing comparison. These are component
 results, not Ultra cortex or whole-app timings. Neither result enables lookahead
 for those workloads; physical CUDA/ROCm and NPU timings are not implied.
-
-#### Plan status
-
-- [x] Implement the original Standard CPU weight-free lookahead plan.
-- [x] Extend exact lookahead to eligible Basic, Ultra, and accelerator paths.
-- [x] Measure exact-output lookahead on M1; retain stock on the tested losses.
-- [ ] Verify throughput on physical CUDA/ROCm and graph-NPU hardware separately.
 
 ## Isolation and bounded scope
 
@@ -125,7 +118,7 @@ indicator or unsupported drafting checkbox.
 ## Component comparison
 
 The opt-in comparison is in
-[`tests/engine/benchmark_native_drafting.py`](../../tests/engine/benchmark_native_drafting.py).
+[`tests/engine/tools/benchmark_native_drafting.py`](../../tests/engine/tools/benchmark_native_drafting.py).
 It records target and auxiliary state, paired decoder outputs, target-call
 counts, resources and timing. Component results cannot establish trained-model
 quality or whole-application throughput.

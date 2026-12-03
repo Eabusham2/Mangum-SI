@@ -2,15 +2,14 @@
 
 The runtime entry below is called ONLY inside an existing isolated evolution
 candidate. It is not a background mode and does not construct an alternative
-deployed model. Nap writes EXISTING native core projections, including every
-original FFN up/down and connected bridges. It never adds memory levels,
-adapters or projection owners; ordinary native plasticity stays intact.
-A temporary copy of the same brain learns
-the selected sources, becomes the frozen teacher, then transfers knowledge
-into the original-geometry candidate; positive dream trials refine that core.
+deployed model. Explicitly temporary native FFN contacts learn the selected
+sources. An immutable same-brain teacher transfers their knowledge into the
+candidate's durable native contacts before the sender is reset for reuse.
+Established original FFN/bridge contacts and permanent slot zero never reset;
+ordinary native plasticity stays intact. Positive dream trials refine the core.
 
 Objectives: https://arxiv.org/pdf/2606.03979v2, sections 3.3--3.4. Direct core
-writes intentionally replace the paper's expansion/frozen-backbone placement.
+writes supplement the paper's expansion/frozen-backbone placement.
 This is not a claim of its original architecture or non-interference property.
 Numerical choices not published by the paper are named
 in the returned recipe, not attributed to its authors. Final promotion and
@@ -94,12 +93,12 @@ class NapRecipe:
             "imitation": "binary-frozen-judge+thresholded-normalized-token-Levenshtein",
             "selection": "GREATS-greedy-Hessian-identity+random-diversity",
             "dreaming": "ReSTEM-with-independent-existing-core-native-trials",
-            "placement": "existing-native-core", "paperArchitectureReproduced": False,
+            "placement": "existing-regional-FFN-temporary-native-experts", "paperArchitectureReproduced": False,
             "timescaleScope": "nap-only", "gradientReduction": "sum-within-native-update-window",
             "integrationChoices": ["source-adapted-temporary-same-brain-teacher", "frozen-same-brain-semantic-judge",
-                "direct-existing-native-core-parameter-updates", "existing-overlapping-routing", "no-dedicated-memory-levels-or-projection-owners",
+                "durable-existing-native-core-and-base-slot-transfer", "existing-overlapping-routing", "native-FFN-low-rank-temporary-capacity",
                 "invocation-time-context-gradient-accumulation-not-periodic-wake-stream",
-                "existing-regional-FFN-depth-bands", "explicit-final-partial-window-flush", "no-recycling",
+                "existing-regional-FFN-depth-bands", "explicit-final-partial-window-flush", "transfer-then-recycle-only-issued-temporary-slots",
                 "interpolation-coefficients-and-edit-threshold", "finite-rollout/selection/inner-step-counts"],
             "authorHyperparametersFullySpecified": False}
 
@@ -241,6 +240,16 @@ def _resolve_cohort(brain, cohort):
     return resolve_nap_core_targets(brain, tuple(path for path, _projection in cohort))
 
 
+def _nap_clock(brain, targets, groups, **kwargs):
+    from .mini_native_linear import MiniNativeLinear
+    from .mini_paged_owner import MiniPagedProjection
+    from .mini_paged_vector import MiniPagedVector
+    if any(type(projection) in (MiniNativeLinear, MiniPagedProjection, MiniPagedVector) for _path, projection in targets):
+        from .mini_nap_recycling import mini_nap_clock
+        return mini_nap_clock(brain, targets, groups, **kwargs)
+    return NapObservationClock(brain, targets, groups, **kwargs)
+
+
 def _prefix(brain, tokens):
     if len(tokens) < 1 or len(tokens) > brain.config.max_seq_len:
         raise ValueError("Nap actual causal prefix exceeds selected context; it was not truncated")
@@ -307,8 +316,11 @@ def _sample(brain, texts, recipe, rng, *, dream=False, cancelled=None):
     budget = min(recipe.rollout_tokens, max(1, _training_window(brain) // 4))
     participants = []
     if dream:
+        from .mini_nap_recycling import mini_nap_available_indices
         for _path, decoder in _leaves(brain):
-            if decoder.experts: participants.append(decoder)
+            # Recycled Mini slots remain allocated but are not live routes;
+            # they must not create an extra-expert scope with zero draws.
+            if decoder.experts and mini_nap_available_indices(decoder): participants.append(decoder)
     return sample_same_brain(brain, _prompt(brain, texts, rng, budget), max_new_tokens=budget,
         seed=rng.randrange(1 << 63), temperature=recipe.temperature, cancelled=cancelled,
         dream_participants=tuple(participants), draw_expert_index=rng.randrange if participants else None)
@@ -468,7 +480,7 @@ def _dream(student, directory, cohort, texts, prepared, recipe, rng, rate, cance
         destination = Path(directory) / "nap" / "private" / ("dream-" + uuid.uuid4().hex)
         with nap_private_clone(student, destination, role="dream-trial", cancelled=cancelled) as trial:
             actual = _resolve_cohort(trial, cohort)
-            with NapObservationClock(trial, actual, groups, clock_id="trial:" + str(index), role="trial",
+            with _nap_clock(trial, actual, groups, clock_id="trial:" + str(index), role="trial",
                     learning_rate=rate, cancelled=cancelled) as trial_clock:
                 for _ in range(recipe.inner_steps):
                     trial_clock.observe(lambda: _sample_terms(trial, (samples[index],), cancelled=cancelled),
@@ -517,45 +529,52 @@ def _run_nap(student, directory, prepared, *, learning_rate=None, recipe=None, p
     _check(cancelled)
     if allows is not None and any(not allows(text) for text in texts):
         raise ValueError("Nap prepared material is excluded by an active forgetting request")
-    targets = select_nap_core_targets(student)
-    groups = build_nap_parameter_groups(student, recipe.update_intervals)
-    paths = [path for path, _projection in targets]
     starting = student.parameter_checksum()
     before_steps = int(student.counters["training_steps"])
     seed = int(hashlib.sha256((starting + ":nap:" + str(before_steps)).encode()).hexdigest()[:15], 16) & ((1 << 53) - 1)
     rng = random.Random(seed)
-    preparation_path = Path(directory) / "nap" / "private" / ("teacher-" + uuid.uuid4().hex)
+    from .nap_recycling import NapTemporaryCapacity
+    from .nap_timescales import native_update_receipt
+    capacity = NapTemporaryCapacity(student, _leaves(student), recipe.update_intervals[-1], seed, cancelled)
+    sender_targets = capacity.targets()
+    targets = select_nap_core_targets(student)
+    groups = build_nap_parameter_groups(student, recipe.update_intervals)
+    paths = [path for path, _projection in targets]
     clocks = []
-    # Only the existing FAST group adapts in the temporary same-brain copy.
-    # Its immutable snapshot teaches the slower existing groups through real
-    # accumulated GKD/LTI derivatives. No group is cleared or recycled.
-    with NapObservationClock(student, targets, groups, clock_id="candidate", role="candidate",
-            learning_rate=rate, cancelled=cancelled) as clock:
-        with nap_private_clone(student, preparation_path, role="prospective-student", cancelled=cancelled) as preparation:
-            teacher_targets = _resolve_cohort(preparation, targets)
-            teacher_before = preparation.parameter_checksum()
-            if teacher_before != starting: raise ValueError("Nap teacher preparation lost its exact original brain source")
-            with NapObservationClock(preparation, teacher_targets, groups, clock_id="teacher", role="teacher",
-                    learning_rate=rate, cancelled=cancelled) as teacher_clock:
-                for _ in range(recipe.teacher_steps):
-                    _check(cancelled)
-                    teacher_clock.observe(lambda: _text_terms(preparation, texts, cancelled=cancelled), phase="teacher-source",
-                        source_sha256=_json_sha(sorted(prepared["textSha256"])))
-                teacher_report = teacher_clock.finish(); clocks.append(teacher_report)
-            adapted_source = preparation.parameter_checksum()
-            frozen_path = Path(directory) / "nap" / "private" / ("teacher-" + uuid.uuid4().hex)
-            with nap_private_clone(preparation, frozen_path, role="teacher", cancelled=cancelled) as teacher:
-                if teacher.parameter_checksum() != adapted_source:
-                    raise ValueError("Nap frozen teacher differs from the actual source-adapted copy")
-                transfer = _consolidate(student, teacher, targets, texts, recipe, rng, rate, cancelled, progress, practice,
-                    clock=clock, teacher_source_sha256=adapted_source)
-                clock.require_quiescent_boundary()
-            teacher_adaptation = {"completed": True, "steps": teacher_report["observations"], "clockId": "teacher",
-                "targetPaths": [paths[index] for index in groups[0]["targetIndices"]],
-                "sourceParameterSha256": teacher_before, "frozenSourceSha256": adapted_source}
-        dreaming = _dream(student, directory, targets, texts, prepared, recipe, rng, rate, cancelled, progress, practice,
-            clock=clock, clocks=clocks, groups=groups)
-        candidate_report = clock.finish(); clocks.insert(0, candidate_report)
+    teacher_before = student.parameter_checksum()
+    if callable(getattr(capacity, "adapt", None)):
+        teacher_adaptation = capacity.adapt(texts, recipe.teacher_steps, rate)
+    else:
+        sender_updates, sender_owners = [], []
+        for _ in range(recipe.teacher_steps):
+            _check(cancelled)
+            with nap_gradient_step(student, _projections(capacity.targets()),
+                    lambda: _text_terms(student, texts, cancelled=cancelled), apply=True,
+                    learning_rate=rate, cancelled=cancelled) as update:
+                sender_updates.append(native_update_receipt(update, sender_targets))
+                sender_owners = list(update.selected_owners)
+                student.counters["training_steps"] += 1
+        teacher_adaptation = {"completed": True, "steps": recipe.teacher_steps,
+            "placement": "explicitly-temporary-native-FFN-sender", "targetPaths": [path for path, _ in sender_targets],
+            "sourceParameterSha256": teacher_before, "frozenSourceSha256": student.parameter_checksum(),
+            "nativeUpdates": sender_updates, "selectedOwners": sender_owners}
+    adapted_source = student.parameter_checksum()
+    frozen_path = Path(directory) / "nap" / "private" / ("teacher-" + uuid.uuid4().hex)
+    with nap_private_clone(student, frozen_path, role="teacher", cancelled=cancelled) as teacher:
+        if teacher.parameter_checksum() != adapted_source:
+            raise ValueError("Nap frozen teacher differs from the actual source-adapted same brain")
+        with capacity.prospective_student(), _nap_clock(student, targets, groups,
+                clock_id="candidate", role="candidate", learning_rate=rate, cancelled=cancelled) as clock:
+            transfer = _consolidate(student, teacher, targets, texts, recipe, rng, rate, cancelled, progress, practice,
+                clock=clock, teacher_source_sha256=adapted_source)
+            clock.require_quiescent_boundary()
+            capacity.transfer_completed()
+            # No additional retention quiz gates this reset. Existing
+            # finite native transactions and final RSI evaluation remain.
+            recycling = capacity.recycle()
+            dreaming = _dream(student, directory, targets, texts, prepared, recipe, rng, rate, cancelled, progress, practice,
+                clock=clock, clocks=clocks, groups=groups)
+            candidate_report = clock.finish(); clocks.insert(0, candidate_report)
     integration_ids = {row["captureId"] for row in candidate_report["captures"] if row["phase"] == "integration"}
     transfer["existingCoreParametersUpdated"] = any(row["nativeUpdate"]["changed"] and integration_ids.intersection(row["captureIds"])
         for row in candidate_report["commits"])
@@ -567,7 +586,7 @@ def _run_nap(student, directory, prepared, *, learning_rate=None, recipe=None, p
             "changedPublications": sum(row["nativeUpdate"]["changed"] for row in rows),
             "transferPublications": len(transferred), "changedTransferPublications": sum(row["nativeUpdate"]["changed"] for row in transferred)})
     timescales = {"completed": True, "scope": "nap-only", "mechanism": "accumulated-native-gradients",
-        "ordinaryLearningChanged": False, "recyclingPerformed": False, "groups": list(groups), "clocks": clocks,
+        "ordinaryLearningChanged": False, "recyclingPerformed": True, "groups": list(groups), "clocks": clocks,
         "groupResults": group_results, "transferQualityVerified": False}
     practice_hashes = practice.seen
     final_dev = load_nap_development(student.engine_path, policy=student.resource_policy, brain=student,
@@ -586,10 +605,12 @@ def _run_nap(student, directory, prepared, *, learning_rate=None, recipe=None, p
         "parameterChecksumBefore": starting, "parameterChecksumAfter": after,
         "allRequestedWindowsCompleted": True, "meanLoss": transfer["meanGradientSurrogate"],
         "nap": {"method": METHOD, "completed": True, "sameBrain": True, "finalHoldoutsUntouched": True,
-            "placement": "existing-native-core", "modelTopologyPreserved": True, "addedMemoryLayerCount": 0,
+            "placement": "existing-regional-FFN-temporary-native-experts", "modelTopologyPreserved": not capacity.added_experts,
+            "addedMemoryLayerCount": capacity.added_levels,
+            "addedExpertCount": capacity.added_experts,
             "existingParametersUpdated": True, "targetPaths": paths,
             "recipe": recipe.evidence(), "seed": seed, "teacherAdaptation": teacher_adaptation,
-            "consolidation": transfer, "dreaming": dreaming, "timescales": timescales,
+            "consolidation": transfer, "recycling": recycling, "dreaming": dreaming, "timescales": timescales,
             "developmentSha256": final_dev["developmentSha256"],
             "finalHoldoutBenchmarkSha256": prepared["holdoutBenchmarkSha256"],
             "practiceTextSha256": sorted(practice_hashes), "originalBrainPublished": False,
@@ -610,8 +631,10 @@ def run_nap(student, directory, prepared, *, learning_rate=None, recipe=None, pr
     # Charge both capture/contribution chains and native publication copies,
     # including explicit final partial windows and independent trial reports.
     publications = recipe.teacher_steps + group_count * (recipe.consolidation_steps + recipe.generator_steps + trials * recipe.inner_steps)
+    ffn_count = sum(len(decoder.blocks) for _path, decoder in _leaves(student))
     receipt_bytes = (65536 + observations * (32768 + group_count * 8192) + publications * 16384
-        + (2 + trials) * len(targets) * 4096)
+        + (2 + trials) * (len(targets) + ffn_count * 6) * 4096
+        + ffn_count * 65536)
     if receipt_bytes > (1 << 53) - 1:
         raise ValueError("Nap requested receipt metadata exceeds exact RCC accounting")
     with ExitStack() as owned:

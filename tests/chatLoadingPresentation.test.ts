@@ -1,5 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { pendingChatOutputPresentation } from "../src/renderer/src/chatLoadingPresentation";
+import {
+  chatCancellationStatus,
+  chatQueueStatus
+} from "../src/renderer/src/chatRuntimePresentation";
+
+const queue = {
+  position: 1,
+  queuedBehind: {
+    requestId: "evolution-one",
+    owner: "evolution" as const,
+    label: "Evolution proposal",
+    method: "evolution.propose",
+    brainId: "brain-one"
+  }
+};
 
 describe("pending chat output presentation", () => {
   it("names the actual activity ahead of a queued chat without a fake load timer", () => {
@@ -7,16 +22,7 @@ describe("pending chat output presentation", () => {
       outputTokens: 0,
       startedAtMs: 1_000,
       nowMs: 361_000,
-      queue: {
-        position: 1,
-        queuedBehind: {
-          requestId: "evolution-run-1",
-          owner: "evolution",
-          label: "Evolution proposal",
-          method: "evolution.propose",
-          brainId: "brain-1"
-        }
-      }
+      queue
     })).toEqual({
       phase: "queued",
       label: "Queued #1 behind Evolution proposal",
@@ -24,6 +30,9 @@ describe("pending chat output presentation", () => {
         "Queued #1 behind Evolution proposal. Stopping this message does not cancel the activity ahead of it.",
       outputTokens: 0
     });
+    expect(chatQueueStatus(queue)).toBe(
+      "Message queued #1 behind Evolution proposal. Stop cancels only this message."
+    );
   });
 
   it("shows honest loading copy before the first output token", () => {
@@ -107,5 +116,24 @@ describe("pending chat output presentation", () => {
       startedAtMs: 1_000,
       nowMs: 126_678
     }).label).toBe("Loading brain · no output tokens yet · 2m 05s elapsed");
+  });
+});
+
+describe("typed chat runtime activity presentation", () => {
+  it("distinguishes queued cancellation from acknowledged running termination", () => {
+    expect(chatCancellationStatus({
+      phase: "queued",
+      unrelatedActivityContinues: true,
+      workerTerminationAcknowledged: false
+    }, queue)).toBe(
+      "Queued message cancelled. Evolution proposal continues independently."
+    );
+    expect(chatCancellationStatus({
+      phase: "running",
+      unrelatedActivityContinues: false,
+      workerTerminationAcknowledged: true
+    }, null)).toBe(
+      "Response stopped after the neural worker acknowledged termination."
+    );
   });
 });

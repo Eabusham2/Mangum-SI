@@ -139,7 +139,7 @@ def capture_execution_compatibility(device):
     source_names = ("execution_compatibility.py", "model.py", "brain.py", "connected_regions.py", "cooperative_generation.py", "generation_cursor.py", "activity_clock.py", "working_activity.py", "working_attention_paging.py", "cold_kv_pair.py", "offload.py", "execution_rng.py",
         "packed_connections.py", "packed_native_kernel.py", "expert_activation.py", "parallel_experts.py", "image_contrastive.py", "generation_invocation.py", "generation_forward.py", "connected_recall_wave.py", "vsa.py", "ponder_frontier.py", "ponder_episode.py", "native_action_protocol.py", "best_work.py", "best_work_parallel.py", "best_work_round.py", "best_work_wave.py", "best_work_chat.py", "best_work_controls.py", "cached_whole_operation_native.py", "decoder_execution_native.py", "whole_path_execution.py", "live_sensory_conditioning.py", "cached_operation_layout.py", "cached_activity_snapshot.py", "cached_operation_snapshot.py", "reply_execution_planner.py", "best_work_frontier.py", "execution_state_codec.py", "execution_checkpoint.py", "kernels/weighted_ternary.cpp", "kernels/weighted_ternary.metal")
     source_names += ("ultra_best_work_wave.py", "ultra_best_work_recall.py", "ultra_best_work_source.py",
-        "ultra_best_work_cohort.py", "ultra_activity_lifecycle.py", "connected_recall_binding.py")
+        "ultra_best_work_cohort.py", "standard_best_work_cohort.py", "ultra_activity_lifecycle.py", "connected_recall_binding.py")
     source_names += ("best_work_boundary.py", "best_work_ponder_control.py", "best_work_feedback.py", "best_work_synthesis.py",
         "best_work_tool.py", "supplementary_capabilities.py", "paged_neuron_metadata.py",
         "chat_branch_steering.py", "chat_tool_observation.py",
@@ -165,7 +165,7 @@ def capture_execution_compatibility(device):
         "cached_decoder_native.py",
         "kernels/packed_vulkan_integer.h", "kernels/packed_vulkan_integer.comp",
         "kernels/packed_vulkan_integer.cpp")
-    source_names += ("nap_memory.py", "nap_state.py", "teach_fact.py", "generation_history.py", "idle_speech.py", "idle_steering.py", "idle_saved_presentation.py", "idle_output_custody.py", "chat_output_wire.py", "idle_device_source.py", "standard_idle_checkpoint_fate.py", "residual_loop.py", "best_work_layer_loop.py", "decoder_path_execution.py",
+    source_names += ("nap_memory.py", "nap_state.py", "nap_recycling.py", "mini_nap_recycling.py", "teach_fact.py", "generation_history.py", "idle_speech.py", "idle_steering.py", "idle_saved_presentation.py", "idle_output_custody.py", "chat_output_wire.py", "idle_device_source.py", "standard_idle_checkpoint_fate.py", "residual_loop.py", "best_work_layer_loop.py", "decoder_path_execution.py",
         "chat_output_custody.py", "chat_output_ram.py", "chat_saved_origin_refusal.py", "chat_finalization.py", "chat_finalization_tensor_reader.py", "chat_finalization_sources.py", "chat_finalization_checkpoint.py",
         "whole_path_scheduler.py", "parameter_diagnostics.py", "standard_regional.py", "standard_regional_layout.py",
         "standard_regional_history.py", "standard_regional_generation.py", "standard_regional_tensor_read.py", "standard_image_source_read.py", "standard_regional_learning.py",
@@ -213,6 +213,8 @@ def capture_execution_compatibility(device):
         "basic_connected_merge.py", "basic_connected_snapshot.py", "basic_connected_growth.py", "basic_connected_catalog.py",
         "basic_preview.py", "basic_generation.py", "basic_best_work_reads.py", "basic_connected_best_work.py", "basic_action_calibration.py", "basic_action_retention.py", "basic_tool_learning.py",
         "basic_cortical_inspection.py", "basic_execution_state.py", "basic_sensory_learning.py", "basic_slow_learning.py", "basic_slow_subphase.py",
+        "basic_query_memory.py", "basic_ttt_memory.py", "basic_shared_ttt.py", "basic_request_adaptation.py", "basic_weight_protection.py",
+        "prefill_whole_operation_native.py",
         "basic_brain_growth_layout.py", "basic_brain_growth.py", "basic_readiness.json",
         "basic_convolution_layout.py", "basic_convolution_kernel.py", "basic_convolutions.py", "basic_convolution_learning.py",
         "kernels/basic_convolution.cpp", "kernels/basic_convolution_vision.cpp",

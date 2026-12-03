@@ -107,7 +107,7 @@ def _owner_streams(roots, owners):
 
 
 def _verify_streams(root, selected, records, payer, cancelled, *, format_name, plan, original_controls,
-                    depth_role=None, expert_role=None, router_role=None):
+                    depth_role=None, expert_role=None, router_role=None, nap_role=()):
     """Check the prepared FP16/packed and FP32 master bytes without a Load."""
     from .bounded_tensor_io import BoundedTensorFile
     from .mini_creation_origin import _owned_file
@@ -149,10 +149,25 @@ def _verify_streams(root, selected, records, payer, cancelled, *, format_name, p
                     digests.append(stream["sha256"])
                 owner_seals[previous] = [row["revision"], digests]
             controls = json.loads(metadata["controls"])
+            expected_controls = dict(original_controls)
+            for reset in nap_role:
+                name = f"forest.decoder.experts.{reset['expertIndex']}._mini_nap_slot"
+                count = reset["resetCount"]
+                if type(count) is not int or not 1 <= count <= (1 << 53) - 1:
+                    raise ValueError("Connected Mini Nap reset count is not exact")
+                if reset["newAllocation"]:
+                    if name in original_controls or count != 1:
+                        raise ValueError("Connected Mini Nap cannot relabel existing expert capacity")
+                elif original_controls.get(name) != hashlib.sha256(struct.pack("<qq", 2, count - 1)).hexdigest():
+                    raise ValueError("Connected Mini Nap can reuse only an already owned inactive slot")
+                spec = reader.specs.get(name)
+                if spec is None or spec.dtype is not torch.int64 or spec.shape != (2,) or spec.byte_count != 16:
+                    raise ValueError("Connected Mini Nap ownership has another exact checkpoint extent")
+                expected_controls[name] = hashlib.sha256(struct.pack("<qq", 2, count)).hexdigest()
             if (json.loads(metadata["owners"]) != owner_seals or type(controls) is not dict
                     or set(wanted).intersection(controls) or any(not is_mini_connected_digest(value) for value in controls.values())
                     or not set(wanted) or set(reader.specs) != set(wanted).union(controls)
-                    or router_role is None and controls != original_controls
+                    or router_role is None and controls != expected_controls
                     or format_name == "omni-mini-connected-link-bank-1" and controls):
                 raise ValueError("Connected Mini candidate did not preserve its exact native state census")
             if depth_role is not None or expert_role is not None:
@@ -336,6 +351,12 @@ def _verify_learner_receipt(learner, manifest):
             or any(type(learner[key]) not in (int, float) or not math.isfinite(learner[key])
                    for key in ("mean_imitation_reward", "mean_gradient_surrogate"))):
         raise ValueError("Connected Mini candidate did not retain its actual multi-clock learner receipt")
+    recycled = learner["temporary_expert_recycling"]
+    if (type(recycled) is not dict or recycled.get("completed") is not True
+            or recycled.get("permanentBaseReset") is not False or recycled.get("existingActiveExpertsReset") is not False
+            or recycled.get("extraRetentionGate") is not False or not recycled.get("records")
+            or recycled.get("temporaryExpertsReset") != len(recycled["records"])):
+        raise ValueError("Connected Mini Nap did not transfer and recycle only its owned temporary experts")
     groups, observations = learner["groups"], learner["observations"]
     if (type(groups) is not list or len(groups) not in (2, 3)
             or any(type(group) is not list or len(group) != 4 for group in groups)
@@ -485,6 +506,50 @@ def _checked_candidate_experts(engine, original, proposed, descriptor, learner, 
                 if current != old}
 
 
+def _checked_nap_experts(engine, original, proposed, descriptor, learner, manifest, payer, cancelled):
+    """Existing append ledger, with explicit private Nap ownership, not Evolution."""
+    from .mini_adaptive_application import mini_born_plan
+    from .mini_application_checkpoint import _read_mini_application_selection
+    from .mini_connected_application import _STAGE
+    from .mini_connected_expert_growth_state import (checked_mini_connected_expert_growth,
+        empty_mini_connected_expert_growth, append_grouped_mini_connected_expert)
+    from .mini_connected_sources import _record, _retained_expert_count
+    configs, retained = [], []
+    parents = tuple(source["rootSha256"] for source in descriptor["regions"])
+    resets = learner["temporary_expert_recycling"]["records"]
+    if type(resets) is not list or len(resets) != len(parents):
+        raise ValueError("Connected Mini Nap needs each exact regional temporary expert")
+    for source in descriptor["regions"]:
+        folder = engine / _STAGE / source["path"]
+        with _record(folder, "brain.json", payer) as (saved, stamp):
+            if stamp != source["rootSha256"]:
+                raise ValueError("Connected Mini Nap temporary growth lost a retained Root")
+            configs.append(_read_mini_application_selection(folder, saved)[0])
+            retained.append(_retained_expert_count(saved))
+    old = (checked_mini_connected_expert_growth(original["expertGrowth"], parent_roots=parents, retained_counts=retained)
+        if "expertGrowth" in original else empty_mini_connected_expert_growth(parents, retained))
+    current = old
+    for index, reset in enumerate(resets):
+        ordinal, born = reset["expertIndex"], reset["newAllocation"]
+        if (type(born) is not bool or not _count(ordinal) or reset.get("format") != "omni-mini-nap-reset"
+                or reset.get("transferCompleted") is not True or reset.get("reusable") is not True
+                or reset.get("establishedConnectionsReset") is not False):
+            raise ValueError("Connected Mini Nap cannot borrow an ordinary established expert")
+        if born:
+            if ordinal != current.current_counts[index]:
+                raise ValueError("Connected Mini Nap temporary expert skipped its source frontier")
+            evidence = hashlib.sha256(("omni-mini-nap-temporary-birth-v1\0" + manifest["originalRootSha256"] + "\0" +
+                manifest["operationId"] + "\0" + str(index) + "\0" + str(ordinal)).encode()).hexdigest()
+            current = append_grouped_mini_connected_expert(current, index, evidence)
+        elif ordinal >= old.current_counts[index]:
+            raise ValueError("Connected Mini Nap reusable expert does not exist in the selected source")
+    if proposed.get("expertGrowth") != current.to_wire() or learner["expert_growth"] != current.to_wire():
+        raise ValueError("Connected Mini Nap changed its precise native expert-birth ledger")
+    return {index: (new - before, (mini_born_plan(config), config.native_architecture["runtimeProfile"], new))
+        for index, (before, new, config) in enumerate(zip(old.current_counts, current.current_counts, configs, strict=True))
+        if new != before}
+
+
 def _checked_candidate_router(engine, original, proposed, descriptor, additions, payer, cancelled):
     from .mini_adaptive_application import mini_born_plan
     from .mini_application_checkpoint import _read_mini_application_selection
@@ -560,7 +625,8 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
             router = _checked_candidate_router(engine, original, proposed, descriptor, router_additions, payer, cancelled) if router_additions is not None else None
         else:
             _verify_learner_receipt(learner, manifest)
-            depth, experts, router = None, {}, None
+            depth, router = None, None
+            experts = _checked_nap_experts(engine, original, proposed, descriptor, learner, manifest, payer, cancelled)
         if (evaluation_sha != manifest["evaluationSha256"] or evaluation.get("promotion_authorized") is not False
                 or any(evaluation.get(field) != manifest[key] for field, key in (("root_sha256", "originalRootSha256"),
                     ("architecture_sha256", "architectureSha256"), ("capture_sha256", "captureSha256"),
@@ -569,7 +635,7 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
             raise ValueError("Connected Mini candidate lost its exact protected paired evaluation evidence")
         _require_positive_geometry(evaluation["original"], evaluation["teacher"], evaluation["statistics"])
         ignored = {"selectedLinkBank", "selectedRegions", *(("depthGrowth",) if depth is not None else ()),
-                   *(("expertGrowth",) if experts else ()), *(("routerGrowth",) if router is not None else ())}
+                   *(("expertGrowth",) if experts or not explicit and not practice else ()), *(("routerGrowth",) if router is not None else ())}
         if ({key: value for key, value in proposed.items() if key not in ignored}
                 != {key: value for key, value in original.items() if key not in ignored}
                 or proposed.get("selectedRegions") is None or "connectedExecution" in original):
@@ -613,7 +679,9 @@ def _read_nap_candidate(engine, original, descriptor, folder, artifact_sha256, p
             owner_additions = 6 * depth_additions if depth_here else (4 * experts_here[0] if experts_here is not None else 2 if router_here else 0)
             owners = _verify_streams(roles, row, group["owners"], payer, cancelled,
                 format_name=format_name, plan=plan, original_controls=controls, depth_role=depth[1] if depth_here else None,
-                expert_role=experts_here[1] if experts_here is not None else None, router_role=router[1] if router_here else None)
+                expert_role=experts_here[1] if experts_here is not None else None, router_role=router[1] if router_here else None,
+                nap_role=(learner["temporary_expert_recycling"]["records"][slot - 1],)
+                    if not explicit and not practice and slot else ())
             if practice:
                 before_seals[scope], after_seals[scope] = previous, owners
             if (owner_additions and (not previous.keys() < owners.keys() or len(owners.keys() - previous.keys()) != owner_additions)
@@ -749,7 +817,8 @@ def stage_mini_connected_nap_candidate(learner, evaluation):
             relative = f"{_BANKS_DIR}/{uuid.uuid4().hex}.safetensors"
             proposed_bank = {**save_mini_connected_links(checkpoint.links, roles / relative), "path": relative}
             selected = _save_regional_overlays(roles, descriptor, checkpoint.links, checkpoint.decoder, policy, stopped)
-            proposed = {**original, "selectedLinkBank": proposed_bank, "selectedRegions": selected}
+            proposed = {**original, "selectedLinkBank": proposed_bank, "selectedRegions": selected,
+                "expertGrowth": receipt.expert_growth}
             _validate_root(proposed, brain.brain_id)
             groups = [{"scope": "links", "path": relative, "planSha256": descriptor["sha256"],
                 "owners": _owner_streams((("", checkpoint.links),), links)}]

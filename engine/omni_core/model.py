@@ -5224,7 +5224,9 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
         *,
         pooled_hidden: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-        if not self.experts:
+        from .mini_nap_recycling import mini_nap_available_indices
+        available_experts = mini_nap_available_indices(self)
+        if not available_experts:
             self.last_expert_activation = {
                 "policy": EXPERT_ACTIVATION_POLICY, "totalExperts": 0,
                 "scheduledExperts": 0, "skippedExperts": 0,
@@ -5249,14 +5251,21 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                     dim=1
                 ).clamp_min(1.0)
         pooled = F.normalize(pooled_hidden, dim=-1)
-        routing_logits = _packed_router_logits(self.expert_prototypes, pooled)
-        routing = overlapping_expert_gates(routing_logits)
+        routing_logits = _packed_router_logits(tuple(self.expert_prototypes[index] for index in available_experts), pooled)
+        available_routing = overlapping_expert_gates(routing_logits)
         nap_sampling = _ADDITIONAL_EXPERT_SAMPLING.get()
         if nap_sampling is not None:
-            routing = nap_sampling.apply(self, routing)
+            available_routing = nap_sampling.apply(self, available_routing)
         learning = torch.is_grad_enabled()
-        active_indices, activation_mask = expert_activation_selection(routing, gradient_enabled=learning,
+        selected_indices, activation_mask = expert_activation_selection(available_routing, gradient_enabled=learning,
             check_cancelled=pager.check_cancelled if pager is not None and not learning else None)
+        active_indices = tuple(available_experts[index] for index in selected_indices)
+        if len(available_experts) == len(self.experts):
+            routing = available_routing
+        else:
+            routing = available_routing.new_zeros((available_routing.shape[0], len(self.experts)))
+            routing[:, list(available_experts)] = available_routing
+            activation_mask = (activation_mask, available_experts)
         self.last_expert_activation = {
             "policy": EXPERT_ACTIVATION_POLICY, "totalExperts": len(self.experts),
             "scheduledExperts": len(active_indices), "skippedExperts": len(self.experts) - len(active_indices),
@@ -5464,6 +5473,9 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
             raise ValueError("attention_mask needs one token per row")
 
         embedded = self.embedding(input_ids)
+        if basic_native:
+            from .basic_request_adaptation import capture_embeddings
+            capture_embeddings(self, input_ids, embedded)
         hidden = embedded
         ultra_cortical = hasattr(self, "_ultra_cortical_region")
         ultra_feedback = torch.zeros_like(hidden) if ultra_cortical else None
@@ -5710,6 +5722,9 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
         )
         signature = (
             EXPERT_ACTIVATION_POLICY,
+            tuple((index, id(value), int(value._version), tuple(value.tolist()))
+                for index, expert in enumerate(self.experts)
+                if (value := expert._buffers.get("_mini_nap_slot")) is not None),
             tuple((id(expert), id(route)) for expert, route in zip(self.experts, self.expert_prototypes)),
             parameters,
             packed_signature,
@@ -5754,10 +5769,11 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
                 return logits, result_cache
         pager = self._working_pager()
         from .basic_ttt_memory import read_logits
+        from .basic_request_adaptation import read_logits as read_request_logits
         with pager.activate() if pager is not None else nullcontext():
             logits, result_cache = self._generation_step_bounded(window, memory_bias, cache)
             logits = _basic_shared_logits(self, None, logits)
-            return read_logits(self, window, logits), result_cache
+            return read_request_logits(self, window, read_logits(self, window, logits)), result_cache
 
     def _isolated_generation_logits(self, window, memory_bias):
         """No-cache reference, optionally using one exact checked Auto lease.
@@ -5782,9 +5798,10 @@ class OmniDecoder(GenerationMetadataOwner, nn.Module):
             output = self.forward(window, memory_bias=memory_bias)
             return output["logits"][:, -1], output["hidden"][:, -1].detach().clone()
         from .basic_ttt_memory import read_logits
+        from .basic_request_adaptation import read_logits as read_request_logits
         logits, state = measured_isolated_prefill(self, window, memory_bias, reference)
         logits = _basic_shared_logits(self, state, logits)
-        return read_logits(self, window, logits), state
+        return read_request_logits(self, window, read_logits(self, window, logits)), state
 
     def _generation_step_bounded(
         self,

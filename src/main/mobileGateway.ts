@@ -3,7 +3,8 @@ import { constants as fsConstants } from "node:fs";
 import { createServer as createHttpServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer, type Server as HttpsServer } from "node:https";
 import { isIP } from "node:net";
-import { networkInterfaces } from "node:os";
+import { freemem, networkInterfaces } from "node:os";
+import { getHeapStatistics } from "node:v8";
 import { basename, join } from "node:path";
 import { once } from "node:events";
 import type { TLSSocket } from "node:tls";
@@ -48,6 +49,8 @@ import { DEFAULT_MINI_BPW, isMiniBpwPreset, miniArchitectureLabel, miniBpwForArc
 import type { InstanceResumeAttachment } from "../shared/instanceLifecycleApi";
 import type { InstanceLifecycleState } from "../shared/instanceLifecycle";
 import type { InheritedTaskFileReview } from "../shared/inheritedTaskFiles";
+import { companionDetailQuery, companionDetailRecords } from "./companionDetailInspection";
+import { CompanionSpillDirectories } from "./companionSpillDirectories";
 import type { WholeBrainInspectionPage, WholeBrainInspectionQuery } from "../shared/wholeBrainInspection";
 import { checkedBestWorkSteeringRequest, type BestWorkSteeringRequest } from "../shared/bestWorkSteering";
 import type { MobileToolReview, MobileToolReviewChoice } from "../shared/mobileToolReview";
@@ -93,16 +96,19 @@ const PAIRING_LIFETIME_MS = 5 * 60_000;
 const FORK_REVIEW_LIFETIME_MS = 2 * 60_000;
 const FORK_WORK_LIFETIME_MS = 4 * 60_000;
 const BROWSER_SESSION_LIFETIME_MS = 30 * 60_000;
-const INHERITED_FILE_REVIEW_LIFETIME_MS = 2 * 60_000;
-const INHERITED_FILE_DIALOG_LIMIT = 4;
+const COMPANION_REVIEW_PAGE_CHARS = 12000;
+const COMPANION_EXACT_REVIEW_LIFETIME_MS = 30 * 60_000;
 const REVIEW_TOKEN = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 
 function ordinaryMobileQuestion(question: UserQuestionRecord): boolean {
-  return question.kind === "task-choice" && !question.suspended && !question.deliveryPolicy && !question.explicitResponseRequired;
+  return question.kind === "task-choice" && !question.suspended &&
+    (!question.deliveryPolicy && !question.explicitResponseRequired ||
+      question.deliveryPolicy === "native-unlearning-consent" && question.explicitResponseRequired === true);
 }
 
 interface MobileRepository {
   readonly root: string;
+  admitMetadataTransfer?(bytes: number, purpose: string): Promise<void>;
   list(): Promise<BrainSummary[]>;
   get(id: string): Promise<BrainDocument>;
   listSnapshots?(brainId: string): Promise<BrainSnapshotSummary[]>;
@@ -171,14 +177,16 @@ interface MobileEvolutionHost {
 }
 
 interface MobileInheritedFilesHost extends Pick<InheritedTaskFiles, "prepare" | "approve"> {
-  /** Only the local Studio dialog may return authority for the exact adoption. */
-  consent(review: InheritedTaskFileReview, labels: { brainName: string; deviceName: string }, signal: AbortSignal): Promise<(() => void) | undefined>;
+  /** Compatibility with older host adapters. Paired reviews never call this
+   * local-dialog hook; exact page authority is issued by Main instead. */
+  consent?(review: InheritedTaskFileReview, labels: { brainName: string; deviceName: string }, signal: AbortSignal): Promise<(() => void) | undefined>;
 }
 
-interface MobileSavedConnectionReview { revision: string; label: string; endpoint: string; }
+interface MobileSavedConnectionReview { revision: string; label: string; endpoint: string; disclosure?: string; }
 interface MobileSavedConnectionHost {
   inspect(brainId: string, serverId: string): Promise<MobileSavedConnectionReview | undefined>;
-  consent(review: MobileSavedConnectionReview, labels: { brainName: string; deviceName: string }, signal: AbortSignal): Promise<(() => void) | undefined>;
+  /** Legacy adapters may provide it; paired source reviews never invoke a Studio dialog. */
+  consent?(review: MobileSavedConnectionReview, labels: { brainName: string; deviceName: string }, signal: AbortSignal): Promise<(() => void) | undefined>;
   reconnect(brainId: string, serverId: string, revision: string, guard: { signal: AbortSignal; assertCurrent(): Promise<void> }): Promise<boolean>;
 }
 type MobileSavedConnectionTarget = { serverId: string; local: MobileSavedConnectionReview };
@@ -187,13 +195,19 @@ interface MobileResumeInspection {
   attachment: InstanceResumeAttachment;
   fileReview?: InheritedTaskFileReview;
   reconnectReview?: MobileSavedConnectionTarget;
+  reconnectRequirements?: InstanceLifecycleState["reconnect"];
+}
+
+function mobileInspectionRevision(value: MobileResumeInspection): string {
+  return createHash("sha256").update(JSON.stringify([mobileResumeRevision(value.attachment), value.reconnectRequirements ?? []])).digest("hex");
 }
 
 function mobileResumeRevision(attachment: InstanceResumeAttachment): string {
   const { brainId, inheritedExecutionId, frontier, companionResuspensionSha256, publishedText, input } = attachment;
   return createHash("sha256").update(JSON.stringify([brainId, inheritedExecutionId, companionResuspensionSha256,
     frontier.turnId, frontier.checkpointId, frontier.inputSha256, frontier.lastStreamSequence,
-    frontier.sampledTokens, frontier.publishedTokens, frontier.phase, publishedText, input])).digest("hex");
+    frontier.sampledTokens, frontier.publishedTokens, frontier.phase, publishedText, input,
+    attachment.priorActions, attachment.nativeAudioInput])).digest("hex");
 }
 
 interface StoredMobileDevice extends MobileGatewayDevice {
@@ -358,13 +372,15 @@ function jsonResponse(response: ServerResponse, status: number, value: unknown):
   response.end(body);
 }
 
-async function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(request: IncomingMessage, admit?: (bytes: number) => Promise<void>): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const rawChunk of request) {
     const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
     bytes += chunk.length;
-    if (bytes > JSON_BODY_LIMIT) throw new HttpError(413, "The JSON request is too large.");
+    if (!Number.isSafeInteger(bytes)) throw new HttpError(413, "The JSON request is too large.");
+    if (admit) await admit(bytes * 12 + 65_536);
+    else if (bytes > JSON_BODY_LIMIT) throw new HttpError(413, "The JSON request is too large.");
     chunks.push(chunk);
   }
   let value: unknown;
@@ -427,12 +443,16 @@ export class MobileGateway {
   private companionAccess?: CompanionAccess;
   private companionRouterActivity?: CompanionRouterActivity;
   private readonly pendingAccessRequests = new Map<AbortController, string>();
-  private readonly inheritedFileReviews = new Map<string, { token: string; brainId: string; reviewId: string; reviewSha256: string; expiresAt: number }>();
   private readonly inheritedConnectionReviews = new Map<string, { token: string; brainId: string; target: MobileSavedConnectionTarget; resumeRevision: string; expiresAt: number }>();
   private inheritedResumeDialogOpen = false;
+  private readonly pairedResumeReviews = new Map<string, { token: string; brainId: string; kind: "file" | "turn" | "connection";
+    revision: string; page: number; text: string; expiresAt: number }>();
+  private readonly reviewedResumeTurns = new Map<string, string>();
   private savedConnectionHost?: MobileSavedConnectionHost;
-  private spillDrivePicker?: (review: { brainId: string; brainName: string; deviceName: string },
+  private spillDrivePicker?: (review: { brainId: string; brainName: string; deviceName: string; directories?: string[] },
     guard: ResourceConfigurationGuard) => Promise<readonly string[] | null>;
+  private readonly spillDirectoryReviews = new CompanionSpillDirectories();
+  private readonly questionReviews = new Map<string, { token: string; requestSha256: string; expiresAt: number; signal: AbortSignal }>();
   private spillDriveReview?: AbortController;
   private readonly combinedMapViewports = new CompanionCombinedViewports();
 
@@ -575,7 +595,8 @@ export class MobileGateway {
     this.combinedMapViewports.retire(deviceId);
     this.forkReviews.delete(deviceId);
     this.nativeMergeReviews.delete(deviceId);
-    this.inheritedFileReviews.delete(deviceId);
+    this.pairedResumeReviews.delete(deviceId);
+    this.reviewedResumeTurns.delete(deviceId);
     this.inheritedConnectionReviews.delete(deviceId);
     this.agentPairings.get(deviceId)?.abort(new Error("The companion pairing is no longer valid."));
     this.agentPairings.delete(deviceId);
@@ -868,8 +889,19 @@ export class MobileGateway {
     return brain;
   }
 
+  private async admitCompanionMetadata(bytes: number, purpose: string): Promise<void> {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new HttpError(409, "The companion metadata size is unavailable.");
+    if (this.repository.admitMetadataTransfer) return this.repository.admitMetadataTransfer(bytes, purpose);
+    // Metadata-only adapters used by embedded hosts and focused fixtures have
+    // no neural allocator. They still must fit real current process/OS RAM.
+    const heap = getHeapStatistics(), heapHeadroom = heap.heap_size_limit - heap.used_heap_size;
+    if (bytes > Math.min(freemem() / 4, heapHeadroom / 2))
+      throw new HttpError(409, "Not enough current memory for this companion metadata review.");
+  }
+
   private async accessControls(request: IncomingMessage, response: ServerResponse, brainId: string,
-    pluginId: string | undefined, device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
+    pluginId: string | undefined, device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined,
+    detail?: { kind: "source"; contentSha256: string } | { kind: "settings" } | { kind: "auth"; authenticationId: string }): Promise<void> {
     const access = this.companionAccess;
     if (!access) throw new HttpError(404, "Plugin and tool permission controls are unavailable on this Studio host.");
     const pairingCurrent = () => {
@@ -889,19 +921,30 @@ export class MobileGateway {
     try {
       current();
       let result: unknown;
-      if (request.method === "GET") result = pluginId ? await access.inspectPlugin(brainId, pluginId) : await access.inspect(brainId, brain);
+      const socket = request.socket as typeof request.socket & { encrypted?: boolean };
+      const trustedCredentialTransport = socket.encrypted === true ||
+        !this.allowLan && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socket.remoteAddress ?? "");
+      if (request.method === "GET") {
+        if (detail?.kind === "source" && pluginId) result = await access.pluginSource(brainId, pluginId, detail.contentSha256);
+        else if (detail?.kind === "settings") result = await access.settingsCatalog(brainId, controller.signal, current);
+        else if (detail?.kind === "auth") {
+          if (!trustedCredentialTransport) throw new HttpError(409, "Provider sign-in needs a pinned HTTPS or same-device connection.");
+          result = await access.authenticationStatus(brainId, device.id, detail.authenticationId);
+        }
+        else result = pluginId ? await access.inspectPlugin(brainId, pluginId) : await access.inspect(brainId, brain);
+      }
       else {
-        const body = await readJson(request);
+        const body = await readJson(request, bytes => this.admitCompanionMetadata(bytes, "receive companion settings source"));
         if (this.spillDriveReview) throw new HttpError(409, "Finish the current Studio drive review first.");
         this.pendingAccessRequests.set(controller, device.id);
-        const socket = request.socket as typeof request.socket & { encrypted?: boolean };
-        const trustedCredentialTransport = socket.encrypted === true ||
-          !this.allowLan && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(socket.remoteAddress ?? "");
-        // The reviewed OAuth flow outlives this HTTP reply, not its paired device.
-        const pairing = body.kind === "google-workspace-sign-in"
-          ? { signal: this.agentPairing(device.id).signal, assertCurrent: pairingCurrent } : undefined;
+        // A paged exact-source review and sign-in outlive an individual HTTP
+        // response, but never their authenticated paired-device lifetime.
+        const pairing = { signal: this.agentPairing(device.id).signal, assertCurrent: pairingCurrent };
         result = await access.change(brain, device, body, current, controller.signal, trustedCredentialTransport, pairing);
       }
+      current();
+      await this.admitCompanionMetadata(Buffer.byteLength(JSON.stringify(result)) * 8 + 65_536,
+        "send companion settings metadata");
       current();
       jsonResponse(response, 200, result);
     } catch (error) {
@@ -1165,25 +1208,14 @@ export class MobileGateway {
         const attached = await this.service.instanceInheritedResumePresentation(brainId, entry.id);
         const { frontier } = attached;
         if (attached.brainId !== brainId || attached.inheritedExecutionId !== entry.id || attached.hostAttached ||
-            frontier.turnId !== entry.turnId || frontier.phase !== "native-text-token-boundary" || frontier.exactSupportedResume !== true ||
+            frontier.turnId !== entry.turnId || !["native-text-token-boundary", "native-private-search-boundary", "native-chat-finalization-boundary"].includes(frontier.phase) || frontier.exactSupportedResume !== true ||
             !/^[a-f0-9]{32}$/.test(frontier.checkpointId) || attached.publishedText !== entry.publishedText ||
             (entry.status === "suspended" && !/^[a-f0-9]{64}$/.test(attached.companionResuspensionSha256 ?? "")) ||
-            attached.nativeAudioInput || attached.priorActions.length !== 0) {
+            !Array.isArray(attached.priorActions)) {
           throw new HttpError(409, "Review this inherited reply and any retained files in Studio before continuing.");
         }
-        if (entry.status === "suspended" && state.reconnect.length) {
-          // Only one Main-recorded connection may be requested. Resource subscriptions,
-          // providers needing sign-in, captures and mixed dependencies are Studio-only.
-          const candidate = state.reconnect[0]!;
-          const serverId = state.reconnect.length === 1 && candidate.kind === "remote-session" && candidate.permissionRequired &&
-            /^mcp:connection:([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/.exec(candidate.id)?.[1];
-          if (serverId && this.savedConnectionHost) {
-            const local = reviewedConnection?.serverId === serverId ? reviewedConnection.local
-              : await this.savedConnectionHost.inspect(brainId, serverId).catch(() => undefined);
-            if (local) return { attachment: attached, reconnectReview: { serverId, local } };
-          }
-          throw new HttpError(409, "Review the saved reply's connections in Studio before continuing.");
-        }
+        const connection = await this.inspectSavedResumeConnection(brainId, attached, state.reconnect, reviewedConnection);
+        if (connection) return connection;
         const review = await this.inheritedResumeFiles.prepare({ brainId, executionId: entry.id }).catch(() => {
           throw new HttpError(409, "Review the current inherited reply and retained files in Studio.");
         });
@@ -1192,17 +1224,31 @@ export class MobileGateway {
           throw new HttpError(409, "The retained files belong to a different saved reply. Review it in Studio.");
         }
         if (review?.state === "review-required") {
-          // Larger disclosures and reconnects need Studio's complete review UI.
-          if (!review.files.length || review.files.length > INHERITED_FILE_DIALOG_LIMIT || state.reconnect.length) {
+          if (!review.files.length) {
             throw new HttpError(409, "Open the inherited reply in Studio to review its retained files.");
           }
-          return { attachment: attached, fileReview: review };
+          return { attachment: attached, fileReview: review, reconnectRequirements: state.reconnect };
         }
-        return { attachment: attached };
+        return { attachment: attached, reconnectRequirements: state.reconnect };
       }
     }
     const inspected = await this.service.instanceResumePresentation?.(brainId);
-    return inspected?.brainId === brainId && !inspected.hostAttached && !inspected.inheritedExecutionId ? { attachment: inspected } : undefined;
+    if (inspected?.brainId !== brainId || inspected.hostAttached || inspected.inheritedExecutionId) return;
+    return await this.inspectSavedResumeConnection(brainId, inspected, state?.reconnect ?? [], reviewedConnection)
+      ?? { attachment: inspected, reconnectRequirements: state?.reconnect ?? [] };
+  }
+
+  private async inspectSavedResumeConnection(brainId: string, attachment: InstanceResumeAttachment,
+    requirements: InstanceLifecycleState["reconnect"], reviewed?: MobileSavedConnectionTarget): Promise<MobileResumeInspection | undefined> {
+    // Only connection handshakes are restarted. Historical tools, subscriptions
+    // and live handles remain explicitly disconnected; their warnings are part
+    // of the exact saved-turn review, never silently acknowledged or replayed.
+    const serverId = requirements.flatMap(item => item.kind === "remote-session"
+      ? [/^mcp:connection:([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})$/.exec(item.id)?.[1]].filter((id): id is string => !!id) : [])[0];
+    if (!serverId) return;
+    const local = reviewed?.serverId === serverId ? reviewed.local : await this.savedConnectionHost?.inspect(brainId, serverId);
+    if (!local) throw new HttpError(409, "The saved connection is unavailable or changing. Review its configured access and sign-in before retrying.");
+    return { attachment, reconnectReview: { serverId, local }, reconnectRequirements: requirements };
   }
 
   private async resumeTurn(request: IncomingMessage, response: ServerResponse, brainId: string, deviceId: string): Promise<void> {
@@ -1216,27 +1262,39 @@ export class MobileGateway {
         (typeof value.executionId !== "string" || !/^[a-f0-9]{64}$/.test(value.executionId)))) {
       throw new HttpError(400, "Review the exact saved turn before resuming.");
     }
-    if (!value) { this.inheritedFileReviews.delete(deviceId); this.inheritedConnectionReviews.delete(deviceId); }
+    if (!value) this.inheritedConnectionReviews.delete(deviceId);
     const inspected = await this.inspectMobileResume(brainId);
     const attachment = inspected?.fileReview || inspected?.reconnectReview ? undefined : inspected?.attachment;
     if (!this.devices.some(device => device.id === deviceId)) throw new HttpError(409, "The pairing was revoked.");
     if (request.method === "GET") {
       if (inspected?.reconnectReview) {
-        const token = randomUUID();
+        const target = inspected.reconnectReview;
         this.agentPairing(deviceId);
-        this.inheritedConnectionReviews.set(deviceId, { token, brainId, target: inspected.reconnectReview,
-          resumeRevision: mobileResumeRevision(inspected.attachment), expiresAt: Date.now() + INHERITED_FILE_REVIEW_LIFETIME_MS });
-        jsonResponse(response, 200, { schemaVersion: 1, resume: null, reconnectReview: { id: token } });
+        const resumeRevision = mobileInspectionRevision(inspected);
+        let sourceDisclosure: unknown = { label: target.local.label, endpoint: target.local.endpoint, revision: target.local.revision };
+        if (target.local.disclosure) { try { sourceDisclosure = JSON.parse(target.local.disclosure); } catch { sourceDisclosure = target.local.disclosure; } }
+        const disclosure = this.pairedResumeReview(deviceId, brainId, "connection",
+          createHash("sha256").update(JSON.stringify([resumeRevision, target.serverId, target.local.revision])).digest("hex"),
+          JSON.stringify({ savedTurn: inspected.attachment.frontier, serverId: target.serverId, source: sourceDisclosure,
+            reconnectRequirements: inspected.reconnectRequirements,
+            notice: "Approve this configured connection only. Other connections are reviewed separately; historical tools, subscriptions and live handles are not replayed. This does not start the saved reply." }, null, 2));
+        this.inheritedConnectionReviews.set(deviceId, { token: disclosure.id, brainId, target,
+          resumeRevision, expiresAt: Date.now() + COMPANION_EXACT_REVIEW_LIFETIME_MS });
+        jsonResponse(response, 200, { schemaVersion: 1, resume: null, reconnectReview: { ...disclosure, route: "connection-review" } });
         return;
       }
       if (inspected?.fileReview) {
-        const { reviewId, reviewSha256, files } = inspected.fileReview;
-        const token = randomUUID();
-        // The preview is one-use and belongs only to this device and brain.
-        // The actual task, retained names, hashes, and consent never leave Studio.
+        const { reviewSha256, files } = inspected.fileReview;
         this.agentPairing(deviceId);
-        this.inheritedFileReviews.set(deviceId, { token, brainId, reviewId, reviewSha256, expiresAt: Date.now() + INHERITED_FILE_REVIEW_LIFETIME_MS });
-        jsonResponse(response, 200, { schemaVersion: 1, resume: null, fileReview: { id: token, fileCount: files.length } });
+        const disclosure = this.pairedResumeReview(deviceId, brainId, "file", reviewSha256,
+          JSON.stringify(inspected.fileReview, null, 2));
+        jsonResponse(response, 200, { schemaVersion: 1, resume: null, fileReview: { ...disclosure, fileCount: files.length } });
+        return;
+      }
+      if (attachment && inspected && this.reviewedResumeTurns.get(deviceId) !== mobileInspectionRevision(inspected)) {
+        jsonResponse(response, 200, { schemaVersion: 1, resume: null, turnReview: this.pairedResumeReview(deviceId,
+          brainId, "turn", mobileInspectionRevision(inspected), JSON.stringify({ ...attachment, reconnectRequirements: inspected.reconnectRequirements,
+            notice: "Review the exact saved input, published reply, historical actions and media receipt. Historical actions are not replayed; approval does not grant new tool permissions." }, null, 2)) });
         return;
       }
       jsonResponse(response, 200, { schemaVersion: 1, resume: attachment
@@ -1244,12 +1302,14 @@ export class MobileGateway {
           ...(attachment.inheritedExecutionId ? { executionId: attachment.inheritedExecutionId } : {}) } : null });
       return;
     }
-    if (inspected?.reconnectReview) throw new HttpError(409, "Studio must reconnect this saved reply's app before it can continue.");
+    if (inspected?.reconnectReview) throw new HttpError(409, "Review and reconnect this saved reply's exact configured app before continuing.");
     if (inspected?.fileReview) throw new HttpError(409, "Studio must approve this saved reply's retained files before it can continue.");
     if (!attachment || attachment.frontier.checkpointId !== value?.checkpointId || attachment.frontier.turnId !== value.turnId ||
         attachment.inheritedExecutionId !== value.executionId) {
       throw new HttpError(409, "The saved turn changed or is already attached in Studio. Review it before resuming.");
     }
+    if (!inspected || this.reviewedResumeTurns.get(deviceId) !== mobileInspectionRevision(inspected))
+      throw new HttpError(409, "Review and confirm the exact saved input before resuming.");
     await this.streamTurn(request, response, brainId, attachment.frontier.turnId, deviceId,
       (signal, admit) => resume(attachment, signal, async () => {
         if (attachment.inheritedExecutionId) {
@@ -1257,7 +1317,7 @@ export class MobileGateway {
           // resume it while the learning association was opening. Never use a
           // newly observed cursor on behalf of this previously reviewed input.
           const current = await this.inspectMobileResume(brainId);
-          if (!current || current.fileReview || current.reconnectReview || mobileResumeRevision(current.attachment) !== mobileResumeRevision(attachment)) {
+          if (!current || current.fileReview || current.reconnectReview || mobileInspectionRevision(current) !== mobileInspectionRevision(inspected)) {
             throw new Error("The inherited reply changed before its host attachment. Review it again in Studio.");
           }
         }
@@ -1267,76 +1327,75 @@ export class MobileGateway {
       }), attachment.publishedText);
   }
 
-  private async requestInheritedFileReview(request: IncomingMessage, response: ServerResponse, brainId: string,
-    device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
-    const host = this.inheritedResumeFiles;
-    if (!host || !this.resumeNative) throw new HttpError(404, "Companion retained-file review is unavailable.");
-    const { reviewId, ...other } = await readJson(request);
-    if (Object.keys(other).length || typeof reviewId !== "string" || !REVIEW_TOKEN.test(reviewId))
-      throw new HttpError(400, "Request the current saved-file review from Studio.");
-    const preview = this.inheritedFileReviews.get(device.id);
-    if (!preview || preview.token !== reviewId || preview.brainId !== brainId || preview.expiresAt <= Date.now())
-      throw new HttpError(409, "This saved-file review is no longer current. Check Resume again.");
-    if (this.inheritedResumeDialogOpen) throw new HttpError(409, "Another saved-reply review is already open in Studio.");
-    this.inheritedFileReviews.delete(device.id);
-    const disconnected = new AbortController(), abort = () => disconnected.abort();
-    const signal = AbortSignal.any([disconnected.signal, this.agentPairing(device.id).signal, AbortSignal.timeout(INHERITED_FILE_REVIEW_LIFETIME_MS)]);
+  private pairedResumeReview(deviceId: string, brainId: string, kind: "file" | "turn" | "connection", revision: string, text: string) {
+    let review = this.pairedResumeReviews.get(deviceId);
+    if (!review || review.brainId !== brainId || review.kind !== kind || review.revision !== revision || review.expiresAt <= Date.now()) {
+      review = { token: randomUUID(), brainId, kind, revision, text, page: 0,
+        expiresAt: Date.now() + COMPANION_EXACT_REVIEW_LIFETIME_MS };
+      this.pairedResumeReviews.set(deviceId, review);
+    }
+    const disclosure = review.text.slice(review.page * COMPANION_REVIEW_PAGE_CHARS, (review.page + 1) * COMPANION_REVIEW_PAGE_CHARS);
+    return { id: review.token, disclosure, page: review.page + 1,
+      pageCount: Math.max(1, Math.ceil(review.text.length / COMPANION_REVIEW_PAGE_CHARS)),
+      pageSha256: createHash("sha256").update(JSON.stringify([review.token, review.revision, review.page, disclosure])).digest("hex") };
+  }
+
+  private async confirmPairedResumeReview(request: IncomingMessage, response: ServerResponse, brainId: string,
+    device: StoredMobileDevice, kind: "file" | "turn", listener: HttpServer | HttpsServer | undefined) {
+    const value = await readJson(request), review = this.pairedResumeReviews.get(device.id);
+    const selectedPage = review?.page;
     const assertCurrent = () => {
       const browser = this.browserSessions.get(device.id);
-      if (signal.aborted || !listener || listener !== this.server || response.destroyed || !this.devices.includes(device) ||
-          browser && browser.expiresAt <= Date.now()) throw new HttpError(409, "The requesting companion pairing or review ended.");
+      if (!listener || listener !== this.server || response.destroyed || !this.devices.includes(device) ||
+          browser && browser.expiresAt <= Date.now() || !review || review.expiresAt <= Date.now())
+        throw new HttpError(409, "The companion review expired or pairing ended.");
     };
-    const inspect = async () => {
-      const current = await this.inspectMobileResume(brainId);
-      assertCurrent();
-      if (!current?.fileReview || current.fileReview.reviewId !== preview.reviewId || current.fileReview.reviewSha256 !== preview.reviewSha256)
-        throw new HttpError(409, "The exact saved-file review changed. Check Resume again.");
-      return { attachment: current.attachment, review: current.fileReview };
-    };
-    this.inheritedResumeDialogOpen = true;
-    response.once("close", abort);
-    try {
-      assertCurrent();
-      const brain = await this.requireReadyBrain(brainId);
-      const { attachment, review } = await inspect();
-      if (brain.id !== brainId) throw new HttpError(409, "The selected brain changed.");
-      const assertStudioConsent = await host.consent(review, { brainName: brain.name, deviceName: device.name }, signal);
-      assertCurrent();
-      if (!assertStudioConsent) {
-        jsonResponse(response, 200, { schemaVersion: 1, status: "declined" });
-        return;
-      }
-      if (mobileResumeRevision(attachment) !== mobileResumeRevision((await inspect()).attachment)) throw new HttpError(409, "The saved reply changed. Check Resume again.");
-      const exactAuthority = () => { assertCurrent(); assertStudioConsent(); };
-      exactAuthority();
-      const receipt = await host.approve({ brainId, reviewId: review.reviewId, reviewSha256: review.reviewSha256 }, exactAuthority);
-      if (receipt.brainId !== brainId || receipt.executionId !== review.executionId || receipt.rootTurnId !== review.rootTurnId ||
-          receipt.reviewId !== review.reviewId || receipt.reviewSha256 !== review.reviewSha256)
-        throw new Error("Unexpected retained-file adoption receipt.");
-      jsonResponse(response, 200, { schemaVersion: 1, status: "approved" });
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(409, "Studio could not confirm the exact saved-file decision. Check its status before retrying.");
-    } finally {
-      this.inheritedResumeDialogOpen = false;
-      response.off("close", abort);
+    assertCurrent();
+    if (!review || review.brainId !== brainId || review.kind !== kind || value.reviewId !== review.token || value.confirmed !== true ||
+        Object.keys(value).sort().join(",") !== "confirmed,pageSha256,reviewId" ||
+        value.pageSha256 !== this.pairedResumeReview(device.id, brainId, kind, review.revision, review.text).pageSha256)
+      throw new HttpError(409, "Review the current exact page before confirming.");
+    const current = await this.inspectMobileResume(brainId);
+    assertCurrent();
+    if (this.pairedResumeReviews.get(device.id) !== review || review.page !== selectedPage)
+      throw new HttpError(409, "This exact page has already been confirmed or replaced.");
+    if (!current || (kind === "file" ? current.fileReview?.reviewSha256 : mobileInspectionRevision(current)) !== review.revision)
+      throw new HttpError(409, "The saved reply or retained manifest changed. Review it again.");
+    if ((review.page + 1) * COMPANION_REVIEW_PAGE_CHARS < review.text.length) {
+      review.page++;
+      review.expiresAt = Date.now() + COMPANION_EXACT_REVIEW_LIFETIME_MS;
+      jsonResponse(response, 200, { schemaVersion: 1, status: "more" });
+      return;
     }
+    // Consume before adoption so duplicate requests cannot grant authority twice.
+    this.pairedResumeReviews.delete(device.id);
+    if (kind === "file") {
+      const exact = current.fileReview!;
+      const receipt = await this.inheritedResumeFiles!.approve({ brainId, reviewId: exact.reviewId, reviewSha256: exact.reviewSha256 }, assertCurrent);
+      if (receipt.brainId !== brainId || receipt.executionId !== exact.executionId || receipt.rootTurnId !== exact.rootTurnId ||
+          receipt.reviewSha256 !== exact.reviewSha256) throw new HttpError(409, "The retained-file adoption receipt differs from the reviewed manifest.");
+    } else this.reviewedResumeTurns.set(device.id, review.revision);
+    jsonResponse(response, 200, { schemaVersion: 1, status: "approved" });
   }
 
   private async requestInheritedConnectionReview(request: IncomingMessage, response: ServerResponse, brainId: string,
     device: StoredMobileDevice, listener: HttpServer | HttpsServer | undefined): Promise<void> {
     const host = this.savedConnectionHost;
     if (!host || !this.resumeNative) throw new HttpError(404, "Companion connection review is unavailable.");
-    const { reviewId, ...other } = await readJson(request);
-    if (Object.keys(other).length || typeof reviewId !== "string" || !REVIEW_TOKEN.test(reviewId))
-      throw new HttpError(400, "Request the current Studio connection review.");
+    const value = await readJson(request), { reviewId, pageSha256, confirmed } = value;
+    if (Object.keys(value).sort().join(",") !== "confirmed,pageSha256,reviewId" || typeof reviewId !== "string" ||
+        !REVIEW_TOKEN.test(reviewId) || typeof pageSha256 !== "string" || !/^[a-f0-9]{64}$/.test(pageSha256) || confirmed !== true)
+      throw new HttpError(400, "Review and explicitly confirm the current exact connection page.");
     const preview = this.inheritedConnectionReviews.get(device.id);
     if (!preview || reviewId !== preview.token || brainId !== preview.brainId || preview.expiresAt <= Date.now())
       throw new HttpError(409, "This connection review is no longer current. Check Resume again.");
-    if (this.inheritedResumeDialogOpen) throw new HttpError(409, "Another saved-reply review is already open in Studio.");
-    this.inheritedConnectionReviews.delete(device.id);
+    const review = this.pairedResumeReviews.get(device.id), selectedPage = review?.page;
+    if (!review || review.kind !== "connection" || review.brainId !== brainId || review.token !== preview.token ||
+        pageSha256 !== this.pairedResumeReview(device.id, brainId, "connection", review.revision, review.text).pageSha256)
+      throw new HttpError(409, "The exact connection page changed or has already been confirmed.");
+    if (this.inheritedResumeDialogOpen) throw new HttpError(409, "Another saved connection is currently reconnecting.");
     const disconnected = new AbortController(), abort = () => disconnected.abort();
-    const signal = AbortSignal.any([disconnected.signal, this.agentPairing(device.id).signal, AbortSignal.timeout(INHERITED_FILE_REVIEW_LIFETIME_MS)]);
+    const signal = AbortSignal.any([disconnected.signal, this.agentPairing(device.id).signal, AbortSignal.timeout(COMPANION_EXACT_REVIEW_LIFETIME_MS)]);
     const assertPairing = () => {
       const browser = this.browserSessions.get(device.id);
       if (signal.aborted || !listener || listener !== this.server || response.destroyed || !this.devices.includes(device) ||
@@ -1346,7 +1405,7 @@ export class MobileGateway {
       const current = await this.inspectMobileResume(brainId, known);
       assertPairing();
       if (!current?.reconnectReview || current.reconnectReview.serverId !== preview.target.serverId ||
-          current.reconnectReview.local.revision !== preview.target.local.revision || mobileResumeRevision(current.attachment) !== preview.resumeRevision)
+          current.reconnectReview.local.revision !== preview.target.local.revision || mobileInspectionRevision(current) !== preview.resumeRevision)
         throw new HttpError(409, "The exact connection or saved reply changed. Check Resume again.");
       return current.reconnectReview;
     };
@@ -1357,19 +1416,22 @@ export class MobileGateway {
       const brain = await this.requireReadyBrain(brainId);
       const target = await requireHead();
       if (brain.id !== brainId) throw new HttpError(409, "The selected brain changed.");
-      const assertConsent = await host.consent(target.local, { brainName: brain.name, deviceName: device.name }, signal);
-      assertPairing();
-      if (!assertConsent) { jsonResponse(response, 200, { schemaVersion: 1, status: "declined" }); return; }
-      await requireHead();
-      const assertCurrent = async () => { assertPairing(); assertConsent(); await requireHead(target); assertConsent(); };
+      if (this.pairedResumeReviews.get(device.id) !== review || review.page !== selectedPage)
+        throw new HttpError(409, "This exact connection page was already confirmed or replaced.");
+      if ((review.page + 1) * COMPANION_REVIEW_PAGE_CHARS < review.text.length) {
+        review.page++; review.expiresAt = Date.now() + COMPANION_EXACT_REVIEW_LIFETIME_MS;
+        jsonResponse(response, 200, { schemaVersion: 1, status: "more" }); return;
+      }
+      this.pairedResumeReviews.delete(device.id); this.inheritedConnectionReviews.delete(device.id);
+      const assertCurrent = async () => { assertPairing(); await requireHead(target); assertPairing(); };
       await assertCurrent();
       const reconnected = await host.reconnect(brainId, target.serverId, target.local.revision, { signal, assertCurrent });
       assertPairing();
-      if (!reconnected) throw new HttpError(409, "Studio did not restore the connection. Check it on that host.");
+      if (!reconnected) throw new HttpError(409, "The configured host did not confirm an established connection. Review its current sign-in or access.");
       jsonResponse(response, 200, { schemaVersion: 1, status: "reconnected" });
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      throw new HttpError(409, "Studio could not confirm the saved app connection. Check it on that host.");
+      throw new HttpError(409, "The exact saved connection did not complete. Review its current sign-in or configured access and retry; no prior tool was replayed.");
     } finally {
       this.inheritedResumeDialogOpen = false;
       response.off("close", abort);
@@ -1497,13 +1559,21 @@ export class MobileGateway {
     jsonResponse(response, 200, { schemaVersion: 1, reviews });
   }
 
-  private async listQuestions(response: ServerResponse, brainId: string): Promise<void> {
+  private async listQuestions(response: ServerResponse, brainId: string, deviceId: string): Promise<void> {
     if (!this.questions) throw new HttpError(404, "Mobile questions are unavailable.");
     await this.requireReadyBrain(brainId);
     const pending = await this.questions.list(brainId, { status: "pending" });
     jsonResponse(response, 200, { schemaVersion: 1, questions: pending.filter(ordinaryMobileQuestion)
-      .map(({ id, requestSha256, prompt, detail, mode, options, minSelections, maxSelections, allowOther }) =>
-        ({ id, requestSha256, prompt, detail, mode, options, minSelections, maxSelections, allowOther })) });
+      .map(({ id, requestSha256, prompt, detail, mode, options, minSelections, maxSelections, allowOther, explicitResponseRequired }) => {
+        let reviewToken: string | undefined;
+        if (explicitResponseRequired) {
+          reviewToken = randomUUID();
+          this.questionReviews.set(`${deviceId}:${brainId}:${id}`, { token: reviewToken, requestSha256,
+            expiresAt: Date.now() + 10 * 60_000, signal: this.agentPairing(deviceId).signal });
+        }
+        return { id, requestSha256, prompt, detail, mode, options, minSelections, maxSelections, allowOther,
+          ...(reviewToken ? { reviewToken, explicitResponseRequired: true } : {}) };
+      }) });
   }
 
   private async lifecycle(request: IncomingMessage, response: ServerResponse, brainId: string, deviceId: string): Promise<void> {
@@ -1574,7 +1644,8 @@ export class MobileGateway {
     const body = await readJson(request), { mode, percent, contextTokens, ramAutoIncrease } = body;
     requireCurrent();
     const keys = Object.keys(body).sort().join(",");
-    const driveRequest = keys === "configSha256,confirmed,requestSpillDrives";
+    const driveRequest = keys === "configSha256,confirmed,requestSpillDrives" ||
+      keys === "configSha256,confirmed,requestSpillDrives,spillDirectories";
     const storageOnly = keys === "configSha256,confirmed,storage";
     const toggle = keys === "configSha256,confirmed,contextTokens,mode,percent,ramAutoIncrease";
     if (typeof body.configSha256 !== "string" || !/^[a-f0-9]{64}$/.test(body.configSha256))
@@ -1616,6 +1687,7 @@ export class MobileGateway {
     response.once("close", abort);
     try {
       if (response.destroyed) controller.abort();
+      let verifyDirectories: (() => Promise<void>) | undefined;
       const assertCurrent = async () => {
         requireCurrent();
         if (driveRequest) {
@@ -1627,14 +1699,19 @@ export class MobileGateway {
           requireCurrent();
           controller.signal.throwIfAborted();
         }
+        await verifyDirectories?.();
       };
       const guard = { expectedConfigSha256: configSha256, signal: controller.signal, assertCurrent };
       if (driveRequest) {
         this.spillDriveReview = controller;
         this.pendingAccessRequests.set(controller, device.id);
         await assertCurrent();
-        const paths = await this.spillDrivePicker!({ brainId, brainName: brain.name, deviceName: device.name }, guard);
-        if (!paths) throw new HttpError(409, "No spill drives were approved on Studio.");
+        const directories = body.spillDirectories === undefined ? undefined : await this.spillDirectoryReviews.consume(
+          brainId, device.id, configSha256, body.spillDirectories, assertCurrent);
+        verifyDirectories = directories?.assertCurrent;
+        const paths = await this.spillDrivePicker!({ brainId, brainName: brain.name, deviceName: device.name,
+          ...(directories ? { directories: directories.paths } : {}) }, guard);
+        if (!paths) throw new HttpError(409, "No spill folders were approved.");
         await assertCurrent();
         proposed = appendCompanionAuthorizedSpillDirectories(config, paths);
       }
@@ -1835,9 +1912,10 @@ export class MobileGateway {
     const mapToken = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
     const keys = [...params.keys()];
     if (keys.some(key => !["regionId", "cursor", "view", "moduleId", "row", "ownerId", "subjectId"].includes(key)) || new Set(keys).size !== keys.length ||
-        !["topology", "combined", "combined-pathway", "modules", "rows", "connections", "controls", "owners", "owner"].includes(view) && !isCompanionSubstrateView(view) ||
+        !["topology", "combined", "combined-pathway", "modules", "rows", "connections", "controls", "owners", "owner", "inspect"].includes(view) && !isCompanionSubstrateView(view) ||
         (view === "combined" || isCombinedPathway) && regionId !== null ||
-        (view === "pathway" ? !companionPathwayPair(subjectId)
+        (view === "inspect" ? !subjectId || subjectId.length > 16384 || /[\0\r\n]/.test(subjectId)
+          : view === "pathway" ? !companionPathwayPair(subjectId)
           : isCombinedPathway ? !subjectId || !mapToken.test(subjectId) || cursor !== null && !mapToken.test(cursor)
           : view === "activation-band" ? !companionActivationBand(subjectId)
           : view === "region-neurons" ? !companionRegionNeurons(subjectId)
@@ -1857,6 +1935,17 @@ export class MobileGateway {
     this.pendingAccessRequests.set(controller, device.id);
     try {
       assertCurrent();
+      if (view === "inspect") {
+        let query: WholeBrainInspectionQuery;
+        try { query = companionDetailQuery(subjectId); } catch (error) { throw new HttpError(400, error instanceof Error ? error.message : "Invalid inspection filters."); }
+        const page = await this.service.queryWholeBrain(brainId, { ...query, pageSize: 16, ...(cursor ? { cursor } : {}) }, controller.signal);
+        assertCurrent();
+        if (page.brainId !== brainId || !page.evidence.snapshotConsistent) throw new HttpError(409, "The committed inspection source changed.");
+        jsonResponse(response, 200, { schemaVersion: 1, regionId: regionId ?? "root", view, subjectId,
+          available: page.catalog.available || page.cortex !== null || page.substrate !== null, reason: page.catalog.reason,
+          records: companionDetailRecords(page), nextCursor: page.nextCursor });
+        return;
+      }
       if (view === "combined") {
         const { graph, records, nextCursor } = await this.combinedMapViewports.read(device.id, brainId,
           brainArchitectureChoice(brain.config) === "mini", cursor,
@@ -2169,7 +2258,8 @@ export class MobileGateway {
     if (!this.questions) throw new HttpError(404, "Mobile questions are unavailable.");
     await this.requireReadyBrain(brainId);
     const body = await readJson(request);
-    if (Object.keys(body).sort().join(",") !== "requestSha256,response" ||
+    const keys = Object.keys(body).sort().join(",");
+    if (keys !== "requestSha256,response" && keys !== "requestSha256,response,reviewToken" ||
         typeof body.requestSha256 !== "string" || !/^[a-f0-9]{64}$/.test(body.requestSha256) ||
         !body.response || typeof body.response !== "object" || Array.isArray(body.response)) {
       throw new HttpError(400, "Send an answer to the exact question you opened.");
@@ -2179,9 +2269,25 @@ export class MobileGateway {
       const original = await this.questions.get(brainId, questionId);
       if (original.brainId !== brainId || original.requestSha256 !== body.requestSha256 || !ordinaryMobileQuestion(original) ||
           !this.devices.some(device => device.id === deviceId)) {
-        throw new Error("This question changed or requires review in Studio.");
+        throw new Error("This question changed. Open and review it again.");
       }
-      answered = await this.questions.respond({ brainId, questionId, response: body.response as UserQuestionResponse });
+      const listener = this.server, key = `${deviceId}:${brainId}:${questionId}`;
+      const review = original.explicitResponseRequired ? this.questionReviews.get(key) : undefined;
+      let claimed = false;
+      const current = () => {
+        const browser = this.browserSessions.get(deviceId);
+        if (response.destroyed || !listener || listener !== this.server || !this.devices.some(device => device.id === deviceId) ||
+            browser && browser.expiresAt <= Date.now()) throw new Error("The companion pairing ended before confirmation.");
+        if (original.explicitResponseRequired && (!review || review.token !== body.reviewToken ||
+            review.requestSha256 !== body.requestSha256 || review.expiresAt <= Date.now() || review.signal.aborted ||
+            !claimed && this.questionReviews.get(key) !== review)) throw new Error("Review and explicitly confirm the current question.");
+      };
+      current();
+      // Reserve once before awaiting the serial writer. Repeated checks at its
+      // actual publication barrier keep this same authority, not a fresh token.
+      if (review) { this.questionReviews.delete(key); claimed = true; }
+      answered = await this.questions.respond({ brainId, questionId, response: body.response as UserQuestionResponse },
+        { requestSha256: original.requestSha256, assertCurrent: current });
     } catch (error) {
       throw new HttpError(409, asErrorMessage(error));
     }
@@ -2626,6 +2732,24 @@ export class MobileGateway {
       await this.lifecycle(request, response, requireId(lifecycleMatch[1], "brain id"), device.id);
       return;
     }
+    const spillDirectoriesMatch = /^\/v1\/brains\/([^/]+)\/resources\/spill-directories$/u.exec(path);
+    if (request.method === "GET" && spillDirectoriesMatch) {
+      const brainId = requireId(spillDirectoriesMatch[1], "brain id");
+      const brain = await this.requireReadyBrain(brainId);
+      if (!this.spillDrivePicker) throw new HttpError(404, "Host spill-folder selection is unavailable.");
+      const assertCurrent = () => {
+        const browser = this.browserSessions.get(device.id);
+        if (!requestServer || requestServer !== this.server || !this.devices.includes(device) ||
+            browser && browser.expiresAt <= Date.now()) throw new HttpError(409, "The companion pairing ended.");
+      };
+      const listing = await this.spillDirectoryReviews.browse({ brainId, deviceId: device.id,
+        configSha256: resourceConfigurationHash(brain.config), path: url.searchParams.get("path") ?? undefined,
+        offset: url.searchParams.has("offset") ? Number(url.searchParams.get("offset")) : undefined },
+        { signal: this.agentPairing(device.id).signal, assertCurrent });
+      await this.admitCompanionMetadata(Buffer.byteLength(JSON.stringify(listing)) * 8 + 65536,
+        "review companion host spill folders");
+      assertCurrent(); if (response.destroyed) return; jsonResponse(response, 200, listing); return;
+    }
     const resourcesMatch = /^\/v1\/brains\/([^/]+)\/resources$/u.exec(path);
     if ((request.method === "GET" || request.method === "POST") && resourcesMatch) {
       await this.resources(request, response, requireId(resourcesMatch[1], "brain id"), device);
@@ -2639,6 +2763,16 @@ export class MobileGateway {
     const brainSettingsMatch = /^\/v1\/brains\/([^/]+)\/settings$/u.exec(path);
     if (brainSettingsMatch && (request.method === "GET" || request.method === "POST")) {
       await this.brainSettings(request, response, requireId(brainSettingsMatch[1], "brain id"), device.id);
+      return;
+    }
+    const accessSource = /^\/v1\/brains\/([^/]+)\/access\/plugins\/([^/]+)\/source$/u.exec(path);
+    const accessSettings = /^\/v1\/brains\/([^/]+)\/access\/settings$/u.exec(path);
+    const accessAuth = /^\/v1\/brains\/([^/]+)\/access\/auth\/([^/]+)$/u.exec(path);
+    if (request.method === "GET" && (accessSource || accessSettings || accessAuth)) {
+      await this.accessControls(request, response, requireId((accessSource ?? accessSettings ?? accessAuth)![1], "brain id"),
+        accessSource ? requireId(accessSource[2], "plugin id") : undefined, device, requestServer,
+        accessSource ? { kind: "source", contentSha256: url.searchParams.get("contentSha256") ?? "" }
+          : accessAuth ? { kind: "auth", authenticationId: requireId(accessAuth[2], "authentication id") } : { kind: "settings" });
       return;
     }
     const accessMatch = /^\/v1\/brains\/([^/]+)\/access(?:\/plugins\/([^/]+))?$/u.exec(path);
@@ -2704,7 +2838,7 @@ export class MobileGateway {
     }
     const questionsMatch = /^\/v1\/brains\/([^/]+)\/questions$/u.exec(path);
     if (request.method === "GET" && questionsMatch) {
-      await this.listQuestions(response, requireId(questionsMatch[1], "brain id"));
+      await this.listQuestions(response, requireId(questionsMatch[1], "brain id"), device.id);
       return;
     }
     const answerMatch = /^\/v1\/brains\/([^/]+)\/questions\/([^/]+)\/respond$/u.exec(path);
@@ -2749,7 +2883,12 @@ export class MobileGateway {
     }
     const fileReviewMatch = /^\/v1\/brains\/([^/]+)\/resume\/file-review$/u.exec(path);
     if (request.method === "POST" && fileReviewMatch) {
-      await this.requestInheritedFileReview(request, response, requireId(fileReviewMatch[1], "brain id"), device, requestServer);
+      await this.confirmPairedResumeReview(request, response, requireId(fileReviewMatch[1], "brain id"), device, "file", requestServer);
+      return;
+    }
+    const turnReviewMatch = /^\/v1\/brains\/([^/]+)\/resume\/review$/u.exec(path);
+    if (request.method === "POST" && turnReviewMatch) {
+      await this.confirmPairedResumeReview(request, response, requireId(turnReviewMatch[1], "brain id"), device, "turn", requestServer);
       return;
     }
     const connectionReviewMatch = /^\/v1\/brains\/([^/]+)\/resume\/connection-review$/u.exec(path);

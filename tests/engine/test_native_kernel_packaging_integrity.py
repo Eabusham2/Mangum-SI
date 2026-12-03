@@ -233,7 +233,7 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
         self.assertLess(build.index(runtime_hook), build.index("--paths"))
 
     def test_windows_worker_closed_stdout_diagnostic_is_owned_bounded_and_preserves_failure(self):
-        smoke = (ROOT / "scripts/smoke-engine.ps1").read_text()
+        smoke = (ROOT / "scripts/checks/smoke-engine.ps1").read_text()
         self.assertLess(smoke.index("$Worker.StandardError.ReadToEndAsync()"), smoke.index("function Invoke-WorkerRpc"))
         # Inspect only this diagnostic function; the next independent function
         # owns failure cleanup and may correctly terminate the exact child.
@@ -312,7 +312,7 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
                 self.assertNotIn("OWNED_PRIVATE", output.getvalue())
 
     def test_windows_stdio_probe_uses_real_transport_seam_but_no_neural_import_or_execution(self):
-        path = ROOT / "scripts/windows-stdio-probe.py"
+        path = ROOT / "scripts/checks/windows-stdio-probe.py"
         body = ast.parse(path.read_text())
         imports = [node.names[0].name if isinstance(node, ast.Import) else node.module
             for node in body.body if isinstance(node, (ast.Import, ast.ImportFrom))]
@@ -340,7 +340,7 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
 
     def test_windows_probe_precedes_heavy_freeze_without_substituting_actual_health(self):
         build = (ROOT / "scripts/build-engine.ps1").read_text()
-        smoke = (ROOT / "scripts/smoke-engine.ps1").read_text()
+        smoke = (ROOT / "scripts/checks/smoke-engine.ps1").read_text()
         self.assertLess(build.index("--name omni-stdio-probe"), build.index("--name omni-engine"))
         self.assertLess(build.index("-HealthOnly -StdioProbe"), build.index("--name omni-engine"))
         self.assertNotIn("--collect-all torch", build[:build.index("--name omni-engine")])
@@ -353,7 +353,7 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
         self.assertIn('if ($HealthOnly) {\n  $StartInfo.Environment["OMNI_WORKER_STARTUP_DIAGNOSTICS"] = "1"', smoke)
 
     def test_windows_smoke_uses_bom_free_bytes_and_framework_cleanup_preserves_original_failure(self):
-        smoke = (ROOT / "scripts/smoke-engine.ps1").read_text()
+        smoke = (ROOT / "scripts/checks/smoke-engine.ps1").read_text()
         self.assertIn('[System.Text.UTF8Encoding]::new($false)', smoke)
         self.assertIn('$InputEncodingProperty = $StartInfo.GetType().GetProperty("StandardInputEncoding")', smoke)
         modern = smoke.split('if ($null -ne $InputEncodingProperty) {', 1)[1].split('}', 1)[0]

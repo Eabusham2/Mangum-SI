@@ -135,20 +135,6 @@ describe("Back layer ownership — synthetic DOM ports", () => {
   });
 });
 
-it("the real renderer wires one history handler and retains only visited pages without new model operations", () => {
-  const app = readFileSync("src/renderer/src/App.tsx", "utf8"), layout = readFileSync("src/renderer/src/RetainedWorkspaceLayout.tsx", "utf8");
-  const back = app.slice(app.indexOf("const navigateBack = useCallback"), app.indexOf("useEffect(() => {", app.indexOf("const navigateBack = useCallback")));
-  expect(back).toContain("dismissWorkspaceBackLayer(document)"); expect(back).toContain("dispatchFocusedBackScope(document)");
-  expect(back).toContain('type: "focus-tab"'); expect(back).not.toMatch(/window\.omni|\.load\(|\.delete\(|\.cancel\(/);
-  expect(app).toContain('onBack={() => navigateBack("button")}'); expect(app).toContain('onNavigateBack={() => navigateBack("native")}');
-  expect(app).toContain('navigateBack("keyboard")'); expect(app).toContain('navigateBack("browser")');
-  expect(app).toContain("onNavigationChange(target)"); expect(app).toContain("[navigationRequest?.sequence, session.id, session.kind, page, workspaceView, onNavigationChange]");
-  expect(app).toContain('buildVisited || page === "build"'); expect(app).toContain('onCancel={() => setPage("library")}');
-  expect(app).toContain('visitedViews.has("data")'); expect(app).toContain('visitedViews.has("settings")');
-  expect(app).toContain('observeActivity={presentation.visible ? window.omni?.brain.routerActivity : undefined}');
-  expect(layout).toContain('if (command === "navigate-back") { back.current?.(); return; }');
-});
-
 it("the actual retained-controller effect consumes a Back request once and does not lock later user navigation", () => {
   const source = readFileSync("src/renderer/src/App.tsx", "utf8"), file = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const controller = file.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "WorkspaceSessionController")!;

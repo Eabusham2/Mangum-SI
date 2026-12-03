@@ -1,14 +1,10 @@
 # Runtime training parsers and pre-chat review
 
-Internal contract and evidence note, October 15, 2026. The parser source owner
-has reported final source freeze for JSONL and ordered mixed image/audio/video
-output, including fail-visible cached receipts and a live origin guard for host
-work which continues after `execute()` returns. This note records those scoped
-boundaries, not completion of all R243, a trained capability, or packaged parser
-acceptance. The documentation lane inspected source but reran no tests, parser,
-model, provider, package, or host effect. Public documentation remains unchanged.
+Reviewed runtime parsers transform selected source bytes into JSONL or ordered
+image, audio and video assets. Parser preparation and host-action review are
+separate from native ingestion and learning.
 
-## Scope and source owners
+## Parser selection and execution
 
 The runtime-stream branch uses the existing isolated JavaScript plugin runtime;
 it does not replace Omni's native brain or the pure WebAssembly parser branch.
@@ -19,10 +15,9 @@ it does not replace Omni's native brain or the pure WebAssembly parser branch.
 | `wasm-stream` | Import-free, bounded WASM transformer; no host-tool bridge | JSONL |
 | `runtime-stream` | Exact reviewed `runtimeModules` body in a dedicated sandbox renderer; declared host tools remain permissioned | JSONL, or typed image/audio/video assets in a media-only native archive |
 
-`declaration-only` does not execute a transformer. The pure WASM contract remains
-in [executable-training-parsers.md](executable-training-parsers.md); that older
-document's broader remaining-scope paragraph predates this runtime-stream slice.
-It is not being rewritten or taught as part of this internal note.
+`declaration-only` does not execute a transformer. See
+[executable training parsers](executable-training-parsers.md) for the separate
+pure WASM contract.
 
 Relevant source is `src/shared/{plugins,pluginRuntime,types}.ts`,
 `src/main/{pluginCatalog,pluginService,pluginRuntimeBootstrap,pluginRuntimeService,
@@ -176,8 +171,7 @@ portable artifact. Reviewed retries receive the same boundary. A stopped module,
 changed package/access revision, revoked capability, changed operands or aborted
 owner makes the guard reject. Each detached consumer must invoke that guard at
 its own effect/publication boundaries. This supplements, and never replaces,
-ToolExecutor's current policy and user review; the two fake cases do not prove a
-real detached mutation consumer.
+ToolExecutor's current policy and user review.
 
 `PluginRuntimeParserProgress` carries exact parser/source identity, byte and
 record counts, state and message. `waiting-for-approval` can carry safe
@@ -240,95 +234,16 @@ Stop/revocation can prevent remaining work and clean partial owned output, but
 cannot undo already-completed host effects or already-committed neural records.
 Imported/copied module bytes and historical receipts are not live permissions.
 
-## Scoped evidence as reported by the implementation owner
+## Verification and unsupported output
 
-This documentation lane did not rerun these checks. Counts below describe the
-reported runs; an affected case is not an additional distinct case.
+Focused tests exercise bounded record streaming, page-spanning records, mixed
+media custody, approval and guarded retries. The bounded Electron JSONL check
+used generated input and a synthetic review; it did not run a real host effect
+or neural worker. Typed media checks classify MIME and container signatures;
+full decode acceptance belongs to native ingestion. Additional formats need an
+explicit validator, extension and native decoder mapping.
 
-| Reported phase | Result and boundary |
-| --- | --- |
-| Original adapter boundary | 3/3 focused fixtures; tiny host/protocol data, no model |
-| Cleanup and source replacement | 2/2 targeted cases |
-| Record spanning output pages | 1/1 targeted case; not large native ingestion |
-| Serialized approval transition | 1/1 affected case |
-| Interrupted transaction-stable host call | 1/1 focused fake retained-effect case; not a real external effect |
-| Early asynchronous output failure | 1/1 new targeted case, 49 ms; prior six skipped |
-| Mixed typed media custody and native archive handoff | 6/6 focused source/fake-host cases across `pluginRuntimeMediaSpool.test.ts` and `pluginRuntimeMediaParser.test.ts`; mixed image/audio/video, exact cache reuse and zero-assets behavior, no neural worker |
-| Detached runtime-origin authority | 2/2 focused fake queued-context cases in `pluginRuntimeOriginAuthority.test.ts`; capability/revision/operand/Stop/abort and post-await revocation, no real detached effect |
-| Final source compiler/whitespace checks | Owner reported Node/Web TypeScript and scoped diff check clean; root also reported coordinated Node/Web compilation clean with picker/manager/main wiring |
-
-The source owner confirmed the final guarded receipt semantics at freeze. Its
-focused fixtures are in `tests/pluginRuntimeStreamParser.test.ts` and
-`tests/pluginRuntimeParserEffects.test.ts`; the new media and origin-guard
-selectors are `tests/pluginRuntimeMediaSpool.test.ts`,
-`tests/pluginRuntimeMediaParser.test.ts`, and
-`tests/pluginRuntimeOriginAuthority.test.ts`. Root's separate synthetic approval
-presentation evidence is linked above, rather than counted as a parser execution.
-
-## Remaining acceptance and unsupported output
-
-- The bounded owned Electron JSONL parser path is proven only with generated
-  bytes, a synthetic catalog/review and no real effect or neural worker. Actual
-  initial-Build learning, hard Stop at each phase, packages and other OSes remain.
-- Typed binary media custody is source/fake-host tested only. No actual native
-  image/audio/video decoder, modality update, checkpoint/restart or learned
-  quality was run. Pre-custody checks classify declared MIME/kind and container
-  signatures; full decode acceptance still belongs to ordinary native ingestion.
-- The admitted MIME set above is intentionally finite. Other formats need an
-  explicit validator/extension/native decoder mapping rather than being called
-  universally supported.
-- The split-record fixture establishes page-boundary handling, not a genuinely
-  large-record full native ingestion or every resource-pressure envelope.
-- Real host-effect interruption, hard-crash/lost-ACK recovery, and copied/merged
-  pending-authority adoption need their own full-chain evidence. The stable-ID
-  fake effect case does not certify every ToolExecutor adapter or remote service.
-- Initial Build through pre-chat review, actual parser, native learning and
-  source receipt has not run end to end. Structural records and clean compilers
-  do not establish understanding, parameter-learning quality or recall quality.
-- Packaged platform/hostile-package qualification and whole-app overlay stacking
-  remain separate from the scoped source and synthetic component checks.
-- New brains, corpus training and the disposable merged-native resume fixture
-  remain explicitly deferred by the user; this note does not begin those tasks
-  or relabel that deferral as an implementation failure.
-
-## Deferred public documentation draft and teaching plan
-
-No public file or pack is changed here. Once the source/acceptance boundary is
-approved for publication, the proposed edits are:
-
-1. `plugins.md`: document the separate runtime-stream declaration, exact module/
-   format capability, `registerParser` push/drain signatures, nested host policy,
-   guarded source identity, JSONL pages and typed media assets. Preserve the pure
-   WASM no-tools boundary rather than weakening it to match runtime modules.
-2. `USER_GUIDE.md`: explain optional source preparation and exact host review
-   before chat; distinguish parser byte coverage from native learning. Do not
-   promise automatic grants, a blocking tool quiz or implicit model Load.
-3. `INTEGRATIONS.md`: distinguish main-only activation/step methods from trusted
-   review APIs, their identity/progress/provenance DTOs and later native receipts.
-4. `executable-training-parsers.md`: add a separate runtime-stream section and
-   update only the now-outdated runtime-parser remaining-scope statements while
-   retaining the actual WASM ABI and its own evidence limits.
-
-Candidate public user wording, **not yet published or taught**:
-
-> A reviewed runtime parser can transform a selected source into JSONL records
-> or typed native image/audio/video assets.
-> Any host action still follows the instance's current permissions and may ask
-> for approval during source preparation, even before chat opens. Parser progress
-> reports source coverage; the normal learning process runs afterward.
-
-Candidate SDK wording, **not yet published or taught**:
-
-> Register one `push` and one `drain` handler for the exact training-parser
-> session. Consume the supplied byte pages, return bounded output pages, and
-> finish after the final empty push. JSONL uses output pages; media uses ordered
-> asset start/chunk/end messages and never substitutes captions for raw bytes.
-> Host calls use the declared capability and
-> current policy; parser sessions cannot create UI, publish tools or persist
-> general runtime state.
-
-No documentation-pack version is reserved by this internal note. A later stable
-public update must retain the existing public record set, recalculate exact
-content/pack hashes, and add its own declaration check. No teaching runs now,
-and internal bug history or synthetic evidence claims must not be baked into
-user-facing teaching prose.
+Initial Build through review, parsing and native learning has not been shown end
+to end here. Large inputs under pressure, real effect interruption, hard-crash
+recovery, copied or merged pending-authority cases, and packaged-platform
+operation require separate evidence.

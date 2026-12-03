@@ -15,7 +15,6 @@ from one sender would supersede one another under the existing cancellation
 contract. It installs the complete new viewport only after matching the whole
 owner/snapshot and validating the combined projection. Failure keeps the old
 consistent graph. Instance change/dispose/supersession fences late results.
-The React checklist informed this lifecycle and bounded-state composition.
 
 Unified layer controls show parameters/owners, ideas/neurons and connections
 together. Actual matrix records show logical-parameter counts separately from
@@ -42,8 +41,7 @@ must match the selected band.
 
 ## Real assembly member cursor
 
-Previously relationshipsPaged could omit an oversized list without a real exact
-member cursor. membersOf now traverses the original neuron and child-assembly
+`membersOf` traverses the original neuron and child-assembly
 arrays. Its receipt binds parent, total, global offset, member kind/ID and the
 original per-array ordinal. Two indexed ordinal seeks avoid walking all prior
 members on each page. The whole-map HMAC cursor authenticates owner, snapshot
@@ -79,28 +77,13 @@ and can take significant time. Synapse tensors retain their existing admitted
 complete-shard decoding path. Large-state throughput, first-index latency,
 all-region live joins and all-platform/package behavior remain unproved here.
 
-## Exact bounded evidence
+## Verification limits
 
-New tests/engine/test_inspection_multiresolution.py has six distinct
-constructor-free JSON/SQLite cases. Four passed across initial/affected runs:
-actual groups/sign counts and directed contacts; real member cursor/endpoints
-and snapshot/filter fence; cancellation cleanup; and 5,001-member streaming.
-The last guard initially had a test-only bytes/string spy error; corrected,
-it passed alone in 0.161 s. A native packed-ID/exact-band case passed alone,
-then its explicit-band variant plus a new changed-index-custody case passed
-2/2 in 0.177 s. No tensor/model/native brain was constructed; package imports
-may import Torch/class definitions, which is not neural execution evidence.
+The historical multiresolution fixture exercised real JSON/SQLite index and
+cursor behavior without constructing a model. It covered directed
+contacts, exact member paging, cancellation, bounded streaming and changed
+index custody. `tests/wholeBrainMapPresentation.test.tsx` covers combined
+view state, serial hydration, generation fencing and pathway receipts.
 
-New tests/wholeBrainMultiresolution.test.tsx passed four pure combined-view,
-aggregate/member, serial hydration and owner/generation cases in 22 ms. One
-additional exact band/ordered-pathway receipt case passed alone in 3 ms, with
-the first four skipped. Renaming this renderer-facing file from .ts to .tsx
-corrected its Node/no-JSX compilation placement, not product behavior.
-
-The inert production-map fixture now has concurrent parameter/idea/aggregate
-layers, source-band/pathway controls and three exact one-record member pages.
-Root owns visual inspection; this lane did not launch Electron or claim the
-new flows visually passed. Syntax/scoped whitespace checks passed. Coordinated
-compiler and large-state/all-region/platform/package acceptance stay separate.
-Public corpus pack 20 is unchanged. No model Load/creation/training, provider,
-hardware bench, build, CI, Git mutation or old broad suite was performed.
+These checks do not establish visual behavior in Electron, live neural joins,
+large-state performance or packaged-platform acceptance.

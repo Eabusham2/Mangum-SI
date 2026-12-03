@@ -14,7 +14,7 @@ _FORMAT = "omni-mini-application-checkpoint-1"
 _EXECUTION_SOURCES = (
     "mini_adaptive_application.py", "mini_application_checkpoint.py", "mini_argument_learning.py",
     "mini_checkpoint_context.py", "mini_curriculum_heads.py", "mini_decoder_checkpoint.py",
-    "mini_decoder_growth.py", "mini_expert_growth_layout.py",
+    "mini_decoder_growth.py", "mini_expert_growth_layout.py", "mini_nap_recycling.py",
     "mini_connected_cache_admission.py",
     "mini_dialogue_learning.py", "mini_experience_learning.py", "mini_forest_checkpoint.py",
     "mini_linear_acceleration.py", "mini_littlebit.py", "mini_littlebit_batch.py", "mini_littlebit_learning.py",

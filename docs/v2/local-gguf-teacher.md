@@ -1,11 +1,8 @@
 # Local GGUF teachers
 
-R158 adds an external local teacher-data producer, not a foreign Omni runtime,
-checkpoint conversion, Q/A lookup, or an alternative learned identity. The
-native brain remains its existing ground-up state. Existing API-teacher code
-and secure bring-your-own-key settings are separate and unchanged by this lane.
-No provider request, model download, training run or real GGUF inference was
-performed during this implementation.
+A local GGUF teacher produces training data. It does not replace the native
+ground-up brain, convert another checkpoint, or serve as an answer lookup.
+API teachers and their API-key settings are separate.
 
 ## User and tool path
 
@@ -140,23 +137,11 @@ it offers a new reviewed selection/job rather than a false Resume grant.
 
 ## Focused evidence and open qualification
 
-38 distinct backend cases passed across bounded runs; closed cases were not
-repeated merely to inflate totals:
-
-- 8 real-supervisor scheduling cases with constructor-free synthetic transport.
-- 11 protocol/metadata/actual tiny owned-child cases; no real teacher model.
-- 8 actual small SQLite/filesystem source, lost-ACK and portability cases.
-- 10 orchestrator cases using explicitly synthetic teacher/native receipts around
-  actual SQLite/files/manifests, including a tiny owned help-only executable,
-  selected-file hash cancellation, immutable publish and multi-epoch accounting.
-- 1 separate pre-spawn regression: current policy was revoked during async
-  setup; the boundary recheck refused spawn and both prepared owned FDs closed
-  (9ms test time). The earlier 37 cases were not rerun for this followup.
-
-These tests do **not** establish real supported-runtime generation, native
-parameter-change/retention quality, Windows/macOS/Linux packaged acceptance,
-external-model license rights, GPU performance or the full API/media teacher
-scope of R063/R239. The four presentation cases and synthetic-host computer-use
-checks are recorded separately in [local-teacher-ui.md](local-teacher-ui.md).
-Final shared compiler evidence will be recorded at the coordinated source
-freeze; no CI, package, release, model run or commit occurred in this lane.
+Backend fixtures use synthetic teacher and native receipts, small local
+SQLite/filesystem state and tiny owned processes. They cover scheduling,
+transport, selected-file cancellation, pre-spawn revocation, durable custody,
+lost acknowledgments, multi-epoch accounting and portability. See
+[UI evidence](local-teacher-ui.md) for synthetic-host presentation checks.
+These checks do not establish real GGUF generation, native learning or
+retention quality, packaged behavior on any platform, external-model license
+rights, or GPU performance.

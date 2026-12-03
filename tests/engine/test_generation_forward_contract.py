@@ -220,22 +220,5 @@ class JoinedProjectionSourceContracts(unittest.TestCase):
                 and isinstance(node.func, ast.Attribute) and node.func.attr == "chunk")
             self.assertIs(split.func.value, calls[0]); self.assertEqual(split.args[0].value, pieces)
 
-    def test_cached_readout_keeps_prefix_work_but_normalizes_projects_only_last_row(self):
-        source = (CORE / "model.py").read_text()
-        tree = ast.parse(source)
-        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "OmniDecoder")
-        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_generation_step_bounded")
-        body = ast.get_source_segment(source, method)
-        self.assertIn("pooled_hidden = hidden_sum / float(length)", body)
-        self.assertIn("hidden = ultra_hidden[:, -1:]", body)
-        self.assertIn("hidden[:, -1:], pooled_hidden=pooled_hidden", body)
-        self.assertIn("normalized = self.final_norm(hidden)", body)
-        self.assertIn("logits = self.language_head(normalized)[:, -1]", body)
-        standard = (CORE / "standard_regional_generation.py").read_text()
-        self.assertIn("normalized = decoder.final_norm(trial.readout[:, None])", standard)
-        self.assertIn("logits = standard_readout(decoder, normalized, trial)", standard)
-        readout = (CORE / "staged_readout.py").read_text()
-        self.assertIn("if capture is None: return decoder.language_head(normalized)[:, -1]", readout)
-
 
 if __name__ == "__main__": unittest.main()

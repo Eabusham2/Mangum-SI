@@ -57,27 +57,16 @@ Review records and immutable receipts are stored in prefixed tables in the exist
 
 These are unsanitized operational records, including file associations. A future privacy-cleaned copy must inspect these records together with attachment/scope custody; it must not assume that removing one live registry row anonymizes all historical associations.
 
-## Focused evidence and limits
+## Verification limits
 
-On 2026-10-13, `tests/inheritedTaskFiles.test.ts` passed **13 distinct new host cases** across three targeted runs:
+`tests/inheritedTaskFiles.test.ts` uses temporary files, sealed workspace
+inventories and SQLite registries with synthetic native-context callbacks. It
+covers exact initial, warm and nested file sets, read-only preparation, lost
+acknowledgements, revocation during reads, corruption and dormant portability.
+Host policy cases verify the dedicated reviewed read while ordinary file tools
+are Off, without changing global policy or allowing model argument tokens to
+authorize host-file access.
 
-- First ten: 1.918 seconds of tests, 2.83 seconds total.
-- Two additional nested-merge and metadata-only cases: 485 milliseconds, 1.29 seconds total; the previous ten were skipped.
-- One additional production main-owner rejection hook: 174 milliseconds, 1.85 seconds total; the previous twelve were skipped.
-
-The tests use actual temporary files, sealed workspace inventories and SQLite registries with explicitly **synthetic native-context callbacks**. They cover initial/warm/nested exact file sets, readonly prepare/no grant, original bytes and unchanged retired bindings, current ownership/policy/epoch, lost ACK, revoke during awaited reads, corruption, original-turn projection, dormant portability and metadata-only historical lookup. The earlier warm-scope twenty cases were not rerun.
-
-Final shared Node typecheck completed successfully after the Steer fixture typing fixes; this lane reused that result rather than starting a duplicate compiler. Its final Web typecheck and whitespace check also passed. None of those checks exercises a live neural decoder or constitutes CI/package acceptance.
-
-Not performed: real neural inherited-cursor/file-tool end-to-end use, model loading/training/generation, device capture, provider calls, packaged-platform acceptance, CI, commit or release. The coordinator owns the App review panel and its actual UI check. Source/host evidence does not claim that native/model or UI acceptance is complete.
-
-October17 policy extension adds two distinct real temporary-files/SQLite host
-cases. One verifies exact reviewed reads while Off and unchanged global policy;
-one passes through real ToolExecutor policy/intent/dispatch fences, rejects
-model argument tokens and host-file access, and checks revocation. They passed
-in160ms and206ms respectively across selected runs, without rerunning the13
-closed cases. Two affected static review-render cases passed34ms. The first
-ToolExecutor fixture attempt failed because its synthetic directory basename
-did not match the declared owner; the fixture was corrected to the production
-owner invariant, with no production intent guard weakened. These are not a
-live native decoder or screenshot-based UI proof.
+These host and static presentation checks do not establish live native
+inherited-cursor use, interactive review behavior or packaged-platform
+acceptance.

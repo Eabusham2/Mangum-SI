@@ -37,7 +37,7 @@ const validWait = (value) => Number.isSafeInteger(value) && value >= 1 && value 
 const validQuestionTimeout = (row) => row && id(row.revision) && typeof row.timeoutEnabled === "boolean" && validWait(row.timeoutSeconds);
 const draftAvailable = (value) => typeof value === "string" && value.length > 0 && value.length <= 4096;
 const validConnections = (value) => value && revision(value.revision) &&
-  rows(value.providers, row => row && id(row.provider) && typeof row.label === "string" && ["fixed", "public-https"].includes(row.endpointMode)) &&
+  rows(value.providers, row => row && id(row.provider) && typeof row.label === "string" && typeof row.endpointMode === "string") &&
   rows(value.channels, row => row && ["assistant", "reviewer"].includes(row.channel) && value.providers.some(provider => provider.provider === row.provider) &&
     typeof row.label === "string" && (row.endpoint === null || typeof row.endpoint === "string") && typeof row.model === "string" &&
     typeof row.enabled === "boolean" && Number.isInteger(row.maxOutputTokens));
@@ -58,12 +58,49 @@ export function createCompanionAccess({ get, post, context, operation, status })
   const path = (owner) => "/v1/brains/" + encodeURIComponent(owner.brainId) + "/access";
   const identity = (row) => ({ pluginId: row.pluginId, contentSha256: row.contentSha256, catalogRevision: row.revision });
   const validOwner = (reply, owner) => reply && reply.schemaVersion === 1 && reply.brainId === owner.brainId;
-  const reset = () => { area.replaceChildren(); area.hidden = true; };
+  let cancelPendingReview;
+  const reset = () => { cancelPendingReview?.(); area.replaceChildren(); area.hidden = true; };
+
+  function reviewPage(owner, review) {
+    if (!review || !id(review.id) || !hash(review.pageSha256) || !Number.isInteger(review.page) ||
+        !Number.isInteger(review.pageCount) || review.page < 1 || review.page > review.pageCount ||
+        typeof review.detail !== "string" || !["brain", "installation"].includes(review.scope)) throw incompatible();
+    return new Promise(resolve => {
+      const dialog = make("dialog"), detail = make("pre", review.detail);
+      detail.style.whiteSpace = "pre-wrap";
+      detail.style.overflowWrap = "anywhere";
+      let settled = false;
+      const finish = confirmed => {
+        if (settled) return;
+        settled = true; cancelPendingReview = undefined;
+        dialog.close(); dialog.remove(); resolve(confirmed && current(owner));
+      };
+      cancelPendingReview = () => finish(false);
+      dialog.append(make("h2", "Review page " + review.page + " of " + review.pageCount),
+        make("p", review.scope === "installation" ? "Applies to this Studio installation" : "Applies to this brain"), detail,
+        button("Decline change", () => finish(false)), button("Approve this exact page", () => finish(true)));
+      dialog.addEventListener("cancel", event => { event.preventDefault(); finish(false); });
+      document.body.append(dialog); dialog.showModal();
+    });
+  }
+
+  async function reviewedRequest(owner, body) {
+    let result = await post(path(owner), body);
+    while (current(owner) && validOwner(result, owner) && result.state === "review-required") {
+      const review = result.review, confirmed = await reviewPage(owner, review);
+      if (!current(owner)) return;
+      result = await post(path(owner), { kind: "confirm-review", reviewId: review.id,
+        pageSha256: review.pageSha256, confirmed });
+    }
+    if (!current(owner)) return;
+    if (!validOwner(result, owner) || !["applied", "declined", "inspected"].includes(result.state)) throw incompatible();
+    return result;
+  }
 
   async function change(owner, change, pluginId) {
     if (!current(owner)) return;
-    status("Review this exact change in the Studio window within 45 seconds.");
-    const result = await post(path(owner), change);
+    status("Preparing the exact change for review here.");
+    const result = await reviewedRequest(owner, change);
     if (!current(owner)) return;
     if (!validOwner(result, owner) || !["applied", "declined"].includes(result.state)) throw incompatible();
     const drafting = change.kind === "plugin-draft";
@@ -80,10 +117,90 @@ export function createCompanionAccess({ get, post, context, operation, status })
     else await showAccess(owner);
   }
 
+  async function showAdvancedSettings(owner) {
+    const reply = await get(path(owner) + "/settings");
+    if (!current(owner)) return;
+    const catalog = reply?.catalog;
+    if (!validOwner(reply, owner) || !catalog || !rows(catalog.operations, row => row && id(row.id) &&
+        typeof row.label === "string" && typeof row.scope === "string" && typeof row.mutates === "boolean" &&
+        row.inputSchema && typeof row.inputSchema === "object")) throw incompatible();
+    const panel = make("details"), choice = make("select"), schema = make("pre"), result = make("pre"), editor = make("textarea");
+    panel.open = true;
+    choice.setAttribute("aria-label", "Registered settings operation");
+    choice.replaceChildren(...catalog.operations.map(row => new Option(row.label + " · " + row.id, row.id)));
+    Object.assign(editor, { value: "{}", rows: 12, spellcheck: false });
+    editor.setAttribute("aria-label", "Operation arguments JSON object");
+    for (const view of [schema, result]) { view.style.whiteSpace = "pre-wrap"; view.style.overflowWrap = "anywhere"; }
+    const selected = () => catalog.operations.find(row => row.id === choice.value);
+    const execute = button("Inspect", () => operation(async () => {
+      const operationRow = selected();
+      if (!operationRow || !current(owner)) return;
+      const args = JSON.parse(editor.value);
+      if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Enter a JSON object for the operation arguments.");
+      const response = await reviewedRequest(owner, { kind: "studio-setting", operation: operationRow.id,
+        action: operationRow.mutates ? "change" : "inspect", arguments: args });
+      if (!current(owner)) return;
+      result.textContent = JSON.stringify(response, null, 2);
+      status(response.state === "declined" ? "Change declined." : response.state === "inspected" ? "Inspection returned." : "Reviewed setting applied.");
+    }));
+    const update = () => {
+      const row = selected();
+      schema.textContent = row ? "Scope: " + row.scope + "\n" + JSON.stringify(row.inputSchema, null, 2) : "No registered operations.";
+      execute.textContent = row?.mutates ? "Review exact setting change" : "Inspect";
+      execute.disabled = !row;
+    };
+    choice.onchange = update; update();
+    const output = make("details"); output.open = true; output.append(make("summary", "Actual server result (select text to copy)"), result);
+    panel.append(make("summary", "Advanced settings"), make("p", "Only registered typed settings operations are available. Native module configure/revoke uses the same source-bound review."),
+      choice, schema, editor, execute, output);
+    area.replaceChildren(make("legend", "Advanced settings"), panel,
+      button("Back to access controls", () => operation(() => showAccess(owner))));
+  }
+
   function requestGoogleWorkspace(owner, { revision }) {
-    if (!current(owner) || !window.confirm("Ask Studio to open Google Workspace sign-in in its own browser? " +
-      "Signing in can replace the shared Google account on this Studio installation. Studio must approve the request first.")) return;
-    return operation(() => change(owner, { kind: "google-workspace-sign-in", revision, confirmed: true }));
+    return operation(() => startAuthentication(owner, "google-workspace", { revision }));
+  }
+
+  const authentication = (reply) => reply?.authentication ?? reply?.result?.authentication ?? reply?.result;
+  async function startAuthentication(owner, provider, options = {}) {
+    const response = await reviewedRequest(owner, { kind: "auth-start", provider, ...options });
+    if (!current(owner) || response.state === "declined") return;
+    showAuthentication(owner, authentication(response));
+  }
+  function showAuthentication(owner, auth) {
+    if (!auth || !id(auth.id) || !["codex-cli", "claude-cli", "google-workspace", "mcp-oauth"].includes(auth.provider) ||
+        !["starting", "waiting", "complete", "cancelled", "error"].includes(auth.state)) throw incompatible();
+    const pending = ["starting", "waiting"].includes(auth.state), details = make("pre", JSON.stringify(auth, null, 2));
+    details.style.whiteSpace = "pre-wrap"; details.style.overflowWrap = "anywhere";
+    const links = [auth.authUrl, auth.verificationUrl].filter(Boolean).map(address => {
+      const url = new URL(address), hosts = auth.provider === "google-workspace" ? ["accounts.google.com"] : auth.provider === "codex-cli"
+        ? ["chatgpt.com", "auth.openai.com", "auth0.openai.com"] : ["claude.ai", "console.anthropic.com", "platform.claude.com", "auth.anthropic.com"];
+      if (url.protocol !== "https:" || url.username || url.password || auth.provider !== "mcp-oauth" && !hosts.includes(url.hostname)) throw incompatible();
+      return Object.assign(make("a", "Open official provider sign-in"), { href: url.href, target: "_blank", rel: "noopener noreferrer" });
+    });
+    const callback = Object.assign(make("textarea"), { rows: 4, autocomplete: "off", spellcheck: false,
+      placeholder: auth.provider === "claude-cli" ? "Paste Claude’s single authorization code" : "Paste the complete final localhost callback address" });
+    const submit = button("Complete this sign-in", () => operation(async () => {
+      const value = callback.value.trim(); callback.value = "";
+      const result = await post(path(owner), { kind: "auth-callback", authenticationId: auth.id, callbackUrl: value });
+      if (current(owner)) showAuthentication(owner, authentication(result));
+    }));
+    area.replaceChildren(make("legend", "Provider-owned sign-in · " + auth.provider),
+      make("p", "Credentials stay in the installed provider. Sign-in does not enable a model or grant tools."), details,
+      ...(auth.userCode ? [make("p", "Device code: " + auth.userCode)] : []), ...links,
+      ...(pending && auth.callbackRequired ? [callback, submit] : []),
+      button("Refresh sign-in status", () => operation(async () => {
+        const reply = await get(path(owner) + "/auth/" + encodeURIComponent(auth.id));
+        if (!validOwner(reply, owner)) throw incompatible();
+        if (current(owner)) showAuthentication(owner, authentication(reply));
+      })),
+      ...(pending ? [button("Cancel this sign-in", () => operation(async () => {
+        const result = await post(path(owner), { kind: "auth-cancel", authenticationId: auth.id });
+        if (current(owner)) showAuthentication(owner, authentication(result));
+      }))] : []), button(pending ? "Back and cancel this sign-in" : "Back to access controls", () => operation(async () => {
+        if (pending) await post(path(owner), { kind: "auth-cancel", authenticationId: auth.id });
+        if (current(owner)) await showAccess(owner);
+      })));
   }
 
   function showMcpRename(owner, settings, row) {
@@ -104,7 +221,9 @@ export function createCompanionAccess({ get, post, context, operation, status })
       make("p", mcpScope(row.scope) + " · " + row.id),
       ...(row.connected === undefined ? [] : [make("p", row.connected ? "Connected for this brain." : "No live connection for this brain.")]),
       ...(reconnect ? [make("p", "Studio can review the exact configured endpoint before reconnecting. This does not sign in or run tools."), reconnect] : []),
-      make("p", "Studio reviews the old and new names. This only changes the display name; use plain text without paths, URLs, or credentials."),
+      ...(row.canRequestSignIn === true && hash(row.oauthRevision) ? [button("Sign in with configured MCP provider", () => operation(() =>
+        startAuthentication(owner, "mcp-oauth", { serverId: row.id, revision: row.oauthRevision })))] : []),
+      make("p", "Review the old and new names here. This only changes the display name; use plain text without paths, URLs, or credentials."),
       field, request, button("Back to access controls", () => operation(() => showAccess(owner))));
     name.focus();
   }
@@ -123,7 +242,7 @@ export function createCompanionAccess({ get, post, context, operation, status })
     label.append(notifications);
     const selection = () => ({ ...Object.fromEntries(fields.map(({ key, select }) => [key, select.value])),
       notificationsEnabled: notifications.checked });
-    const request = button("Request save in Studio", () => operation(() =>
+    const request = button("Review and save", () => operation(() =>
       change(owner, { kind: "studio-interface", revision: settings.revision, ...selection() })));
     const update = () => { request.disabled = !Object.entries(selection()).some(([key, value]) => settings[key] !== value); };
     for (const field of fields) field.select.onchange = update;
@@ -144,7 +263,7 @@ export function createCompanionAccess({ get, post, context, operation, status })
     switchLabel.append(enabled); timeLabel.append(duration);
     const changed = () => validWait(duration.valueAsNumber) &&
       (duration.valueAsNumber !== settings.timeoutSeconds || enabled.checked !== settings.timeoutEnabled);
-    const request = button("Request save in Studio", () => {
+    const request = button("Review and save", () => {
       if (!changed()) return;
       return operation(() => change(owner, { kind: "question-timeout", revision: settings.revision,
         timeoutEnabled: enabled.checked, timeoutSeconds: duration.valueAsNumber }));
@@ -163,13 +282,13 @@ export function createCompanionAccess({ get, post, context, operation, status })
     Object.assign(editor, { value: template, rows: 14, spellcheck: false, autocapitalize: "off", autocomplete: "off" });
     editor.className = "companion-plugin-source";
     label.append(editor);
-    const request = button("Request save in Studio", () => operation(() => change(owner,
+    const request = button("Review and save", () => operation(() => change(owner,
       { kind: "plugin-draft", source: editor.value, target: plugin ? identity(plugin) : null }, plugin?.pluginId)));
     editor.oninput = () => { request.disabled = !editor.value.trim(); };
     area.replaceChildren(make("legend", plugin ? "Draft a new version of " + plugin.label : "Draft a plugin"),
       button("Back to access controls", () => operation(() => plugin ? showPlugin(owner, plugin.pluginId) : showAccess(owner))),
-      make("p", (plugin ? "Enter a new version number and supply the complete source; the installed source is not downloaded. " : "Edit the starter or paste a complete package. ") +
-        "Use small text packages without credentials. Larger packages, binary parsers, and trusted modules use Studio’s plugin maker. Studio reviews the full source before saving. Nothing is enabled."),
+      make("p", (plugin ? "Enter a new version number and supply the complete source. " : "Edit the starter or paste a complete package. ") +
+        "Import text, native backend/application/training modules as package JSON with complete source. Review every server page here. Saving does not enable code; activation uses the same safety gate."),
       label, request);
     editor.focus();
   }
@@ -177,22 +296,25 @@ export function createCompanionAccess({ get, post, context, operation, status })
   function showCredential(owner, provider) {
     if (!current(owner)) return;
     const input = make("input"), label = make("label", "API key");
+    const endpoint = Object.assign(make("input"), { value: provider.endpoint ?? "", placeholder: "Optional custom/local API base URL", type: "url" });
     Object.assign(input, { type: "password", maxLength: 8192, autocomplete: "off", spellcheck: false, autocapitalize: "off" });
     label.append(input);
-    const submit = button("Request save in Studio", () => operation(async () => {
+    const submit = button("Review and save", () => operation(async () => {
       if (!current(owner) || !input.value.trim()) return;
       const credential = input.value;
       input.value = "";
       submit.disabled = true;
-      await change(owner, { kind: "model-credential", provider: provider.provider, revision: provider.revision, credential });
+      await change(owner, { kind: "model-credential", provider: provider.provider, revision: provider.revision, credential,
+        ...(endpoint.value.trim() ? { endpoint: endpoint.value.trim() } : {}) });
     }));
     submit.disabled = true;
     input.oninput = () => { submit.disabled = !input.value.trim(); };
     area.replaceChildren(make("legend", provider.configured ? "Replace " + provider.label + " key" : "Save " + provider.label + " key"),
-      make("p", "Studio must approve this change. The existing key is never sent here, and saving does not enable a model."),
-      label, submit, ...(provider.configured && provider.canRemove ? [button("Request key removal in Studio", () => {
+      make("p", "Review the exact change here. The existing key is never sent here, and saving does not enable a model."),
+      endpoint, label, submit, ...(provider.configured && provider.canRemove ? [button("Request key removal in Studio", () => {
         input.value = "";
-        return operation(() => change(owner, { kind: "model-credential-remove", provider: provider.provider, revision: provider.revision }));
+        return operation(() => change(owner, { kind: "model-credential-remove", provider: provider.provider, revision: provider.revision,
+          ...(endpoint.value.trim() ? { endpoint: endpoint.value.trim() } : {}) }));
       })] : []), button("Back to access controls", () => {
         input.value = ""; return operation(() => showAccess(owner));
       }));
@@ -206,16 +328,22 @@ export function createCompanionAccess({ get, post, context, operation, status })
     provider.setAttribute("aria-label", "Provider");
     provider.replaceChildren(...settings.providers.map(item => new Option(item.label, item.provider)));
     provider.value = row.provider;
-    const model = Object.assign(make("input"), { value: row.model, maxLength: 200, spellcheck: false });
+    const model = Object.assign(make("input"), { value: row.model, spellcheck: false });
     const endpoint = Object.assign(make("input"), { type: "url", value: row.endpoint ?? "", maxLength: 2048 });
     const endpointField = field("API base URL", endpoint);
     const output = Object.assign(make("input"), { type: "number", min: "1", max: "65536", step: "1", value: String(row.maxOutputTokens) });
     const enabled = Object.assign(make("input"), { type: "checkbox", checked: row.enabled });
-    const custom = () => settings.providers.find(item => item.provider === provider.value)?.endpointMode === "public-https";
-    const submit = button("Request save in Studio", () => operation(() => change(owner, {
+    const custom = () => ["loopback", "public-https"].includes(settings.providers.find(item => item.provider === provider.value)?.endpointMode);
+    const cli = Object.assign(make("input"), { value: row.cliExecutable ?? "", spellcheck: false });
+    const resident = Object.assign(make("input"), { type: "number", min: "0", step: "1", value: row.localResidentBytes == null ? "" : String(row.localResidentBytes) });
+    const context = Object.assign(make("input"), { value: row.context == null ? "" : JSON.stringify(row.context), spellcheck: false });
+    const submit = button("Review and save", () => operation(() => change(owner, {
       kind: "model-connection", channel: row.channel, provider: provider.value, revision: settings.revision,
       endpoint: custom() ? endpoint.value.trim() : null, model: model.value.trim(),
-      enabled: enabled.checked, maxOutputTokens: output.valueAsNumber
+      enabled: enabled.checked, maxOutputTokens: output.valueAsNumber,
+      ...(cli.value.trim() ? { cliExecutable: cli.value.trim() } : {}),
+      ...(resident.value ? { localResidentBytes: resident.valueAsNumber } : {}),
+      ...(context.value.trim() ? { context: JSON.parse(context.value) } : {})
     })));
     const refresh = () => {
       const changed = provider.value !== row.provider || custom() && endpoint.value.trim() !== row.endpoint;
@@ -228,14 +356,20 @@ export function createCompanionAccess({ get, post, context, operation, status })
     for (const input of [provider, endpoint, model, enabled, output]) input.oninput = refresh;
     refresh();
     area.replaceChildren(make("legend", channelLabel(row.channel) + " model connection"),
-      make("p", "A new provider or URL starts disabled. Set local server addresses, sign-in, and RAM reservations in Studio."),
+      make("p", "Optional helper model, not Omni’s brain. A new provider or URL starts disabled. Local/private URLs, model paths, CLI executables and memory reservations are reviewed here."),
       field("Provider", provider), endpointField, field("Model ID", model), field("Maximum output tokens", output),
+      field("CLI executable (optional)", cli), field("Local resident bytes (optional)", resident),
+      field("Context JSON (includeTask, includeActivity, maxCharacters; optional)", context),
       field("Enabled", enabled), submit,
+      ...(["codex-cli", "claude-cli"].includes(provider.value) ? [button("Sign in with installed CLI", () => operation(() =>
+        startAuthentication(owner, provider.value, { method: provider.value === "codex-cli" ? "device" : "browser",
+          ...(cli.value.trim() ? { executable: cli.value.trim() } : {}),
+          ...(resident.value ? { localResidentBytes: resident.valueAsNumber } : {}) })))] : []),
       button("Back to access controls", () => operation(() => showAccess(owner))));
   }
 
   function reviewAgentFamily(owner, family, action, preview, choices = {}) {
-    if (!current(owner) || !window.confirm(preview + "\n\nStudio must approve this exact change.")) return;
+    if (!current(owner) || !window.confirm(preview + "\n\nReview the full server detail here before approving.")) return;
     return operation(() => change(owner, { kind: "agent-family-policy", action, confirmed: true,
       policyRevision: family.policyRevision, configSha256: family.configSha256, ...choices }));
   }
@@ -263,7 +397,7 @@ export function createCompanionAccess({ get, post, context, operation, status })
       if (next.enabled !== family.enabled || next.maximum !== family.maximum ||
           next.branchOverrideEnabled !== family.branchOverrideEnabled) return next;
     };
-    const submit = button("Request save in Studio", () => {
+    const submit = button("Review and save", () => {
       const next = pending();
       if (!next) return;
       const restrictive = family.enabled && (!next.enabled || next.maximum < family.maximum);
@@ -338,7 +472,7 @@ export function createCompanionAccess({ get, post, context, operation, status })
     const credentials = reply.modelCredentials ?? [];
     for (const row of reply.permissions) {
       const field = make("div"), { label, select } = levelPicker(row);
-      const request = button("Request change in Studio", () => operation(() => change(owner,
+      const request = button("Review change here", () => operation(() => change(owner,
         { kind: "permission", toolId: row.toolId, level: select.value, policyRevision: reply.policyRevision })));
       request.disabled = true;
       select.onchange = () => { request.disabled = select.value === row.level; };
@@ -348,7 +482,9 @@ export function createCompanionAccess({ get, post, context, operation, status })
       () => operation(() => showPlugin(owner, row.pluginId))));
     if (!reply.plugins.length) plugins.append(make("p", "No installed plugins on this Studio host."));
     area.replaceChildren(make("legend", "Plugins and tool permissions"),
-      make("p", "Approve changes in Studio. Trusted native modules are managed in Studio."),
+      make("p", "Review every exact server page here. Native modules use the same activation safety gate."),
+      button("Advanced settings", () => operation(() => showAdvancedSettings(owner))),
+      ...["codex-cli", "claude-cli"].map(provider => button("Sign in with " + provider, () => operation(() => startAuthentication(owner, provider)))),
       ...(reply.acceleration ? [make("h3", "Acceleration · " + (reply.acceleration.enabled ? "On" : "Off")),
         button("Turn acceleration " + (reply.acceleration.enabled ? "off" : "on") + " in Studio", () =>
           operation(() => change(owner, { kind: "acceleration", revision: reply.acceleration.revision, enabled: !reply.acceleration.enabled })))] : []),
@@ -378,9 +514,23 @@ export function createCompanionAccess({ get, post, context, operation, status })
         !rows(reply.capabilities, row => row && id(row.toolId) && typeof row.enabled === "boolean" &&
           rows(row.actions, action => typeof action === "string")) || !rows(reply.tools, validPermission)) throw incompatible();
     const row = reply.plugin, submit = (body) => operation(() => change(owner, body, pluginId)), global = make("div");
+    global.append(button("Load / export complete installed source", () => operation(async () => {
+      const exported = await get(path(owner) + "/plugins/" + encodeURIComponent(pluginId) + "/source?contentSha256=" + row.contentSha256);
+      if (!current(owner)) return;
+      if (!validOwner(exported, owner) || exported.contentSha256 !== row.contentSha256 || typeof exported.source !== "string") throw incompatible();
+      const source = Object.assign(make("textarea"), { value: exported.source, rows: 18, readOnly: true });
+      const download = button("Download package JSON", () => {
+        const url = URL.createObjectURL(new Blob([exported.source], { type: "application/json" }));
+        const link = Object.assign(make("a"), { href: url, download: pluginId + ".json" });
+        link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+      });
+      area.replaceChildren(make("legend", "Complete installed package"), source, download,
+        button("Edit as a new version", () => showDraft(owner, exported.source, row)),
+        button("Back to plugin", () => operation(() => showPlugin(owner, pluginId))));
+    })));
     if (row.enabled || reply.canEnableGlobally) global.append(button(row.enabled ? "Request disable for all brains" : "Request enable on Studio",
       () => submit({ kind: "plugin-enabled", ...identity(row), enabled: !row.enabled })));
-    else global.append(make("p", "Enable this plugin using Studio’s local native-module controls."));
+    else global.append(make("p", "This package cannot pass the current activation safety gate."));
     const otherVersions = reply.versions.filter(version => version.contentSha256 !== row.contentSha256);
     if (otherVersions.length) {
       const select = make("select"), label = make("label", "Installed version ");
@@ -406,7 +556,7 @@ export function createCompanionAccess({ get, post, context, operation, status })
       tools: tools.map(({ select, toolId }) => ({ toolId, level: select.value })) });
     choices.append(button("Request per-brain access change", () => requestInstance(enabled.checked)));
     const unavailable = make("div");
-    unavailable.append(make("p", reply.canEnableGlobally ? "Enable the installed version before granting access." : "Grant access using Studio’s local native-module controls."));
+    unavailable.append(make("p", reply.canEnableGlobally ? "Enable the installed version before granting access." : "This package cannot pass the current activation safety gate."));
     if (reply.instanceEnabled) unavailable.append(button("Request disable for this brain", () => requestInstance(false)));
     area.replaceChildren(make("legend", row.label + " · " + row.version), button("Back to access controls", () => operation(() => showAccess(owner))),
       make("p", row.pluginId + " · " + row.contentSha256),

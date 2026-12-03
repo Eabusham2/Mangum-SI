@@ -12,7 +12,7 @@ import unittest
 
 import torch
 
-from test_standard_connected_runtime import StandardConnectedOperatorCases as Operators
+import test_standard_connected_runtime as _fixture_standard_connected_runtime
 from omni_core import brain as B
 from omni_core import generation_invocation as I
 from omni_core import standard_connected_runtime as C
@@ -26,7 +26,7 @@ class StandardConnectedAppBoundaryCases(unittest.TestCase):
     def setUp(self):
         # Only helper setup/teardown is composed. None of the seven parked
         # test methods is invoked or inherited by this new class.
-        self.fixture = Operators("runTest")
+        self.fixture = _fixture_standard_connected_runtime.StandardConnectedOperatorCases("runTest")
         self.addCleanup(self.cleanup_fixture)
         self.fixture.setUp()
 

@@ -92,9 +92,8 @@ reconnection.
 - Three affected slow-integrity snapshot cases passed in 0.019 seconds,
   covering bounded writes, byte-control rollback and nested snapshot lifetime.
 
-Tests live in `test_capability_rollback.py`,
-`test_connected_capability_transaction.py`, `test_parameter_journal_resume.py`,
-and `test_parameter_diagnostics.py`. The related two-axis table evidence and
+Current regression suites include `test_capability_rollback.py` and
+`test_connected_capability_transaction.py`. The related two-axis table evidence and
 bounded performance comparison are in `weighted-modalities.md`.
 
 ## Remaining boundaries

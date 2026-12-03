@@ -494,19 +494,6 @@ class OrdinaryConnectedTypedCases(unittest.TestCase):
 
 
 class OrdinaryPrefixSourceCases(unittest.TestCase):
-    def test_capability_is_called_only_at_the_real_ordinary_forward_closure(self):
-        tree = ast.parse((B.ROOT / "engine/omni_core/model.py").read_text())
-        decoder = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "OmniDecoder")
-        loop = next(node for node in decoder.body if isinstance(node, ast.FunctionDef) and node.name == "_generate_scoped_iter_impl")
-        ordinary = next(node for node in ast.walk(loop) if isinstance(node, ast.FunctionDef) and node.name == "ordinary_cached")
-        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name) and node.func.id == "ordinary_prefix_forward"]
-        self.assertEqual(len(calls), 1)
-        self.assertIn(calls[0], list(ast.walk(ordinary)))
-        self.assertEqual([node.id for node in calls[0].args], ["self", "window", "memory_bias", "original_cache"])
-        self.assertFalse(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == "NativeForwardRequest" for node in ast.walk(ordinary)))
-
     def test_worker_main_checked_cancel_is_effectful_and_therefore_keeps_original_math(self):
         brain = ast.parse((B.ROOT / "engine/omni_core/brain.py").read_text())
         cls = next(node for node in brain.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")

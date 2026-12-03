@@ -66,7 +66,7 @@ not neural equations or trained routing.
   source-node generation before publication (**1 case / 0.029 s**).
 
 The opt-in comparison in
-[`benchmark_paged_read_session.py`](../../tests/engine/benchmark_paged_read_session.py)
+[`benchmark_paged_read_session.py`](../../tests/engine/tools/benchmark_paged_read_session.py)
 checks ordered graph identity and paired traversal timing. CPU/SQLite component
 measurements do not establish whole-Load latency, tokens per second, GPU
 throughput or whole-process memory use.

@@ -1,6 +1,6 @@
 # Assembly and native machine-code tools
 
-R025 now has a separate `code.assembly` adapter. It preserves existing
+`code.assembly` is separate from `code.execute`. The adapter preserves existing
 `code.execute` language-run behavior and uses the same cancellable,
 output-bounded process runner with `shell: false` and hidden Windows process
 windows. It does not load a model, substitute another AI, install a compiler,
@@ -107,22 +107,9 @@ hooks. It explicitly says `executedHostActions: false`, adds no reward model
 or hidden persona, and does not modify frozen origin-v3. Source/schema checks
 do not prove a future trained brain can author correct assembly.
 
-- Six constructor-free cases passed: actual command discovery, exact source/
-  argv, output hashes, failed compiler partials, cancellation, resource/input
-  refusal and stale/symlinked artifact rejection.
-- Three actual ToolExecutor policy/error cases passed: Auto/Ask exact-source
-  binding, Off/revocation, and typed partial receipt retention after dispatch.
-- The one harmless native Mac ARM64 case first exposed a real `libSystem`
-  linker-path failure. Read-only installed-SDK discovery fixed it. The same
-  tiny fixture then compiled and actually printed
-  `Omni safe assembly fixture` followed by a newline; that bounded case passed
-  in 2.58 seconds. No model, large source corpus or foreign AI was used.
-- Four file/declared-pack cases passed: opaque complete export/import,
-  source-isolated merge conflict binding/dedup, more artifacts than one page,
-  and honest schema-checked capability declarations. Combined constructor/
-  portability checks:10/10 passed, 861ms test execution.
-
-Windows/Linux, NASM/MASM linking, hostile native-code confinement and packaged
-toolchain availability remain separate qualifications, not established by
-the Mac proof or mocked command cases. No CI, commit, push, package or release
-was performed by this lane.
+Fixtures cover exact compiler operands and hashes, partial failures, tool
+policy and revocation, and opaque artifact portability. A small native ARM64
+macOS fixture initially failed to find `libSystem`, then compiled and ran
+with the discovered SDK supplied explicitly. That result does not qualify
+Windows/Linux, NASM/MASM linking, hostile-code confinement, or toolchain
+availability in packaged builds.

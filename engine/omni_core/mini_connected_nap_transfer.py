@@ -43,6 +43,8 @@ class ConnectedMiniNapTransferReceipt:
     promotion_authorized: bool = False
     dream: ConnectedMiniNapDreamReceipt | None = None
     transfer_capture_sha256: str | None = None
+    temporary_expert_recycling: dict | None = None
+    expert_growth: dict | None = None
 
 
 class ConnectedMiniNapTransferCandidate(ConnectedMiniNapTeacher):
@@ -173,7 +175,7 @@ def _prepare_mini_connected_nap(brain, operation_id, texts, *, recipe, learning_
             # each group's local resource hold has been retired.
             groups = len(recipe.update_intervals)
             trials = recipe.dream_greedy + recipe.dream_random if dream else 0
-            observations = recipe.consolidation_steps + (trials * recipe.inner_steps + recipe.generator_steps if dream else 0)
+            observations = recipe.teacher_steps + recipe.consolidation_steps + (trials * recipe.inner_steps + recipe.generator_steps if dream else 0)
             retained_samples = recipe.teacher_samples + (recipe.dream_candidates if dream else 0) + 4
             retained = (65536 + observations * (32768 + groups * (8192 + 16384))
                 + retained_samples * brain.config.max_seq_len * 96)
@@ -182,30 +184,28 @@ def _prepare_mini_connected_nap(brain, operation_id, texts, *, recipe, learning_
             owned.enter_context(payer.reserve_ram(retained, "Connected Mini stock transfer and rollout receipts"))
             brain._check_neural_learning_boundary("Connected Mini private Nap slow transfer")
             with ExitStack() as teacher_owner:
-                with capture_connected_mini_nap_text_gradients(brain, operation_id, texts, cancelled=stopped) as capture:
-                    frozen = teacher_owner.enter_context(prepare_connected_mini_nap_teacher(brain, operation_id, capture,
-                        learning_rate=rate, intervals=recipe.update_intervals, cancelled=stopped))
-                    lifetime = _TeacherLifetime(brain, mount, hosts, operation_id, capture, stopped)
-                    _open_teacher(lifetime, architecture, role="consolidation")
-                    student = lifetime.readout
-                    student.counters = {"training_steps": 0}  # Only this learner's private publications.
-                    if frozen._lifetime.checkpoint.decoder is student.decoder or frozen._lifetime.cortex is lifetime.cortex:
-                        raise ValueError("Connected Mini Nap learner cannot borrow its teacher's native owners")
-                    frozen._lifetime.require_frozen()
-                    lifetime.require_parent(verify_parameters=True)
-                # The source observation is already preserved by its actual
-                # adapted and verified teacher. Retire the derivative journal
-                # before reserving overlapping learner clock journals.
+                from .mini_nap_recycling import prepare_connected_mini_temporary_teacher
+                from .mini_connected_nap_teacher import _OriginalNapBinding
+                source = _OriginalNapBinding(root, brain.parameter_checksum(), architecture["sha256"])
+                lifetime = _TeacherLifetime(brain, mount, hosts, operation_id, source, stopped)
+                capacity, frozen, growth = teacher_owner.enter_context(prepare_connected_mini_temporary_teacher(
+                    lifetime, architecture, texts, recipe, rate, training))
+                student = lifetime.readout
+                # The exact source-adapted temporary experts are frozen on
+                # their original native streams before any slow transfer.
                 seed = int(sha256((lifetime.before + ":nap:" + str(int(brain.counters["training_steps"]))).encode()).hexdigest()[:15], 16)
                 rng = random.Random(seed)
                 with _MiniNapClock(lifetime, recipe.update_intervals, rate) as clock:
-                    with frozen._read() as teacher:
+                    with frozen._read() as teacher, capacity.prospective_student():
                         transfer = _consolidate(student, teacher, clock.targets, texts, recipe, rng, rate,
                             stopped, progress, practice, clock=clock, teacher_source_sha256=frozen.receipt.adapted_parameter_sha256)
                         lifetime.require_parent(verify_parameters=True)
                         frozen._lifetime.require_frozen()
-                        lifetime.receipt = _measure(clock, transfer, recipe, frozen.receipt, evidence,
-                            lifetime.cortex.learned_checksum(), practice, seal_clock=not dream)
+                        clock.require_quiescent_boundary()
+                    recycled = capacity.recycle()
+                    lifetime.receipt = _measure(clock, transfer, recipe, frozen.receipt, evidence,
+                        lifetime.cortex.learned_checksum(), practice, seal_clock=not dream)
+                    lifetime.receipt = replace(lifetime.receipt, temporary_expert_recycling=recycled, expert_growth=growth)
                     if student.counters["training_steps"] != lifetime.receipt.recycled_derivative_journals:
                         raise RuntimeError("Connected Mini Nap has an unpublished or unreleased working journal")
                     if dream:
@@ -223,7 +223,8 @@ def _prepare_mini_connected_nap(brain, operation_id, texts, *, recipe, learning_
                 lifetime.training_hashes = training.union(practice.seen)
                 lifetime.require_frozen()
             # The exact transferred masters were checked before retiring the
-            # temporary frozen teacher. No original or learner group was reset.
+            # temporary frozen teacher. Only issued temporary slots were reset;
+            # all original connections and the actual slow transfer survive.
             lifetime.require_frozen()
             lifetime.require_parent(verify_parameters=True)
             learner = ConnectedMiniNapTransferCandidate(lifetime)

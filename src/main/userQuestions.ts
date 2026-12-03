@@ -477,13 +477,14 @@ export class UserQuestionService {
     return record;
   }
 
-  async respond(input: UserQuestionRespondRequest): Promise<UserQuestionRecord> {
+  async respond(input: UserQuestionRespondRequest, review?: { requestSha256: string; assertCurrent(): void }): Promise<UserQuestionRecord> {
     if (!QUESTION_ID.test(input.questionId)) throw new Error("Invalid question ID.");
     return this.serial(input.brainId, async () => {
       const paths = await this.directories(input.brainId);
       const records = await this.load(input.brainId, paths);
       const record = records.find((record) => record.id === input.questionId);
       if (!record) throw new Error("The question does not exist for this instance.");
+      if (review && record.requestSha256 !== review.requestSha256) throw new Error("The reviewed question changed.");
       if (record.suspended) throw new Error("Resume this copied question before answering it.");
       const response = responseFor(record, input.response);
       if (record.status !== "pending") {
@@ -494,7 +495,9 @@ export class UserQuestionService {
       record.updatedAt = new Date(Math.max(this.now(), Date.parse(record.updatedAt))).toISOString();
       record.resolution = { id: randomUUID(), source: "user", resolvedAt: record.updatedAt, response,
         authority: "task-choice-only", permissionsGranted: false };
-      await writeUserQuestionJson(paths.records, `${record.id}.json`, record);
+      review?.assertCurrent();
+      await writeUserQuestionJson(paths.records, `${record.id}.json`, record,
+        review ? async () => review.assertCurrent() : undefined);
       this.schedule(input.brainId, records);
       this.emit({ type: "resolved", brainId: input.brainId, question: record });
       return structuredClone(record);

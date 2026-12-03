@@ -1,15 +1,14 @@
 # Reviewed integrations and private map adapters
 
-This is a scoped source/fixture report, not proof of every provider account,
-trained tool choice, operating system or packaged UI. No provider login, paid
-API, mail/repository write, public map request or model training was performed.
+Reviewed templates can fill connection settings. Private map adapters can
+search a configured endpoint or display supplied geometry offline.
 
 ## Connection templates
 
 `shared/mcpPresets.ts` supplies inert reviewed templates. Selection fills the
 existing MCP form only; it cannot install a package, authenticate, connect,
-discover tools, grant access or call a tool. Clear previous token/environment
-drafts when changing templates. Local templates intentionally leave the
+discover tools, grant access or call a tool. Selecting a different template
+clears previous token and environment drafts. Local templates leave the
 absolute installed executable blank instead of invoking a package downloader.
 Only a subsequent explicit connection uses the existing MCP/authentication,
 permissions and actual-schema learning paths.
@@ -37,8 +36,7 @@ permissions and actual-schema learning paths.
   [MCP overview](https://learn.microsoft.com/en-us/microsoft-365/copilot/extensibility/work-iq/mcp/overview),
   [official endpoint configuration](https://github.com/microsoft/work-iq/blob/main/plugins/workiq/skills/workiq/SKILL.md).
 
-These descriptions are dated October 11, 2026. They are not prepopulated fake
-negotiated schemas or a guarantee that generic OAuth can provision a tenant.
+Templates do not prepopulate negotiated schemas or guarantee OAuth eligibility.
 Provider versions, eligibility and scopes can change; actual discovery remains
 authoritative.
 
@@ -112,44 +110,24 @@ permits only reasonable usage. Neither public service is silently used here.
 [Nominatim policy](https://operations.osmfoundation.org/policies/nominatim/),
 [Photon demo policy](https://github.com/komoot/photon#demo-server).
 
-The default private/offline slice is unchanged. A later additive implementation
-provides optional user-reviewed keyless/keyed raster XYZ sources and a separate
+The private/offline defaults remain in place. Optional user-reviewed raster XYZ
+sources support keyless and keyed access, alongside a separate
 contract-gated Mapbox Static Images adapter; see [Optional retained basemaps](map-basemaps.md).
 No provider is automatically selected, and a declaration does not establish a
 license grant. Mapbox temporary/permanent geocoding remains unimplemented:
 temporary results cannot be stored, while the standard permanent offering has
 own-use/distribution restrictions. Omni does not silently disable ordinary
-learning or sanitize complete exports to fit those terms. No real Mapbox request
-was executed for this source implementation.
+learning or sanitize complete exports to fit those terms.
 [Storage documentation](https://docs.mapbox.com/api/search/geocoding/#storing-geocoding-results),
 [Permanent Geocoding pricing/usage description](https://www.mapbox.com/pricing).
 
-## Focused evidence and remaining boundaries
+## Verification limits
 
-- Seven `mapsService.test.ts` cases passed in 1.68s, including actual local HTTP
-  search, source hash/attribution/cache, main-only bearer, owner isolation,
-  redirect/error/no-retry/cancel, disk fallback and inert supplied geometry.
-  The subsequent removed-ID revision fixture passed separately.
-- Two `mapsToolBridge.test.ts` cases use the actual `ToolExecutor`/intent path
-  and a clearly synthetic provider. They verify Ask/Off/stale source revision,
-  one real dispatch and delivery to the existing completion observer, not native
-  learned competence.
-- Two preset/declared-pack cases and three static presentation cases passed.
-  Static markup proves escaping/structure/no automatic calls, not canvas pixels,
-  colors, focus, all layouts or provider-account compatibility.
-- The final four-file affected run passed14 cases in11.37s, overlapping those
-  results. One additional storage-permission/non-regular-target case passed
-  separately; a focused display check also covers numerical zoom safety.
-  Node/renderer compilation and owned-path whitespace checks passed before
-  Root's App mount; Root owns its final integration compilation.
-- Root mounted `McpPresetPicker`, `MapConnectionPanel`, `MapResultView` and
-  `mapDisplayFromAction` in App, clearing prior token/environment drafts when
-  selecting a template. This is source integration, not actual visual/provider
-  acceptance. Full street-map/provider qualification remains open. No
-  simultaneous CUA or provider tests were performed by this lane.
+`mapsService.test.ts` exercises local HTTP with synthetic provider data.
+The retired maps bridge fixture exercised ToolExecutor policy, revision checks
+and result delivery. Static checks cover markup and prevent automatic calls;
+they do not verify canvas rendering, focus or layouts.
 
-Remaining evidence includes current provider-account/OAuth compatibility,
-broader Adobe-document automation, real native learned use, actual licensed
-provider basemap output, all-platform packaged/UI/large-geometry acceptance,
-and public-service deployment policy. The optional source paths above do not
-establish those outcomes through local transport/static fixtures.
+Live provider/account and OAuth compatibility, licensed basemap output, broader
+Adobe-document automation, learned use, large geometry and packaged-platform
+behavior require separate verification.

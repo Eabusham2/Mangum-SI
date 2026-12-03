@@ -160,7 +160,7 @@ cannot be resumed as fresh effects; review the action file and create a new
 trigger instead. No credential, approval token or live external handle is
 inherited as authority.
 
-## Resources, teaching and evidence boundaries
+## Resources and qualification
 
 Production admission checks the selected app RAM ceiling, current owned
 Electron/main-worker RSS, physical/heap parse headroom and disk-write reserve
@@ -171,36 +171,20 @@ be running; no OS boot service or market reaction-time guarantee is claimed.
 
 `independent-host-action-files-1` is a separately versioned declared capability
 pack. The expanded typed Clock schema uses `host-clocks-scheduled-wakeups-2`.
-The examples explicitly declare `executedHostActions: false`, contain no
-reward/persona prompt, and do not modify frozen origin-v3. Initial Build and
-existing supported supplementary teaching use their real native receipt
-paths; no model was trained or loaded to test this host subsystem.
+The examples declare `executedHostActions: false`, contain no reward or persona
+prompt, and do not modify frozen origin-v3. Initial Build and supplementary
+teaching use their existing native receipt paths.
 
 Scoped checks cover real SQLite/immutable files and the actual ToolExecutor
 with labeled mock host effects: exact operand data, conditions, Ask/Stop,
 one-use approval, revocation and partial outcomes, resource refusal, unknown
 restart review, lost-handoff recovery, native-independent event delivery,
-unsanitized portability, dormant merge references, source isolation and
-corrupt/unsafe inventories. Root owns the separate renderer/UI acceptance.
+unchanged portable history, dormant merge references, source isolation and
+rejection of corrupt or unsafe inventories. These checks did not perform live
+financial, browser or device actions or load a native model.
 
-Recorded verification, not trained-model qualification:
-
-- Combined affected run: 55/55 cases across ten host files passed. It took
-  301.54 seconds; the existing full-merge host file accounted for 294.62
-  seconds, so that slow file was not repeated.
-- Subsequent isolated automation/declared-pack checks: 15/15 passed after
-  adding stable UI request keys, atomic Pause admission and the explicit
-  human-approval boundary. The four automation files then passed 21/21 after
-  bounded metadata-read and closed SQLite-schema admission were added.
-- The new imported-trigger rejection and current exact-schema guard passed
-  one targeted case; the two affected service/portability files passed19/19.
-  Final Node TypeScript and whitespace checks passed at this handoff. No old
-  native Load/curriculum fixture was repeated.
-
-Remaining distinct qualifications: real OS/provider/plugin cancellation and
-third-party effect deduplication, packaged Windows/Linux process measurements,
-arbitrary VM/sandbox adapters, actual stimulus capture within third-party apps,
-and the future trained brain's ability to author/use these tools. This is not
-a universal exactly-once transaction across arbitrary third-party APIs. No
-financial, browser or device action was executed in these fixtures. No CI,
-commit, push or release was performed by this lane.
+Renderer acceptance, real OS/provider/plugin cancellation, third-party effect
+deduplication, packaged Windows/Linux resource measurements, arbitrary sandbox
+adapters, third-party stimulus capture and trained-model use remain separate
+qualifications. Durable run ownership does not guarantee exactly-once effects
+across external APIs.

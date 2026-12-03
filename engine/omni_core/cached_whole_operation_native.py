@@ -137,6 +137,8 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
         from . import model as m, connected_regions as c, liquid as l, spiking as s, sparse_router_state as r, packed_connections as p
         brain = self.brain
         from .basic_generation import basic_generation_domain
+        from .standard_regional import standard_regional_for, StandardRegionalRevisiting
+        from .standard_sensory import StandardSensoryFeedback
         basic = basic_generation_domain(brain.decoder)
         roots, regions, decoders, fixed, bindings, visiting = [], [], [], {}, [], set()
         def walk(decoder, path):
@@ -146,6 +148,9 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
                 raise ValueError("instance decoder computation is not a declared complete operation")
             visiting.add(id(decoder))
             decoders.append((path, decoder))
+            regional = standard_regional_for(decoder)
+            if regional is not None:
+                roots.append((path + ".standard_regional", regional))
             if type(decoder) is c.ConnectedOmniDecoder:
                 for name in ("workspace_exchange", "cortical_exchange"): roots.append((path + "." + name, getattr(decoder, name)))
                 for index, region in enumerate(decoder.regions):
@@ -184,9 +189,10 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
             m.RotaryEmbedding, m.GlobalWorkspace, m.DecoderBlock, m.CausalSelfAttention, m.SwiGLU, m.TernaryExpert,
             c.RegionExchange, l.LiquidController, l.CfCCell, l.LTCCell, s.AssociativeSpikingRouter, s.LIFPopulation,
             s.STDPSynapses, r.SparseRouterBlock, p.PooledParallelConnections, p.PackedContactPage,
-            torch.nn.Sequential, torch.nn.ModuleList, torch.nn.ModuleDict, torch.nn.SiLU}
-        if (brain.decoder.__dict__.get("_nap_memory_present", False)
-                or brain.decoder.__dict__.get("_standard_nap_memory_present", False)):
+            torch.nn.Sequential, torch.nn.ModuleList, torch.nn.ModuleDict, torch.nn.SiLU,
+            StandardRegionalRevisiting, StandardSensoryFeedback}
+        if any(decoder.__dict__.get("_nap_memory_present", False)
+                or decoder.__dict__.get("_standard_nap_memory_present", False) for _path, decoder in decoders):
             from .nap_memory import NapMemoryLevel, NapLowRankExpert
             allowed.update({NapMemoryLevel, NapLowRankExpert})
         if basic is not None:
@@ -288,6 +294,9 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
         from .model import RotaryEmbedding
         versions, controls, router = scope["scope"].snapshot(), hashlib.sha256(), []
         for key, module in closure["modules"].items():
+            structural = [(name, getattr(module, name)) for name in getattr(module, "_packed_structural_fields", ())
+                if getattr(module, name, None) is None or type(getattr(module, name)) in (int, float, str, bool, tuple)]
+            controls.update(json.dumps([closure["names"][key], structural], separators=(",", ":")).encode())
             if module in self.brain.core_pager._owners: continue
             for name, value in module._buffers.items():
                 if not isinstance(value, torch.Tensor) or (name in module._non_persistent_buffers_set
@@ -316,6 +325,13 @@ class NativeCachedWholeOperationOps(NativeCachedDecoderOps):
             from .basic_connected_best_work import basic_connected_state
             controls.update(json.dumps(basic_connected_state(closure["basicDomain"], closure["regions"], self._hash_tensor),
                 separators=(",", ":")).encode())
+        from .standard_regional import standard_regional_for
+        for path, decoder in closure["decoders"]:
+            regional = standard_regional_for(decoder)
+            if regional is not None:
+                if regional._closed or regional._retired or regional._learning_wave is not None:
+                    raise ValueError("Standard wave cannot borrow unfinished regional learning or retirement")
+                controls.update(json.dumps([path, regional.generation_signature()], separators=(",", ":")).encode())
         if not versions: raise RuntimeError("complete decoder state lacks a proven native owner")
         return {"kind": "live-owner-epochs", "bindingSha256": digest([scope["registry"], versions, controls.hexdigest(), token, graph]),
             "ownerSessionId": session, "complete": True, "ownerVersions": versions}

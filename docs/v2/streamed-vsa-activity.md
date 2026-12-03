@@ -35,7 +35,7 @@ strength, repeat, graph or persistent activity metadata is rewritten.
   model work. It is not a total-process-RAM guarantee.
 
 The opt-in
-[`benchmark_streamed_vsa_activity.py`](../../tests/engine/benchmark_streamed_vsa_activity.py)
+[`benchmark_streamed_vsa_activity.py`](../../tests/engine/tools/benchmark_streamed_vsa_activity.py)
 compares paired cue results, immutable packed state, reduction accounting and
 CPU timing. Row decoding and labels are outside its reduction-only accounting;
 results do not establish whole-process memory or trained conversational quality.

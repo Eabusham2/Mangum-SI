@@ -248,6 +248,8 @@ class _ReadWave:
 
         self.thread, self.closed = get_ident(), False
         self.brain, self.domain, self.flags, self.frontier = brain, domain, flags, frontier
+        from .basic_request_adaptation import read_binding
+        self.request_adaptation = read_binding(brain)
         self.requests = tuple(requests)
         self.lock, self.queue, self.wake = Lock(), deque(), Event()
         self.failure = None
@@ -294,7 +296,8 @@ class _ReadWave:
             raise RuntimeError("foreign Basic branch read lane")
         # Per-lane memo/refresh exactly retains the current durable factors;
         # the shared read-only fast weights remain bound to this same Root.
-        with private_basic_ttt_reads(self.frontier[2:]):
+        from .basic_request_adaptation import private_read_scope
+        with private_basic_ttt_reads(self.frontier[2:]), private_read_scope(self.request_adaptation):
             token = _LANE.set(_Lane(self, request, stopped))
             try: yield
             finally: _LANE.reset(token)

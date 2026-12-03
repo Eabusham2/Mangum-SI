@@ -347,12 +347,23 @@ class NativeCachedDecoderOps(NativeDecoderExecutionOps):
             if old is not None and old[0] == signature: return old[1]
             hasher = hashlib.sha256()
             with self.brain.resource_policy.reserve_ram(min(page.size, 256 * 1024) * 2, "cached activity page checksum"):
-                raw = value.detach().view(torch.uint8).reshape(-1)
-                for start in range(0, raw.numel(), 256 * 1024):
-                    pager.check_cancelled()
-                    # Retained immutable pages may now own admitted VRAM.
-                    # Hash one bounded host fragment, never a whole GPU cache.
-                    hasher.update(memoryview(raw[start:start + 256 * 1024].to(device="cpu", non_blocking=False).contiguous().numpy()))
+                from .accelerator_storage import OPTIONAL_STORAGE_BACKENDS, synchronize_optional_device
+                if value.device.type in OPTIONAL_STORAGE_BACKENDS:
+                    # Transport the original dtype, then reinterpret bytes on
+                    # CPU. An optional storage SDK need not implement device
+                    # dtype-bitcasts to provide exact bounded page readback.
+                    flat, block = value.detach().reshape(-1), max(1, 262144 // value.element_size())
+                    for start in range(0, flat.numel(), block):
+                        pager.check_cancelled()
+                        host = flat[start:start + block].to(device="cpu", non_blocking=False).contiguous()
+                        synchronize_optional_device(torch, str(value.device))
+                        hasher.update(memoryview(host.view(torch.uint8).numpy()))
+                else:
+                    raw = value.detach().view(torch.uint8).reshape(-1)
+                    for start in range(0, raw.numel(), 256 * 1024):
+                        pager.check_cancelled()
+                        # Hash bounded host fragments, never a whole GPU cache.
+                        hasher.update(memoryview(raw[start:start + 256 * 1024].to(device="cpu", non_blocking=False).contiguous().numpy()))
                 if signature[2] != int(value._version): raise RuntimeError("hot cache activity changed while hashing")
             result = hasher.hexdigest()
         else:

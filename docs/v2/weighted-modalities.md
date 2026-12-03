@@ -98,14 +98,14 @@ reader throughout actual production calls, and confirms no `Parameter`
 objects are retained in the hub. It is a small mechanism fixture, not a
 trained media-quality demonstration.
 
-Evidence lives in `tests/engine/test_weighted_modality_tables.py`,
-`test_packed_modality_tables.py`, `test_audio_codec_token_protocol.py`, and the
-specific table-derivative case in `test_collective_derivative_normalization.py`.
+Current regression suites include `tests/engine/test_weighted_modality_tables.py`
+and `test_audio_codec_token_protocol.py`. The historical run also exercised
+retired packed-table and table-derivative fixtures.
 No user brain, full corpus, CI job, package, or release was used for this repair.
 
 ### Two-axis learning continuation, October 10
 
-All ten cases in `tests/engine/test_selected_modality_tiling.py` passed in the
+All ten cases in the retired modality-tiling fixture passed in the historical
 24-case focused rollback/journal/tiling run (6.134 seconds). The Metal case ran
 on actual available hardware, and the two-rank case used a real Gloo process
 group. These cover duplicate raw sums across code tiles, exact deterministic
@@ -116,7 +116,7 @@ and invalid-input refusal, mixed full/tiled collective cancellation, late
 collective failure rollback, safe reload/unit migration, and rank agreement.
 
 The opt-in
-[`benchmark_selected_modality_tiling.py`](../../tests/engine/benchmark_selected_modality_tiling.py)
+[`benchmark_selected_modality_tiling.py`](../../tests/engine/tools/benchmark_selected_modality_tiling.py)
 compares selected updates with the full-width reference under normal and
 pressure budgets. It checks exact learned state and source immutability, with
 construction and checksums outside the timing interval. Derivative tile bytes

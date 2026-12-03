@@ -79,7 +79,12 @@ struct SavedTurnResume: Codable, Sendable {
 struct SavedTurnStudioReview: Equatable, Sendable {
     let id: String
     let fileCount: Int?
-    var isConnection: Bool { fileCount == nil }
+    var disclosure: String? = nil
+    var page: Int = 1
+    var pageCount: Int = 1
+    var pageSha256: String? = nil
+    var route: String? = nil
+    var isConnection: Bool { route == "connection-review" || fileCount == nil && disclosure == nil }
 }
 
 enum SavedTurnInspection: Sendable {
@@ -788,6 +793,31 @@ struct MobileQuestion: Codable, Identifiable, Equatable, Sendable {
     let minSelections: Int
     let maxSelections: Int
     let allowOther: Bool
+    let reviewToken: String?
+    let explicitResponseRequired: Bool?
+}
+
+struct MobileHostFolderReview: Sendable {
+    let reviewID: String
+    let pathSha256: String
+    let path: String
+}
+
+struct MobileHostFolderPage: Decodable, Sendable {
+    struct Entry: Decodable, Identifiable, Sendable {
+        let name: String
+        let path: String
+        var id: String { path }
+    }
+    struct Review: Decodable, Sendable { let id: String; let pathSha256: String }
+    let schemaVersion: Int
+    let brainId: String
+    let configSha256: String
+    let path: String
+    let parent: String?
+    let entries: [Entry]
+    let nextOffset: Int?
+    let review: Review
 }
 
 struct MobileToolReview: Codable, Identifiable, Equatable, Sendable {
@@ -904,6 +934,8 @@ struct MobileMcpConnectionNames: Decodable, Sendable {
         let scope: String
         let connected: Bool?
         let canRequestReconnect: Bool?
+        var canRequestSignIn: Bool? = nil
+        var oauthRevision: String? = nil
 
         var valid: Bool {
             id.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"#, options: .regularExpression) != nil &&
@@ -992,7 +1024,8 @@ struct MobileModelCredential: Decodable, Identifiable, Sendable {
     let configured: Bool
     let revision: Int
     let canRemove: Bool?
-    var id: String { provider }
+    var endpoint: String? = nil
+    var id: String { provider + ":" + (endpoint ?? "") }
 }
 
 struct MobileCompanionAcceleration: Decodable, Sendable {
@@ -1015,7 +1048,15 @@ struct MobileModelConnections: Decodable, Sendable {
         let model: String
         let enabled: Bool
         let maxOutputTokens: Int
+        var cliExecutable: String? = nil
+        var localResidentBytes: Int? = nil
+        var context: Context? = nil
         var id: String { channel }
+    }
+    struct Context: Codable, Sendable {
+        var includeTask: Bool
+        var includeActivity: Bool
+        var maxCharacters: Int
     }
     let revision: Int
     let providers: [Provider]
@@ -1058,7 +1099,8 @@ enum MobileAccessChange: Sendable {
     case acceleration(revision: Int, enabled: Bool)
     case agentFamilyPolicy(MobileAgentFamilyPolicy, loweringTo: Int?)
     case configureAgentFamilyPolicy(MobileAgentFamilyPolicy, enabled: Bool, maximum: Int, branchOverrideEnabled: Bool)
-    case modelConnection(channel: String, revision: Int, provider: String, endpoint: String?, model: String, enabled: Bool, maxOutputTokens: Int)
+    case modelConnection(channel: String, revision: Int, provider: String, endpoint: String?, model: String, enabled: Bool, maxOutputTokens: Int,
+        cliExecutable: String? = nil, localResidentBytes: Int? = nil, context: MobileModelConnections.Context? = nil)
     case googleWorkspaceSignIn(revision: String)
     case renameMcpConnection(serverID: String, revision: Int, label: String)
     case reconnectMcpConnection(serverID: String, revision: Int)
@@ -1090,9 +1132,13 @@ enum MobileAccessChange: Sendable {
             } ?? NSNull()
             return ["kind": "plugin-draft", "source": source, "target": selection]
         case let .modelCredential(row, credential):
-            return ["kind": "model-credential", "provider": row.provider, "revision": row.revision, "credential": credential]
+            var value: [String: Any] = ["kind": "model-credential", "provider": row.provider, "revision": row.revision, "credential": credential]
+            if let endpoint = row.endpoint { value["endpoint"] = endpoint }
+            return value
         case let .removeModelCredential(row):
-            return ["kind": "model-credential-remove", "provider": row.provider, "revision": row.revision]
+            var value: [String: Any] = ["kind": "model-credential-remove", "provider": row.provider, "revision": row.revision]
+            if let endpoint = row.endpoint { value["endpoint"] = endpoint }
+            return value
         case let .acceleration(revision, enabled):
             return ["kind": "acceleration", "revision": revision, "enabled": enabled]
         case let .agentFamilyPolicy(policy, maximum):
@@ -1103,9 +1149,13 @@ enum MobileAccessChange: Sendable {
         case let .configureAgentFamilyPolicy(policy, enabled, maximum, branchOverrideEnabled):
             return ["kind": "agent-family-policy", "action": "configure", "confirmed": true, "policyRevision": policy.policyRevision,
                 "configSha256": policy.configSha256, "enabled": enabled, "maximum": maximum, "branchOverrideEnabled": branchOverrideEnabled]
-        case let .modelConnection(channel, revision, provider, endpoint, model, enabled, maxOutputTokens):
-            return ["kind": "model-connection", "channel": channel, "revision": revision, "provider": provider,
+        case let .modelConnection(channel, revision, provider, endpoint, model, enabled, maxOutputTokens, cliExecutable, localResidentBytes, context):
+            var value: [String: Any] = ["kind": "model-connection", "channel": channel, "revision": revision, "provider": provider,
                     "endpoint": endpoint.map { $0 as Any } ?? NSNull(), "model": model, "enabled": enabled, "maxOutputTokens": maxOutputTokens]
+            if let cliExecutable { value["cliExecutable"] = cliExecutable }
+            if let localResidentBytes { value["localResidentBytes"] = localResidentBytes }
+            if let context { value["context"] = ["includeTask": context.includeTask, "includeActivity": context.includeActivity, "maxCharacters": context.maxCharacters] }
+            return value
         case let .googleWorkspaceSignIn(revision):
             return ["kind": "google-workspace-sign-in", "revision": revision, "confirmed": true]
         case let .renameMcpConnection(serverID, revision, label):
@@ -1126,6 +1176,62 @@ protocol MobileAccessGateway: Sendable {
     func inspectAccess(brainID: String) async throws -> MobileAccessSnapshot
     func inspectPluginAccess(brainID: String, pluginID: String) async throws -> MobilePluginAccess
     func requestAccessChange(brainID: String, change: MobileAccessChange) async throws -> Bool
+    func reviewedAccessChange(brainID: String, change: MobileAccessChange,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> Bool
+    func pluginSource(brainID: String, pluginID: String, contentSha256: String) async throws -> String
+    func advancedSettings(brainID: String) async throws -> [MobileAdvancedSettingOperation]
+    func runAdvancedSetting(brainID: String, operation: MobileAdvancedSettingOperation, argumentsJSON: String,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> String
+    func startAuthentication(brainID: String, provider: String, revision: String?, serverID: String?,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> MobileCompanionAuthentication?
+    func authenticationStatus(brainID: String, authenticationID: String) async throws -> MobileCompanionAuthentication
+    func controlAuthentication(brainID: String, authenticationID: String, callback: String?) async throws -> MobileCompanionAuthentication
+}
+
+struct MobileCompanionAuthentication: Decodable, Sendable {
+    let id: String
+    let provider: String
+    let state: String
+    let message: String
+    let authUrl: String?
+    let verificationUrl: String?
+    let userCode: String?
+    let callbackRequired: Bool?
+    var detail: String? = nil
+    var pending: Bool { ["starting", "waiting"].contains(state) }
+}
+
+struct MobileAdvancedSettingOperation: Identifiable, Sendable {
+    let id: String
+    let label: String
+    let scope: String
+    let mutates: Bool
+    let inputSchema: String
+}
+
+struct MobileAccessReviewPage: Decodable, Identifiable, Sendable {
+    let id: String
+    let page: Int
+    let pageCount: Int
+    let pageSha256: String
+    let detail: String
+    let scope: String
+    var valid: Bool { !id.isEmpty && page > 0 && page <= pageCount && MobileAccessPlugin.validHash(pageSha256) && ["brain", "installation"].contains(scope) }
+}
+
+extension MobileAccessGateway {
+    func reviewedAccessChange(brainID: String, change: MobileAccessChange,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> Bool {
+        try await requestAccessChange(brainID: brainID, change: change)
+    }
+    func pluginSource(brainID: String, pluginID: String, contentSha256: String) async throws -> String { throw MobileAccessSnapshot.invalid }
+    func advancedSettings(brainID: String) async throws -> [MobileAdvancedSettingOperation] { throw MobileAccessSnapshot.invalid }
+    func runAdvancedSetting(brainID: String, operation: MobileAdvancedSettingOperation, argumentsJSON: String,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> String { throw MobileAccessSnapshot.invalid }
+    func startAuthentication(brainID: String, provider: String, revision: String?, serverID: String?,
+        review: @Sendable (MobileAccessReviewPage) async -> Bool) async throws -> MobileCompanionAuthentication? { throw MobileAccessSnapshot.invalid }
+    func authenticationStatus(brainID: String, authenticationID: String) async throws -> MobileCompanionAuthentication { throw MobileAccessSnapshot.invalid }
+    func controlAuthentication(brainID: String, authenticationID: String, callback: String?) async throws -> MobileCompanionAuthentication { throw MobileAccessSnapshot.invalid }
 }
 
 /// The same protocol-2 routes used by the native client; injectable for inert tests.
@@ -1179,6 +1285,8 @@ protocol CompanionGateway: Sendable {
                           confirmedRamAutoIncrease: Bool?) async throws -> MobileResourceSettings
     func updateStorageBudget(brainID: String, reviewed: MobileResourceSettings, storage: MobileStorageBudget) async throws -> MobileResourceSettings
     func requestSpillDrives(brainID: String, reviewed: MobileResourceSettings) async throws -> MobileResourceSettings
+    func hostSpillDirectories(brainID: String, path: String?, offset: Int?) async throws -> MobileHostFolderPage
+    func authorizeSpillDirectories(brainID: String, reviewed: MobileResourceSettings, directories: [MobileHostFolderReview]) async throws -> MobileResourceSettings
     func acceleratorSettings(brainID: String, reviewed: MobileAcceleratorSettings?, allocation: MobileAcceleratorAllocation?) async throws -> MobileAcceleratorSettings
     func updateRegionalProjection(brainID: String, reviewed: MobileAcceleratorSettings,
                                   change: MobileRegionalProjectionChange) async throws -> MobileAcceleratorSettings

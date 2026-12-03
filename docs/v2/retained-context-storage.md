@@ -104,7 +104,7 @@ selections remain unchanged. New/unverified devices stay unavailable.
   capacity), and real card element props/callbacks. Not a mounted live GPU UI
   or hardware allocation proof. The prior regional allocation assertion is
   updated because storage permission no longer requires compute permission.
-- `tests/engine/test_retained_context_tensors.py`:one separate local check with
+- Retired retained-context tensor fixture: one historical local check with
   real tiny CPU tensors and bounded safetensor I/O: noncontiguous input, partial
   tails, ordered fragment reads, spill checksum, refs and exact paged restore.
   Activations remain below64 KiB. Torch is deliberately absent from the fixed

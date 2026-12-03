@@ -84,7 +84,7 @@ fun registerComplianceVerification(variant: String, apkName: String) =
         }
         commandLine(
             "node",
-            repositoryRoot.resolve("scripts/verify-packaged-compliance.mjs"),
+            repositoryRoot.resolve("scripts/checks/verify-packaged-compliance.mjs"),
             "--repo-root",
             repositoryRoot,
             "--platform",

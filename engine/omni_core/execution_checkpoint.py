@@ -1163,6 +1163,11 @@ class ExecutionCheckpointStore:
             connected_files = mini_connected_execution_neural_files(selected)
             connected_best_work = mini_connected_best_work_settings(brain)
         journal_receipt = journal.export_resume_state(directory / "diagnostic", binding_id=binding)
+        from .basic_request_adaptation import FIELD as BASIC_REQUEST_ADAPTATION, checkpoint_record
+        request_adapter = (checkpoint_record(brain)
+            if getattr(cursor, "frontier_kind", None) != "native-chat-finalization-boundary" else None)
+        if request_adapter is not None:
+            continuation = {**continuation, BASIC_REQUEST_ADAPTATION: request_adapter}
         activity = {"context": {key: value for key, value in context.items() if key != "before_parameters"},
             "cursor": cursor, "continuation": continuation, **rng_owner, "activityClock": activity_clock}
         if connected_files is None:
@@ -1475,8 +1480,20 @@ class ExecutionCheckpointStore:
                 if source_scope is not None:
                     source_scope.source_reader.rebind_after_restore(cursor, receipt)
                     source_scope.adopt_live(cursor, receipt)
+            from .basic_request_adaptation import FIELD as BASIC_REQUEST_ADAPTATION, restore
+            from .basic_sensory_learning import basic_chat_read_scope
+            request_adapter = payload["continuation"].get(BASIC_REQUEST_ADAPTATION)
+            basic_token_resume = False
+            if not finalization and ("basicSource" in value["binding"] or request_adapter is not None):
+                from .basic_learning import basic_domain_for_brain
+                basic_token_resume = basic_domain_for_brain(brain) is not None
+            if request_adapter is not None and not basic_token_resume:
+                raise ValueError("Basic request adaptation is only valid at a Basic token continuation")
             with (_standard_inherited_source.restore_routes(self, brain, value)
-                    if _standard_inherited_source is not None else nullcontext()):
+                    if _standard_inherited_source is not None else nullcontext()), (
+                    basic_chat_read_scope(brain) if basic_token_resume else nullcontext()):
+                if request_adapter is not None:
+                    restore(brain, request_adapter, context["clean"], context["prompt_ids"], context["admitted_input"])
                 payload["cursor"].bind_verified_cache(brain.decoder)
             if finalization: receipt.transfer_cursor_lifetime()
             if source_permit is not None: source_permit.transferred = True

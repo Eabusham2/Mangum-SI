@@ -600,12 +600,13 @@ class MainActivity : Activity() {
 
     private fun showResumeStudioReview(gateway: OmniGatewayClient, brainId: String, review: SavedTurnInspection.StudioReview) {
         val count = review.fileCount
-        val title = if (count == null) "Request app reconnection review?" else "Request retained-file review?"
-        val detail = if (count == null) "Studio must review the exact saved app connection. Asking won't start the reply or replay prior work."
+        val title = "Exact ${if (review.isConnection) "connection " else ""}review · page ${review.page}/${review.pageCount}"
+        val detail = review.disclosure?.let { "$it\n\nNo prior actions are replayed or tool permissions expanded. The reply remains paused." }
+            ?: if (count == null) "Studio must review the exact saved app connection. Asking won't start the reply or replay prior work."
             else "Studio must review $count retained ${if (count == 1) "file" else "files"} for this reply. Asking won't start the reply."
         val dialog = AlertDialog.Builder(this).setTitle(title).setMessage(detail)
             .setNegativeButton("Not now", null)
-            .setPositiveButton("Ask Studio to review") { _, _ -> requestResumeStudioReview(gateway, brainId, review) }
+            .setPositiveButton(if (review.page < review.pageCount) "Confirm page" else if (review.isConnection) "Reconnect exact app" else "Approve exact review") { _, _ -> requestResumeStudioReview(gateway, brainId, review) }
             .create()
         resumeReviewDialog = dialog
         dialog.setOnDismissListener { if (resumeReviewDialog === dialog) resumeReviewDialog = null }
@@ -617,20 +618,27 @@ class MainActivity : Activity() {
         val generation = ++resumeReviewGeneration
         checkingResume = true
         updateActivityControls()
-        setStatus(if (review.isConnection) "Waiting for the app reconnection review in Studio…" else "Waiting for the retained-file review in Studio…")
+        setStatus(if (review.isConnection) "Reconnecting the exact reviewed app…" else "Confirming the exact saved-reply review…")
         executor.execute {
-            val result = runCatching { gateway.requestSavedTurnStudioReview(brainId, review) }
+            val result = runCatching {
+                val approved = gateway.requestSavedTurnStudioReview(brainId, review)
+                approved to if (review.disclosure != null) gateway.savedTurn(brainId) else null
+            }
             main.post {
                 if (client !== gateway || generation != resumeReviewGeneration || selectedBrain?.id != brainId) return@post
                 checkingResume = false
                 updateActivityControls()
-                result.fold(onSuccess = { approved ->
+                result.fold(onSuccess = { (approved, next) ->
+                    if (next is SavedTurnInspection.StudioReview) {
+                        showResumeStudioReview(gateway, brainId, next)
+                        return@fold
+                    }
                     setStatus(if (review.isConnection) {
                         if (approved) "Studio restored the app connection. Choose Resume saved reply to check the checkpoint again."
                         else "Studio did not reconnect the app. The saved reply is still paused."
                     } else {
-                        if (approved) "Studio approved the retained files. Choose Resume saved reply to continue."
-                        else "Studio did not approve the retained files. The saved reply is still paused."
+                        if (approved) "Exact saved-reply review approved. Choose Resume saved reply to continue."
+                        else "The saved reply is still paused. Check its current exact review."
                     })
                 }, onFailure = { error ->
                     setStatus(if (error is Exception) friendlyError(error) else "The saved-reply review could not be confirmed.")
@@ -1044,6 +1052,15 @@ class MainActivity : Activity() {
             val fence = item.targetId?.takeIf { page.view == "rows" && Regex("^[a-f0-9]{64}$").matches(it) }
             val select: () -> Unit = {
                 when {
+                    item.kind == "detail" -> {
+                        val text = android.widget.TextView(this).apply {
+                            this.text = item.detail; setTextIsSelectable(true); setPadding(24, 16, 24, 16)
+                            typeface = android.graphics.Typeface.MONOSPACE
+                        }
+                        val scroll = android.widget.ScrollView(this).apply { addView(text) }
+                        AlertDialog.Builder(this).setTitle(item.label).setView(scroll)
+                            .setNegativeButton("Back") { _, _ -> showBrainMap(page) }.show()
+                    }
                     item.kind == "region" && item.id != page.regionId -> openBrainMap(item.id, view = "owners")
                     item.kind == "owner" && page.view == "owners" -> openBrainMap(scope, view = "owner", ownerId = item.id)
                     target != null -> openBrainMap(scope, view = target.view, moduleId = target.moduleId, row = 0)
@@ -1061,8 +1078,9 @@ class MainActivity : Activity() {
                     else -> showBrainMap(page)
                 }
             }
-            "${item.label}\n${item.detail}" to select.takeUnless { item.kind == "control" }
+            (if (item.kind == "detail") item.label else "${item.label}\n${item.detail}") to select.takeUnless { item.kind == "control" }
         }.toMutableList()
+        actions += "Complete saved-source inspector" to { chooseSavedSourceInspection() }
         page.graph?.takeIf { !isControlRow && it.nodes.isNotEmpty() }?.let { graph ->
             actions.add(0, "Open " + graph.title.replaceFirstChar { it.lowercase() } to { showSavedMapGraph(page, graph) })
         }
@@ -1114,6 +1132,51 @@ class MainActivity : Activity() {
             openBrainMap(scope, cursor, page.view, page.moduleId, page.row, page.ownerId, page.subjectId)
         } }
         mapDialog = builder.show()
+    }
+
+    private fun chooseSavedSourceInspection() {
+        val panel = android.widget.LinearLayout(this).apply { orientation = android.widget.LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }
+        val source = android.widget.Spinner(this)
+        val facet = android.widget.Spinner(this)
+        val sources = listOf("catalog", "cortex", "substrate")
+        source.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, sources)
+        panel.addView(android.widget.TextView(this).apply { text = "Source / facet (same committed Studio reader)" })
+        panel.addView(source); panel.addView(facet)
+        val facets = mapOf("catalog" to listOf("all", "overview", "members", "owner"),
+            "cortex" to listOf("modules", "rows", "elements", "links", "boundaries"),
+            "substrate" to listOf("neurons", "assemblies", "synapses", "overview"))
+        val inputs = mutableMapOf<String, android.widget.EditText>()
+        fun applicableKeys() = listOf("regionId") + when (source.selectedItem.toString()) {
+            "catalog" -> listOf("ownerId")
+            "cortex" -> listOf("search", "group", "moduleId", "row", "offset")
+            else -> listOf("search", "region", "connectedTo", "membersOf", "sourceRegion", "targetRegion", "activationBand", "zoom")
+        }
+        fun updateFacets() {
+            facet.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, facets.getValue(source.selectedItem.toString()))
+            inputs.forEach { (key, field) -> field.visibility = if (key in applicableKeys()) View.VISIBLE else View.GONE }
+        }
+        source.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) = updateFacets()
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+        updateFacets()
+        listOf("regionId", "search", "group", "moduleId", "row", "offset", "ownerId", "region", "connectedTo", "membersOf", "sourceRegion", "targetRegion", "activationBand", "zoom").forEach { key ->
+            inputs[key] = android.widget.EditText(this).apply {
+                hint = key; isSingleLine = true; inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                filters = arrayOf(android.text.InputFilter.LengthFilter(1024)); panel.addView(this)
+            }
+        }
+        updateFacets()
+        panel.addView(android.widget.TextView(this).apply {
+            text = "Exact source filters; activationBand quiet/medium/high; zoom 0–1. Catalog region and substrate region are distinct. Results and full evidence/details are cursor-paged."
+        })
+        val scroll = android.widget.ScrollView(this).apply { addView(panel) }
+        AlertDialog.Builder(this).setTitle("Complete saved-source inspector").setView(scroll).setNegativeButton("Cancel", null)
+            .setPositiveButton("Inspect") { _, _ ->
+                val filters = JSONObject().put("entity", source.selectedItem.toString()).put("facet", facet.selectedItem.toString())
+                inputs.forEach { (key, input) -> if (key in applicableKeys()) input.text.toString().takeIf { it.isNotBlank() }?.let { filters.put(key, it) } }
+                openBrainMap(view = "inspect", subjectId = filters.toString())
+            }.show()
     }
 
     private fun showSavedMapGraph(page: MobileBrainMapPage, graph: MobileBrainMapGraph) {
@@ -2194,17 +2257,18 @@ class MainActivity : Activity() {
 
     private fun openResourceSettings(gateway: OmniGatewayClient? = client, brainId: String? = selectedBrain?.id,
         reviewed: MobileResourceSettings? = null, mode: String? = null, percent: Int? = null, context: Long? = null,
-        confirmedRamAutoIncrease: Boolean? = null, confirmedStorage: MobileStorageBudget? = null, requestSpillDrives: Boolean = false) {
+        confirmedRamAutoIncrease: Boolean? = null, confirmedStorage: MobileStorageBudget? = null, requestSpillDrives: Boolean = false,
+        spillDirectories: List<MobileHostFolderReview>? = null) {
         if (gateway == null || brainId == null || !resourceSettingsCurrent(gateway, brainId, resourceSettingsRequestId) ||
             selectedBrain?.readiness != "ready" || checkingInstance || requestSpillDrives && reviewed?.canRequestSpillDrives != true) return
         val requestId = ++resourceSettingsRequestId
         checkingInstance = true
         updateActivityControls()
-        if (requestSpillDrives) setStatus("Waiting for local approval and folder selection on Studio…")
+        if (requestSpillDrives) setStatus("Authorizing the selected host spill folders…")
         executor.execute {
             try {
                 val saved = when {
-                    requestSpillDrives -> gateway.requestSpillDrives(brainId, requireNotNull(reviewed))
+                    requestSpillDrives -> gateway.requestSpillDrives(brainId, requireNotNull(reviewed), spillDirectories)
                     confirmedStorage != null -> gateway.updateStorageSettings(brainId, requireNotNull(reviewed), confirmedStorage)
                     else -> gateway.resourceSettings(brainId, reviewed, mode, percent, context, confirmedRamAutoIncrease)
                 }
@@ -2302,6 +2366,62 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun showSpillFolderBrowser(gateway: OmniGatewayClient, brainId: String, saved: MobileResourceSettings, requestId: Long,
+        path: String? = null, offset: Int? = null, selected: LinkedHashMap<String, MobileHostFolderReview> = linkedMapOf()) {
+        if (!resourceSettingsCurrent(gateway, brainId, requestId) || checkingInstance) return
+        setStatus("Browsing folders on the Studio host…")
+        executor.execute {
+            try {
+                val page = gateway.hostSpillDirectories(brainId, path, offset)
+                main.post {
+                    if (!resourceSettingsCurrent(gateway, brainId, requestId)) return@post
+                    if (page.configSha256 != saved.configSha256) { setStatus("Resource settings changed. Refresh and browse again."); return@post }
+                    instanceDialog?.dismiss()
+                    val body = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8))
+                    }
+                    body.addView(TextView(this).apply {
+                        text = "Choose host folders while this brain is unloaded. This does not enable spill or change RAM and context."
+                    })
+                    val location = EditText(this).apply { setText(page.path); setSingleLine(true); hint = "Absolute host folder" }
+                    body.addView(location)
+                    fun navigate(folder: String?, next: Int? = null) {
+                        showSpillFolderBrowser(gateway, brainId, saved, requestId, folder, next, selected)
+                    }
+                    body.addView(Button(this).apply { text = "Browse"; setOnClickListener { navigate(location.text.toString()) } })
+                    page.parent?.let { parent -> body.addView(Button(this).apply { text = "Parent folder"; setOnClickListener { navigate(parent) } }) }
+                    page.entries.forEach { folder ->
+                        body.addView(Button(this).apply { text = folder.name; setOnClickListener { navigate(folder.path) } })
+                    }
+                    page.nextOffset?.let { next -> body.addView(Button(this).apply { text = "More folders"; setOnClickListener { navigate(page.path, next) } }) }
+                    val chosen = TextView(this).apply { setTextIsSelectable(true); text = selected.keys.joinToString("\n") }
+                    val choose = Button(this).apply { text = "Select this folder" }
+                    body.addView(choose); body.addView(chosen)
+                    val dialog = AlertDialog.Builder(this).setTitle("Add host spill folders")
+                        .setView(android.widget.ScrollView(this).apply { addView(body) })
+                        .setNegativeButton("Cancel") { _, _ ->
+                            if (resourceSettingsCurrent(gateway, brainId, requestId)) showStorageBudget(gateway, brainId, saved, requestId)
+                        }.setPositiveButton("Authorize selected", null).show()
+                    instanceDialog = dialog
+                    val approve = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                    approve.isEnabled = selected.isNotEmpty()
+                    choose.setOnClickListener {
+                        if (!resourceSettingsCurrent(gateway, brainId, requestId)) return@setOnClickListener
+                        selected[page.path] = page.review; chosen.text = selected.keys.joinToString("\n"); approve.isEnabled = true
+                    }
+                    approve.setOnClickListener {
+                        if (!resourceSettingsCurrent(gateway, brainId, requestId) || selected.isEmpty()) return@setOnClickListener
+                        dialog.dismiss()
+                        openResourceSettings(gateway, brainId, saved, requestSpillDrives = true, spillDirectories = selected.values.toList())
+                    }
+                    setStatus("Review the selected host folder paths before authorizing.")
+                }
+            } catch (error: Exception) { main.post {
+                if (resourceSettingsCurrent(gateway, brainId, requestId)) setStatus(friendlyError(error))
+            } }
+        }
+    }
+
     private fun showStorageBudget(gateway: OmniGatewayClient, brainId: String, saved: MobileResourceSettings, requestId: Long) {
         val storage = saved.storage ?: return
         val separator = java.text.DecimalFormatSymbols.getInstance().decimalSeparator
@@ -2330,7 +2450,7 @@ class MainActivity : Activity() {
                 isEnabled = checked
             }
         }
-        val requestDrives = if (saved.canRequestSpillDrives) Button(this).apply { text = "Request spill drives on Studio" } else null
+        val requestDrives = if (saved.canRequestSpillDrives) Button(this).apply { text = "Add host spill folders" } else null
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(8), dp(20), dp(8))
@@ -2350,15 +2470,8 @@ class MainActivity : Activity() {
         instanceDialog = dialog
         requestDrives?.setOnClickListener {
             if (!resourceSettingsCurrent(gateway, brainId, requestId) || checkingInstance) return@setOnClickListener
-            val brainName = selectedBrain?.name ?: "Selected brain"
             dialog.dismiss()
-            instanceDialog = AlertDialog.Builder(this).setTitle("Request spill drives on Studio?")
-                .setMessage("$brainName\n\nApprove locally on Studio, then choose the folders there. This request sends no paths or budget changes.")
-                .setNegativeButton("Cancel") { _, _ ->
-                    if (resourceSettingsCurrent(gateway, brainId, requestId)) showStorageBudget(gateway, brainId, saved, requestId)
-                }.setPositiveButton("Send request") { _, _ ->
-                    if (resourceSettingsCurrent(gateway, brainId, requestId)) openResourceSettings(gateway, brainId, saved, requestSpillDrives = true)
-                }.show()
+            showSpillFolderBrowser(gateway, brainId, saved, requestId)
         }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
             if (!resourceSettingsCurrent(gateway, brainId, requestId) || checkingInstance) return@setOnClickListener
@@ -3004,10 +3117,26 @@ class MainActivity : Activity() {
     private fun showQuestion(gateway: OmniGatewayClient, brainId: String, question: MobileQuestion, other: Boolean = false) {
         if (client !== gateway || selectedBrain?.id != brainId) return
         val builder = android.app.AlertDialog.Builder(this).setTitle(question.prompt)
-            .setNegativeButton("Close", null).setPositiveButton("Send answer", null)
+            .setNegativeButton("Close", null).setPositiveButton(if (question.explicitResponseRequired) "Confirm choice" else "Send answer", null)
         val choosing = question.mode != "text" && !other
         val selected = linkedSetOf<Int>()
-        val written = if (choosing) {
+        val written = if (choosing && question.explicitResponseRequired) {
+            val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }
+            body.addView(TextView(this).apply { text = listOfNotNull(question.prompt, question.detail).joinToString("\n\n"); setTextIsSelectable(true) })
+            val boxes = mutableListOf<android.widget.CheckBox>()
+            question.options.forEachIndexed { index, option ->
+                val box = android.widget.CheckBox(this).apply { text = listOfNotNull(option.label, option.description).joinToString("\n") }
+                boxes.add(box); body.addView(box)
+                box.setOnCheckedChangeListener { _, checked ->
+                    if (checked) {
+                        if (question.mode == "single") { selected.clear(); boxes.forEach { if (it !== box) it.isChecked = false } }
+                        selected.add(index)
+                    } else selected.remove(index)
+                }
+            }
+            builder.setView(android.widget.ScrollView(this).apply { addView(body) })
+            null
+        } else if (choosing) {
             val labels = question.options.map { listOfNotNull(it.label, it.description).joinToString("\n") }.toTypedArray()
             if (question.mode == "single") {
                 builder.setSingleChoiceItems(labels, -1) { _, index -> selected.clear(); selected.add(index) }
@@ -3029,7 +3158,7 @@ class MainActivity : Activity() {
         if (question.detail != null && !choosing) builder.setMessage(question.detail)
         // A choice dialog reserves its list for options. Keep any extra
         // context in the title so it cannot be lost during review.
-        if (question.detail != null && choosing) builder.setTitle("${question.prompt}\n${question.detail}")
+        if (question.detail != null && choosing && !question.explicitResponseRequired) builder.setTitle("${question.prompt}\n${question.detail}")
         val dialog = builder.show()
         questionDialog = dialog
         dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {

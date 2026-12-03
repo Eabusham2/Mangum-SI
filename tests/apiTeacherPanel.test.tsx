@@ -1,7 +1,16 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { ApiTeacherPanel, teacherConnectionEndpoint, teacherConnectionStatus, teacherCurrentJob, teacherDurableReport, teacherNeedsKey, teacherSubmitIdentity } from "../src/renderer/src/ApiTeacherPanel";
+import {
+  ApiTeacherPanel,
+  teacherConnectionEndpoint,
+  teacherConnectionStatus,
+  teacherCurrentJob,
+  teacherDurableReport,
+  teacherNeedsKey,
+  teacherSubmitIdentity,
+  teacherMediaOutputChoices
+} from "../src/renderer/src/ApiTeacherPanel";
 import type { ApiTeacherTrainingReport, OmniApi, RuntimeJob } from "../src/shared/types";
 
 const job = (patch: Partial<RuntimeJob> = {}): RuntimeJob => ({ id: "job-a", brainId: "brain-a", kind: "teacher", state: "running",
@@ -60,5 +69,21 @@ describe("teacher panel optional provider and durable owner contracts", () => {
       learned: 0, requested: 1 } as ApiTeacherTrainingReport;
     expect(teacherDurableReport(job({ output: report }))).toBe(report);
     expect(teacherDurableReport(job({ output: { ...report, uncertainItemIndexes: [-1] } }))).toBeUndefined();
+  });
+});
+
+describe("teacher media output choices", () => {
+  /** Static existing-card presentation, not provider, IPC delivery or native learning proof. */
+  it("offers only the typed media adapters on the existing Teacher card without any provider activity", () => {
+    expect(teacherMediaOutputChoices("gemini")).toEqual(["image", "audio", "video"]);
+    expect(teacherMediaOutputChoices("openai")).toEqual(["image"]);
+    expect(teacherMediaOutputChoices("openrouter")).toEqual(["image"]);
+    expect(teacherMediaOutputChoices("anthropic")).toEqual([]);
+    expect(teacherMediaOutputChoices("ollama")).toEqual([]);
+    const html = renderToStaticMarkup(<ApiTeacherPanel brainId="brain-a" initialProvider="gemini" onNotice={() => undefined} />);
+    expect(html).toContain("Include generated media in these lessons");
+    expect(html).toContain("Images"); expect(html).toContain("Audio"); expect(html).toContain("Video");
+    expect(html).toContain("descriptions alone do not count");
+    expect(html).not.toContain("checked=\"\"");
   });
 });

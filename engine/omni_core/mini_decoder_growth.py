@@ -342,7 +342,7 @@ def _require_checkpoint_cohort_streams(source, cohorts, tensor_root, belongs):
                     or any(type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}", digest) is None for digest in seal[1])):
                 raise ValueError("Mini saved decoder append has the wrong sealed stream count")
     observed = {name for name in source.reader.specs
-                if name.startswith(prefix) and belongs(name[len(prefix):])}
+                if name.startswith(prefix) and belongs(name[len(prefix):]) and not name.endswith("._mini_nap_slot")}
     if (observed != set(expected) or observed.intersection(source.controls)
             or any((spec := source.reader.specs[name]).dtype is not torch.uint8
                    or spec.shape != (extent,) or spec.byte_count != extent for name, extent in expected.items())):

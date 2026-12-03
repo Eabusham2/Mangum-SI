@@ -11,6 +11,7 @@ import hashlib
 import threading
 
 import torch
+from .accelerator_storage import OPTIONAL_STORAGE_BACKENDS
 
 from .connected_recall_binding import ConnectedRecallBinding
 from .ultra_private_recall import UltraPrivateRecallOwner
@@ -108,9 +109,9 @@ class _UltraRecallBinding:
         from .ultra_device_activity import current_device_activity
         from .ultra_device_tensor_state import UltraDeviceTensorFamily
         scope = current_device_activity()
-        if (cue.device.type != "mps" or scope is None or scope.allocator.policy is not self.policy
+        if (cue.device.type not in {"mps"} | OPTIONAL_STORAGE_BACKENDS or scope is None or scope.allocator.policy is not self.policy
                 or not scope.allocator.owns_storage(cue)):
-            raise ValueError("Ultra graph cue transport needs its original same-owner MPS activity")
+            raise ValueError("Ultra graph cue transport needs its original same-owner native activity")
         owner = self.owner
         # This typed phase preserves BOTH native modes. CPU graph arithmetic
         # remains the original canonical CPU algorithm; only owned activity
@@ -135,7 +136,7 @@ class _UltraRecallBinding:
             return result
 
     def __call__(self, cue):
-        if (type(cue) is not torch.Tensor or cue.device.type not in ("cpu", "mps")
+        if (type(cue) is not torch.Tensor or cue.device.type not in {"cpu", "mps"} | OPTIONAL_STORAGE_BACKENDS
                 or cue.ndim != 1 or cue.numel() != self.width):
             raise ValueError("Ultra wave recall received a foreign cue geometry/device")
         with self.owner._lock, self.owner.source._lock:
@@ -150,7 +151,7 @@ class PreparedUltraRecallWave:
     """One joined wave; a worker owns/cleans its own disposable frontiers."""
     def __init__(self, decoder, policy, *, cancelled):
         from .ultra_native_cortical_runtime import has_cortical_runtime
-        if (not has_cortical_runtime(decoder) or torch.device(policy.execution_device).type not in ("cpu", "mps")
+        if (not has_cortical_runtime(decoder) or torch.device(policy.execution_device).type not in {"cpu", "mps"} | OPTIONAL_STORAGE_BACKENDS
                 or decoder._working_pager().resource_policy is not policy):
             raise ValueError("Ultra recall wave needs its actual same-owner CPU/MPS decoder")
         self.decoder, self.policy, self.cancelled = decoder, policy, cancelled

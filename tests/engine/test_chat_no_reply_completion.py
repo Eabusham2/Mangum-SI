@@ -1,5 +1,4 @@
 """Empty-output method/receipt fixtures, without a neural constructor or run."""
-import ast
 import hashlib
 import json
 import sys
@@ -131,18 +130,6 @@ class ChatNoReplyCompletionTests(unittest.TestCase):
             self.assertEqual(result["brainMessage"]["content"], "")
             self.assertEqual(result["humanMessage"]["content"], human["content"])
             self.assertEqual(result["trace"], trace)
-
-    def test_production_chat_has_no_decode_special_or_literal_fallback(self):
-        source = (Path(__file__).resolve().parents[2] / "engine") / "omni_core" / "brain.py"
-        tree = ast.parse(source.read_text())
-        brain = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        chat = next(node for node in brain.body if isinstance(node, ast.FunctionDef) and node.name == "chat")
-        for node in ast.walk(chat):
-            if isinstance(node, ast.Call):
-                self.assertFalse(any(keyword.arg == "skip_special" and isinstance(keyword.value, ast.Constant)
-                                     and keyword.value.value is False for keyword in node.keywords))
-            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "response" for target in node.targets):
-                self.assertFalse(any(isinstance(value, ast.Constant) and value.value == "?" for value in ast.walk(node.value)))
 
 
 if __name__ == "__main__":

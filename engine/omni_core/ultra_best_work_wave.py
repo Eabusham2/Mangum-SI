@@ -20,6 +20,8 @@ from .cached_whole_operation_native import NativeCachedWholeOperationOps
 from .decoder_execution_native import NativeDecoderExecutionOps, _tensor_guard
 from .ultra_native_cortical_runtime import UltraGenerationActivity, UltraGenerationActivityState
 from .whole_path_execution import digest
+from .accelerator_storage import OPTIONAL_STORAGE_BACKENDS
+from .standard_best_work_cohort import StandardBestWorkHost
 
 
 class UltraWaveProofCleanupError(RuntimeError):
@@ -54,7 +56,7 @@ def _proof_ram(policy, size, purpose):
         _cleanup(lease, lease.release, operation)
 
 
-class UltraBestWorkHost(NativeDecoderExecutionOps):
+class UltraBestWorkHost(StandardBestWorkHost):
     """Use real Ultra pool I/O, never the deliberately absent legacy pager."""
 
     def topology_sha(self):
@@ -79,7 +81,7 @@ class UltraBestWorkHost(NativeDecoderExecutionOps):
         from .ultra_connected_host import UltraConnectedBrainHost
         host = brain.__dict__.get("_ultra_native_host")
         if (type(host) not in (UltraNativeBrainHost, UltraConnectedBrainHost) or host._closed or host._closing
-                or host.resources.policy is not brain.resource_policy or brain.device.type not in ("cpu", "mps")
+                or host.resources.policy is not brain.resource_policy or brain.device.type not in {"cpu", "mps"} | OPTIONAL_STORAGE_BACKENDS
                 or torch.device(brain.resource_policy.execution_device).type != brain.device.type):
             raise ValueError("Ultra wave counters need the actual same-allocation native host")
         # PRIVATE_OPERATION disables measured off-home projection routing.
@@ -99,7 +101,7 @@ class UltraBestWorkHost(NativeDecoderExecutionOps):
                 packed[name] = None if packed[name] is None or row[name] is None else packed[name] + row[name]
         pager = brain.working_attention_pager
         device = {"coreTransferBytes": 0, "corePageIns": 0, "corePageOuts": 0, "activationTransferBytes": 0}
-        if brain.device.type == "mps":
+        if brain.device.type != "cpu":
             from .ultra_app_activity import _adapter
             device = _adapter(brain).allocator.execution_counters()
         return {**packed, **device,
@@ -118,8 +120,9 @@ class UltraBestWorkOps(NativeCachedWholeOperationOps):
     def _device_hash(self, value, *, raw=False):
         from .ultra_device_tensor_state import UltraDeviceTensorFamily
         from .ultra_app_activity import _adapter
-        if type(value) is not torch.Tensor or value.device.type != "mps" or self.brain.device.type != "mps":
-            raise ValueError("Ultra exact device hash requires its actual selected MPS Tensor")
+        if (type(value) is not torch.Tensor or value.device.type not in {"mps"} | OPTIONAL_STORAGE_BACKENDS
+                or str(value.device).replace("mps:0", "mps") != str(self.brain.device).replace("mps:0", "mps")):
+            raise ValueError("Ultra exact device hash requires its actual selected native Tensor")
         with self._native_scope():
             allocator = _adapter(self.brain).allocator
             if not allocator.owns_storage(value):
@@ -141,7 +144,9 @@ class UltraBestWorkOps(NativeCachedWholeOperationOps):
 
     def _page_sha(self, pager, identifier):
         value = pager._pages[identifier].tensor
-        if value is None or value.device.type == "cpu": return super()._page_sha(pager, identifier)
+        if (value is None or value.device.type == "cpu"
+                or str(value.device).replace("mps:0", "mps") != str(self.brain.device).replace("mps:0", "mps")):
+            return super()._page_sha(pager, identifier)
         if pager is not self.brain.working_attention_pager:
             raise ValueError("Ultra device page checksum has another actual activity owner")
         return self._device_hash(value, raw=True)
@@ -185,22 +190,21 @@ class UltraBestWorkOps(NativeCachedWholeOperationOps):
                 or host._closed or host._closing or host._phase is not None or host.result is None
                 or host.result._closed or host.result._closing or host.resources.policy is not brain.resource_policy
                 or host.result.module.decoder is not decoder or host.core_pager is not brain.core_pager
-                or brain.device.type not in ("cpu", "mps")
+                or brain.device.type not in {"cpu", "mps"} | OPTIONAL_STORAGE_BACKENDS
                 or torch.device(brain.resource_policy.execution_device).type != brain.device.type
                 or getattr(brain.config, "hardware_tier", None) != "ultra-workstation"
                 or any(getattr(brain, name, None) is not host.result.module._modules.get(name) for name in MODULE_NAMES)
                 or getattr(brain, "_native_execution_restore_required", False)
                 or brain.__dict__.get("unlearningSourceFence") is not None
                 or current_backend_fingerprint() is not None
-                or not (ultra_cohort_eligible(brain) if brain.device.type == "mps" else pure._modes_clear())
+                or not (ultra_cohort_eligible(brain) if brain.device.type != "cpu" else pure._modes_clear())
                 or not pure._global_hooks_clear() or pure._autocast_active()
                 or not python_callbacks_clear((), include_future_threads=True)
                 or torch.autograd._profiler_enabled()):
             raise ValueError("Ultra wave needs its original unextended same-allocation CPU host")
         pager = decoder._working_pager()
         if (pager is not brain.working_attention_pager or pager.resource_policy is not brain.resource_policy
-                or pager.compute_device.type != brain.device.type or pager._closed or pager._closing
-                or pager._retained_context_pools):
+                or pager.compute_device.type != brain.device.type or pager._closed or pager._closing):
             raise ValueError("Ultra CPU wave has a foreign or accelerator-backed activity pager")
         domains, regions, owners = _domains(decoder), _regions(decoder), ultra_native_owners(decoder)
         expected_domains = host.result.domain.domains if connected else (host.result.registry_domain,)
@@ -317,7 +321,7 @@ class UltraBestWorkOps(NativeCachedWholeOperationOps):
             return False
         for request in requests:
             if (type(request) is not NativeForwardRequest or request.decoder is not self.brain.decoder
-                    or request.running or request.done or request.closed or not request.use_cache
+                    or request.running or request.done or request.closed
                     or request.window.device.type != self.brain.device.type or request.window.ndim != 2
                     or request.window.dtype != torch.long or request.window.shape[0] != 1):
                 return False

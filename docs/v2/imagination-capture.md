@@ -144,7 +144,7 @@ Twenty-one distinct new backend cases passed in short targeted runs:
 | --- | --- |
 | `tests/imaginationCapture.test.ts` | 8: window settings, origin filtering, lookback and future capture, idempotent request, Stop and cancel, resource gaps, dormant copying, control revisions, and verified registry retention. |
 | `tests/imaginationCaptureCustody.test.ts` | 3: complete active and live-window snapshot, pending IO and Fresh behavior, merge deduplication, immutable raw archives, and reexport/import. |
-| `tests/imaginationCaptureContext.test.ts` | 4: structured origin, exact native lease handshake, untrusted flag removal, and foreign acknowledgement refusal. |
+| Retired capture-context fixture | 4: structured origin, exact native lease handshake, untrusted flag removal, and foreign acknowledgement refusal. |
 | `tests/imaginationCapturePreload.test.ts` | 1: typed controls and read views without frame or lease authority; subscription cleanup. |
 | `tests/engine/test_spontaneous_output.py` | 5: fresh one-use owners, unchanged user outputs, untrusted provenance refusal, bounded unload cleanup, and preserved unsafe or altered scratch evidence. |
 
@@ -155,9 +155,9 @@ those closed twenty-one:
 
 | File | Cases and boundary |
 | --- | --- |
-| `tests/imaginationReplayPlan.test.ts` | 6: strict options, measured end, source anchors, replacement prefixes, unknown timing and honest presentation states. |
-| `tests/engine/test_media_timeline.py` | 3: byte-encoder counts/timebases, stable-prefix validation and actual container-audio descriptors; no neural imports or generation. |
-| `tests/imaginationReplaySpool.test.ts` | 2: all 2,001 revisions retained with bounded pages and one content inspection, seal/tamper refusal, and a one-hour timeline without a five-minute recording ceiling. |
+| Retired replay-plan fixture | 6: strict options, measured end, source anchors, replacement prefixes, unknown timing and honest presentation states. |
+| Retired media-timeline fixture | 3 historical cases: byte-encoder counts/timebases, stable-prefix validation and actual container-audio descriptors; no neural imports or generation. |
+| Retired replay-spool fixture | 2: all 2,001 revisions retained with bounded pages and one content inspection, seal/tamper refusal, and a one-hour timeline without a five-minute recording ceiling. |
 | `tests/imaginationReplayCodec.test.ts` | 4: actual two-revision PNG-to-MP4 with distinct decoded frames, genuine audio-only WAV without old-prefix replay, pending export/copy/explicit resume from a committed segment, and exact runtime-preparation progress/cancellation/nonrestart. |
 
 The preparation case passed alone in 92 ms with the three codec cases skipped.

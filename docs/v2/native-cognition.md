@@ -145,10 +145,9 @@ Completed runs recorded for this implementation slice:
 | Three tiny native chat cases passed within the earlier 18-case run in 17.065 s | Ordinary streaming occurs during the one decode; Steer preserves already streamed text; private search publishes one selected replay and truthful progress. This overlaps the earlier scheduler/Ponder coverage and is not an additional 18 distinct cases. |
 | Selected-Ponder chat and exception-cache cases passed in 6.393 s | Selecting latent Ponder still produces one ordinary answer decode; an exception releases pages and restores generation metadata. |
 
-Fixture files are `test_best_work.py`, `test_best_work_config.py`,
-`test_cooperative_generation.py`, `test_native_pre_speech_ponder.py`, and
-`test_chat_single_pass.py` under `tests/engine/`. The Ponder continuation fixture
-uses a real packed sign head and exceeds the superseded pass/time limits with
+Retained fixture files include `test_best_work.py` and `test_chat_single_pass.py` under
+`tests/engine/`. The historical Ponder continuation fixture
+used a real packed sign head and exceeded the superseded pass/time limits with
 a controlled clock. The chat fixtures run a tiny native decoder; selected
 entry actions are controlled so the test isolates execution rather than
 pretending to prove learned conversational competence.

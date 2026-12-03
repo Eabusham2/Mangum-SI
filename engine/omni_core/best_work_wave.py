@@ -80,6 +80,33 @@ class BestWorkWaveExecutor:
 
     def _metadata(self, ops, value):
         if isinstance(value, torch.Tensor): return {"tensor": ops._hash_tensor(value)}
+        if type(value).__name__ == "SavedActivityTensor":
+            from .working_attention_paging import SavedActivityTensor
+            if type(value) is SavedActivityTensor:
+                if value._closed or value.pager is not self.brain.working_attention_pager:
+                    raise ValueError("Standard paged witness has another live activity owner")
+                return {"savedActivity": [list(value.shape), str(value.dtype),
+                    [[list(value.pager._pages[page].shape), str(value.pager._pages[page].dtype),
+                      ops._page_sha(value.pager, page)] for page in value.pages]]}
+        if type(value).__name__ == "ConnectedStandardActivity":
+            from .standard_connected_runtime import ConnectedStandardActivity, activity_source_fields
+            from .ultra_execution_sources import fingerprint
+            if type(value) is ConnectedStandardActivity:
+                source = activity_source_fields(value)
+                reader = value.activities[0].runtime._source_reader
+                signature = fingerprint(source, device_read=reader)
+                # Pointer identities prove stable custody within one trial;
+                # independently owned forks must compare semantic state,
+                # including every pending candidate and readout tape byte.
+                source["acceptedSelectionPoint"] = source["acceptedSelectionPoint"][1]
+                source["displacedSelectionPoint"] = source["displacedSelectionPoint"] is not None
+                source["activities"] = [activity.proof_record() for activity in value.activities]
+                if source["pending"] is not None:
+                    source["pending"]["trials"] = source["activities"]
+                result = self._metadata(ops, source)
+                if fingerprint(activity_source_fields(value), device_read=reader) != signature:
+                    raise RuntimeError("connected Standard activity changed during its exact proof")
+                return result
         if type(value).__name__ == "StandardGenerationActivity":
             from .standard_regional_generation import StandardGenerationActivity
             if type(value) is StandardGenerationActivity:
@@ -293,16 +320,22 @@ class BestWorkWaveExecutor:
         if device == "mps:0": device = "mps"
         metal = device == "mps"
         cuda = device.startswith("cuda:") and device[5:].isascii() and device[5:].isdigit()
-        gpu = metal or cuda
+        from .accelerator_storage import optional_storage_execution
+        optional = optional_storage_execution(device)
+        gpu = metal or cuda or optional
         from .ultra_native_cortical_runtime import has_cortical_runtime
         ultra = has_cortical_runtime(brain.decoder)
+        standard = requires_serial_standard_fence(brain.decoder) or optional and not ultra
         def wave_observers_clear():
-            if ultra and metal:
+            if standard:
+                from .standard_best_work_cohort import standard_cohort_eligible
+                return standard_cohort_eligible(brain)
+            if ultra and gpu:
                 from .ultra_device_activity import ultra_cohort_eligible
                 return ultra_cohort_eligible(brain)
             return _accelerator_join_observers_clear()
         def matches_device(value):
-            if cuda: return str(value.device) == device
+            if cuda or optional: return str(value.device) == device
             return value.device.type == device
         if (not requests or len(requests) < 2 or flags is None or not (device == "cpu" or gpu)
                 or (gpu and not wave_observers_clear()) or (metal and not torch.backends.mps.is_available())
@@ -318,8 +351,7 @@ class BestWorkWaveExecutor:
             return bool(flags.events[2].is_set())
         deferred = {"concurrency": "joined-qualification-deferred-for-suspension", "suspended": True,
             "peakConcurrentTasks": 0, "candidateHostEffects": 0, "speedupVerified": False}
-        from .standard_connected_runtime import connected_standard_routes
-        if (ultra and device not in {"cpu", "mps"} or connected_standard_routes(brain.decoder)
+        if (ultra and device not in {"cpu", "mps"} and not optional
                 or not ultra and any(vars(request.invocation).get("ultra_working_source") is not None for request in requests)):
             # These typed activity owners need a complete equality codec
             # before a private timing fork may borrow their live frontier.
@@ -327,15 +359,23 @@ class BestWorkWaveExecutor:
             return serial(requests, "typed-activity-proof-unavailable")
         if ultra:
             compare_prefix = False  # Only the typed activity adapter may fork Ultra state.
-        if any(pool.get("executionDevice", "cpu") != "cpu" for pool in
-                getattr(brain.working_attention_pager, "_retained_context_pools", ())):
-            # This schedule has no accelerator transfer-completion/resource
-            # qualification. Keep such paging intact on its ordinary owner.
-            return serial(requests, "accelerator-backed-context")
-        joined_safe = not requires_serial_standard_fence(brain.decoder)
+        retained_pools = getattr(brain.working_attention_pager, "_retained_context_pools", ())
+        if retained_pools and vars(brain.decoder).get("mini_memory") is not None:
+            # Current format-9 Mini mount/load authority admits CPU RAM and
+            # selected storage only; it cannot issue these device partitions.
+            return serial(requests, "mini-native-cpu-storage-owner")
+        joined_safe = not standard or wave_observers_clear()
         if not joined_safe and not compare_prefix:
             if pause_requested(): return deferred
             return serial(requests, "standard-source-fence")
+        standard_transfers = None
+        if (standard or ultra or retained_pools) and joined_safe:
+            from .standard_best_work_cohort import StandardTransferJoin
+            try:
+                standard_transfers = StandardTransferJoin(brain)
+            except (ValueError, RuntimeError, AttributeError, KeyError) as error:
+                if isinstance(error, InterruptedError) or _wave_retirement_pending(error): raise
+                return serial(requests, "retained-transport-not-qualified")
         try:
             cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
         except OSError:
@@ -369,7 +409,11 @@ class BestWorkWaveExecutor:
             else:
                 from .decoder_execution_native import NativeDecoderExecutionOps
                 from .cached_whole_operation_native import NativeCachedWholeOperationOps
-                host = NativeDecoderExecutionOps(brain)
+                if standard or retained_pools:
+                    from .standard_best_work_cohort import StandardBestWorkHost
+                    host = StandardBestWorkHost(brain)
+                else:
+                    host = NativeDecoderExecutionOps(brain)
                 ops = NativeCachedWholeOperationOps(brain, host)
             self.proof = host, ops, WholePathRecorder(), flags.request_id + ":" + flags.turn_id
         proof = self.proof
@@ -381,8 +425,12 @@ class BestWorkWaveExecutor:
         def rng_state():
             result = {"cpu": ops._hash_tensor(torch.get_rng_state())}
             if basic is not None: result["basicOwner"] = ops._hash_tensor(basic._rng_state())
+            if standard_transfers is not None: result.update(standard_transfers.rng(ops._hash_tensor))
             if metal: result[device] = ops._hash_tensor(torch.mps.get_rng_state())
             elif cuda: result[device] = ops._hash_tensor(torch.cuda.get_rng_state(device))
+            elif optional:
+                from .training_randomness import current_rng_state
+                result[device] = ops._hash_tensor(current_rng_state(device))
             elif cuda_lanes is not None:
                 for name in cuda_lanes.devices:
                     result[name] = ops._hash_tensor(torch.cuda.get_rng_state(name))
@@ -420,7 +468,14 @@ class BestWorkWaveExecutor:
         def joined_wave(ready):
             return execute_admitted_forward_wave(ready, policy=brain.resource_policy, cancelled=self.cancelled,
                 **({"basic_owner": (brain, basic, flags)} if basic is not None else {}),
-                **({"ultra_owner": (brain, flags)} if ultra and metal else {}))
+                **({"ultra_owner": (brain, flags)} if ultra else {}),
+                **({"standard_owner": (brain, flags)} if standard else {}),
+                **({"transfer_owner": (brain, flags)} if standard_transfers is not None
+                    and not (standard or ultra or basic is not None) else {}))
+        def retained_policy():
+            return digest([{key: pool.get(key) for key in ("deviceId", "executionDevice", "memoryGroupId",
+                "budgetBytes", "pageBytes", "partitionMode", "minimumPackedOwnerBytes", "controlReserveBytes",
+                "transferReserveBytes")} for pool in getattr(brain.working_attention_pager, "_retained_context_pools", ())])
         topology_now = host.topology_sha if mini or ultra else lambda: digest(topology_identity(brain._regional_topology()))
         try:
             scope = ops._scope(closure)
@@ -429,6 +484,7 @@ class BestWorkWaveExecutor:
             budget = digest(host._budgets())
             topology = topology_now()
             policy = brain._regional_policy_sha()
+            retained = retained_policy()
             geometry = []
             for request in requests:
                 layout = ops._layout(request.window, request.cache) if request.use_cache and request.cache is not None else {
@@ -436,7 +492,8 @@ class BestWorkWaveExecutor:
                 geometry.append({"layout": layout, "cueShape": None if request.cue is None else list(request.cue.shape),
                     "windowDtype": str(request.window.dtype), "cueDtype": None if request.cue is None else str(request.cue.dtype),
                     "layerLoop": request.layer_loop})
-            reusable_key = digest([code, source, budget, topology, policy, geometry, device, cuda_home, width, torch.get_num_threads()])
+            reusable_key = digest([code, source, budget, topology, policy, retained, geometry, device, cuda_home,
+                None if standard_transfers is None else standard_transfers.identity, width, torch.get_num_threads()])
         except (ValueError, RuntimeError, AttributeError, NeuralStateResourcePause) as error:
             if isinstance(error, InterruptedError) or _wave_retirement_pending(error):
                 raise
@@ -444,10 +501,12 @@ class BestWorkWaveExecutor:
             return serial(requests, "unqualified-frontier")
         def state_now(): return ops._state(closure, scope, owner_session)
         def unchanged():
+            if standard_transfers is not None: standard_transfers.validate()
             if (self.closed or self.cancelled() or not flags.current()
                     or self.proof is not proof or flags.brain is not brain or brain.resource_policy is not resource_owner
                     or state_now() != source or digest(host._budgets()) != budget
                     or brain._regional_policy_sha() != policy
+                    or retained_policy() != retained
                     or topology_now() != topology
                     or (gpu and not wave_observers_clear())
                     or (cuda and qualified_cuda_home(brain, device) != cuda_home)
@@ -523,15 +582,16 @@ class BestWorkWaveExecutor:
             backend_mode = ("native-metal" if metal else "cuda-home-private-streams" if cuda and cuda_home[3] == 0
                 else "cuda-home-owner-stream" if cuda else "native-cpu")
             candidates = [{"planSha256": digest([reusable_key, mode]),
-                "backendMode": "mini-regional-cuda-wave" if mode == "mini-cuda-lanes" else backend_mode,
-                "asyncDevices": list(cuda_lanes.devices) if mode == "mini-cuda-lanes" else [device] if gpu else [],
+                "backendMode": "mini-regional-cuda-wave" if mode == "mini-cuda-lanes" else "native-optional" if optional else backend_mode,
+                "asyncDevices": (list(cuda_lanes.devices) if mode == "mini-cuda-lanes" else
+                    list(standard_transfers.devices) if standard_transfers is not None else [device] if gpu else []),
                 "supported": True, "fallbackAcknowledged": False} for mode in modes]
             receipts, expected = [], None
-            complete_cost = {mode: [] for mode in modes} if basic is not None or ultra or prefix or interleave or gpu or cuda_lanes is not None else None
+            complete_cost = {mode: [] for mode in modes} if basic is not None or standard or ultra or retained_pools or prefix or interleave or gpu or cuda_lanes is not None else None
             # Existing conservative three-sample nonoverlapping latency gate;
             # rotate the third plan when present, keeping the first serial
             # observation as the exact reference.
-            rejected_cuda = rejected_basic = rejected_ultra = False
+            rejected_cuda = rejected_basic = rejected_ultra = rejected_standard = False
             for sample in range(3):
                 order = ((0, 1, 2), (1, 2, 0), (2, 0, 1))[sample] if len(modes) == 3 else (
                     (0, 1) if sample % 2 == 0 else (1, 0))
@@ -543,6 +603,8 @@ class BestWorkWaveExecutor:
                     if basic is not None and mode == "joined" and rejected_basic:
                         continue
                     if ultra and mode == "joined" and rejected_ultra:
+                        continue
+                    if standard and mode == "joined" and rejected_standard:
                         continue
                     if prefix:
                         from .exact_prefix_reuse import isolated_best_work_prefix_scope
@@ -609,8 +671,9 @@ class BestWorkWaveExecutor:
                         # or retries a live forward; keep the other receipts.
                         basic_trial = basic is not None and mode == "joined"
                         ultra_trial = ultra and mode == "joined"
-                        if not (basic_trial or ultra_trial) and mode not in ("serial-prefix-data", "owned-prefill-decode", "mini-cuda-lanes"): raise
-                        if basic_trial or ultra_trial:
+                        standard_trial = standard and mode == "joined"
+                        if not (basic_trial or ultra_trial or standard_trial) and mode not in ("serial-prefix-data", "owned-prefill-decode", "mini-cuda-lanes"): raise
+                        if basic_trial or ultra_trial or standard_trial:
                             from .measured_cooperative_search import candidate_capacity_denied
                             if _wave_retirement_pending(error) or not candidate_capacity_denied(error): raise
                         if _wave_retirement_pending(error): raise
@@ -619,15 +682,20 @@ class BestWorkWaveExecutor:
                         receipt = None
                         if basic_trial: rejected_basic = True
                         if ultra_trial: rejected_ultra = True
+                        if standard_trial: rejected_standard = True
                     except (ValueError, RuntimeError, OSError) as error:
                         basic_unavailable = (basic is not None and mode == "joined"
                             and type(error) is BasicJoinedReadUnavailable)
                         ultra_unavailable = False
+                        standard_unavailable = False
+                        if standard and mode == "joined":
+                            from .standard_best_work_cohort import StandardCohortUnavailable
+                            standard_unavailable = type(error) is StandardCohortUnavailable
                         if ultra and mode == "joined":
                             from .ultra_device_activity import UltraCohortUnavailable
 
                             ultra_unavailable = type(error) is UltraCohortUnavailable
-                        if (not (basic_unavailable or ultra_unavailable) and mode != "mini-cuda-lanes" or isinstance(error, InterruptedError)
+                        if (not (basic_unavailable or ultra_unavailable or standard_unavailable) and mode != "mini-cuda-lanes" or isinstance(error, InterruptedError)
                                 or _wave_retirement_pending(error)):
                             raise
                         unchanged()
@@ -635,6 +703,7 @@ class BestWorkWaveExecutor:
                         receipt = None
                         if basic_unavailable: rejected_basic = True
                         elif ultra_unavailable: rejected_ultra = True
+                        elif standard_unavailable: rejected_standard = True
                         else: rejected_cuda = True
                     if receipt is not None: receipts.append(receipt)
                     if complete_cost is not None and measure_complete:
@@ -664,7 +733,7 @@ class BestWorkWaveExecutor:
             issued = {id(receipt): receipt for receipt in receipts}
             proposal = select_whole_path_candidate(receipts, identity=identity, current_candidate=candidates[0],
                 verify_receipt=lambda receipt: issued.get(id(receipt)) is receipt)
-            if (gpu or basic is not None or ultra) and proposal["proposedCandidate"] == candidates[1]:
+            if joined_safe and (gpu or basic is not None or standard or ultra or retained_pools) and proposal["proposedCandidate"] == candidates[1]:
                 costs, control = complete_cost["joined"], complete_cost["serial"]
                 if len(costs) != 3 or len(control) != 3 or min(costs) <= 0 or max(costs) >= min(control):
                     proposal = select_whole_path_candidate((receipt for receipt in receipts if receipt["candidate"] == candidates[0]),

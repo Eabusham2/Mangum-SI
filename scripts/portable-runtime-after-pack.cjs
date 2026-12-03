@@ -22,7 +22,7 @@ module.exports = async function portableRuntimeAfterPack(context, expectedWindow
     const { join } = require("node:path");
     const windows = context.electronPlatformName === "win32";
     execFileSync(process.env.OMNI_BUILD_PYTHON || (windows ? "python" : "python3"), [
-      join(__dirname, "verify-mini-vulkan-package.py"), "--resources", join(context.appOutDir, "resources"),
+      join(__dirname, "checks", "verify-mini-vulkan-package.py"), "--resources", join(context.appOutDir, "resources"),
       "--platform", windows ? "windows" : "linux", "--worker-arch", windows ? expectedWindowsWorker : Arch[context.arch]
     ], { stdio: "inherit" });
   }

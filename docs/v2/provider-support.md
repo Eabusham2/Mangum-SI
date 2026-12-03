@@ -1,27 +1,22 @@
-# Optional OpenRouter and Ollama-local provider support
+# Optional model-provider connections
 
-Internal source evidence, October 15, 2026. This is optional external assistance
-and teaching, not another native brain backend. No real key, provider request,
-Ollama service/model, neural worker, training, remote CI or package ran for this
-slice. Root owns app/IPC/preload composition and actual synthetic UI evidence.
+These connections provide optional external assistance and teaching, not
+another native brain backend. Model discovery, requests, consent, durable
+teacher jobs and native learning retain their separate ownership boundaries.
 
 ## Implementation
 
 `src/main/apiTeacherProviders.ts` describes existing HTTP routes and request
 shapes without importing an AI SDK or starting anything. The shared teacher
-provider union now includes `openrouter` and `ollama`. The existing three
-teacher-provider descriptions were initially preserved when moved into the
-helper; the October 18 Gemini correction below supersedes that provider's
-earlier text shape. Durable teacher orchestration, consent, request
-hashes, uncertain dispatch and learning receipts are the teacher owner's work;
-the helper/discovery tests do not prove that a brain learned.
+provider union includes `openrouter` and `ollama`. Durable orchestration retains
+consent, exact request hashes, uncertain-dispatch handling and learning
+receipts. Discovery alone does not establish that a brain learned.
 
-### October 18: Gemini text-response correction
+### Gemini text responses
 
 Current [Gemini Interactions REST reference](https://ai.google.dev/api/interactions-api)
 and its [official OpenAPI schema](https://ai.google.dev/static/api/interactions.openapi.json)
-were checked directly. The existing Gemini text helper incorrectly inspected
-`output` and omitted the requested output-token budget. The adapter now sends
+define the response shape. The adapter sends
 `generation_config.max_output_tokens` with the selected budget and retains
 `store: false`.
 
@@ -32,14 +27,6 @@ blocks, malformed or errored output and partial/action-required status fail
 explicitly, even if an `output_text` lookalike is present. No legacy output
 fallback or automatic tool execution was added. The separate typed-media
 parser and other four providers' text branches are unchanged.
-
-Six new pure cases in `tests/apiTeacherGeminiTextShape.test.ts` passed in 4 ms:
-documented request budget, ordered text, thought exclusion, incomplete/error
-status, unsupported instructions/wire shapes, and other-provider callback
-preservation. One obsolete Gemini request expectation in the older provider
-fixture was updated, but that old suite was not rerun. This is source-shape
-evidence only: no key/account, provider generation, model, native learning,
-compiler, CI or package ran for this correction.
 
 The separate assistant and pre-action reviewer both accept explicit Ollama-local
 configuration. Their existing text-stream client and SQLite custody remain;
@@ -113,43 +100,11 @@ and excluded lists use bounded visible pages without a total-record ceiling.
 Unsaved draft provider/endpoint changes also change the actual React mount key,
 retiring pending old scopes immediately; saved-config-only fencing would not
 have covered that UI edge. Typed result validation and this actual mount are
-source evidence, not a new browser-interaction result from this lane.
+checked independently of any browser or provider qualification.
 
-The React checklist was applied to primitive lifecycle dependencies, independent
-request scopes, stale responses, plain-text rendering, labels, controls and
-bounded DOM lists. It did not introduce a component framework or replace the
-existing Electron layout.
+## Verification boundary
 
-## Focused evidence and limits
-
-**11 distinct new cases pass**, counted once:
-
-- `tests/apiProviderSupport.test.ts`:5 fake/pure cases covering HTTP descriptions,
-  existing-provider body preservation, exact response extraction, no-key local
-  inventory, inspectable cloud exclusions, account-filtered pagination,
-  local streamed text, cloud/key/redirect refusal, and keyless
-  per-channel history under current device authority.
-  The history fixture originally timed out because its fake client returned
-  text without emitting matching deltas. Source correctly did not report a
-  matching completed stream. The stub was corrected and only that affected
-  case reran:1/1,26ms. Later2 affected HTTP cases passed17ms after accepting
-  protocol-null/empty tool slots while still refusing actual tool requests.
-  The original timeout is not retroactively a production pass.
-- `tests/adviceModelDiscovery.test.ts`:3 cases passed194ms. They prove separate
-  advice keys, exact saved/current revisions, no context/model call, early
-  exact Stop, wrong-channel refusal, custom loopback binding, late config/key
-  rejection even when injected HTTP ignores Abort, and manual generic-local
-  behavior. Only owned temporary SQLite/files and fake fetch are involved.
-- `tests/apiProviderUi.test.tsx`:3 static/pure cases passed118ms. Provider choices,
-  keyless local metadata controls, paged inspectable exclusions, exact
-  owner/channel/revision/credential/endpoint result refusal and explicit-click
-  controls are covered. Server-side rendering does not execute effects or
-  prove real UI interaction/IPC/provider delivery.
-- Scoped owned TypeScript checks passed after correcting fake secret-store
-  `remove()` return types. No broad old suites were rerun. Parent coordinated
-  compilation and live synthetic UI observations are recorded separately.
-
-Real account authentication, provider availability/billing, local-server
-interoperability, actual model outputs, teacher neural updates and learned
-quality remain unverified here. The implementation never reports catalog
-listing, streamed fake text or a completed metadata request as those proofs.
+Request-shape, discovery and source tests do not establish real account
+authentication, provider availability or billing, local-server interoperability,
+model quality or successful native learning. Catalog listing and metadata
+requests do not grant execution authority or prove a completed lesson.

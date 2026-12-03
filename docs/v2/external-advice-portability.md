@@ -2,10 +2,10 @@
 
 ## Scope and authority
 
-R236's optional assistant and R094's optional pre-action reviewer share the
-brain-managed `external-advice/workspace.sqlite3`. This is an advisory history,
-not Omni neural memory, a reward model, or permission authority. Root's separate
-device-private credential/grant store is never part of this workspace.
+The optional external assistant and pre-action reviewer share the brain-managed
+`external-advice/workspace.sqlite3`. This is an advisory history, not neural
+memory, a reward model or permission authority. The device-private credential
+and grant store is separate from this workspace.
 
 Custody retains accepted source prompt, visible selected context, response,
 errors, provider/model selection, settings, source IDs/revisions, timestamps and
@@ -81,25 +81,14 @@ iteration, original rowid frontiers and bounded SQLite cache settings avoid a
 history-count-sized memory collection. Actual files/rows still consume disk and
 transfer RAM; this is not unlimited physical capacity or a new learned store.
 
-## Evidence and remaining boundary — October 13
+## Verification limits
 
-`tests/externalAdvicePortability.test.ts` uses only small valid synthetic records
-and real SQLite/portability functions—no model, provider, key, network or app:
-
-- Six new cases passed in 429 ms (2.36 s runner): complete archive/adoption,
-  independent copies, exact source archives, retired streaming prefixes,
-  preserved enabled settings, repeated-copy ancestry, distinct-parent merge,
-  shared-ancestry dedup, standalone parsed timeout receipts, structural-field/
-  missing-archive refusal and cancellation rollback.
-- A seventh, distinct same-ID recovery case exposed an incorrect inherited
-  review-ID choice. The helper was fixed to retain the source review ID when
-  owner and source are the same; the strict validator was not weakened. Only
-  this affected case reran and passed in 57 ms, with the earlier six skipped. It
-  checks later prefix/final/settings/review retention and a static repository
-  hook/promotion-order contract, not a live full-repository recovery.
+`tests/externalAdvicePortability.test.ts` exercises real SQLite and portability
+functions with synthetic records. It covers exact archive and copy custody,
+ancestry deduplication, cancellation rollback, and same-owner review identity.
+The recovery case checks repository hook ordering statically; it does not run a
+live full-repository recovery.
 
 Actual provider streaming, current-device activation/epoch retirement, mounted
 assistant/reviewer UI, live approval/late-callback handling, complete native
-brain restore, packaged platforms and public release remain separate gates.
-No old contract suite, neural fixture, broad compiler, CI, commit or publication
-was run by this portability slice.
+brain restore, and packaged-platform acceptance require separate verification.

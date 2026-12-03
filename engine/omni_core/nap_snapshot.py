@@ -66,7 +66,7 @@ def _identity(brain):
                 # capture_nap_state (None/all-active restores as explicit
                 # indices). Comparing their raw Python spelling here would
                 # reject a correct unchanged snapshot.
-                fields.difference_update({"active_experts", "observed_tokens", "last_update_tokens", "reset_count"})
+                fields.difference_update({"active_experts", "observed_tokens", "last_update_tokens", "reset_count", "temporary_experts"})
                 fields.update(("in_features", "out_features", "width", "rank", "interval", "n_heads", "head_dim"))
                 shape = {}
                 for name in sorted(fields):
@@ -79,11 +79,14 @@ def _identity(brain):
                 graph.append({"root": root_index, "path": path,
                     "type": type(node).__module__ + "." + type(node).__qualname__, "geometry": shape})
         state = capture_nap_state(brain)
+        from .mini_nap_recycling import mini_nap_slot_data
+        mini_slots = mini_nap_slot_data(brain.decoder)
         parameter = brain.parameter_checksum()
         if type(parameter) is not str or len(parameter) != 64 or any(c not in "0123456789abcdef" for c in parameter):
             raise NapCloneError("Nap private source lacks its actual learned checksum")
         return {"parentBrainId": brain.brain_id, "parameterSha256": parameter,
-            "napStateSha256": _json_sha(state), "graphSha256": _json_sha(graph)}
+            "napStateSha256": _json_sha(state), "miniNapSlotsSha256": _json_sha(mini_slots),
+            "graphSha256": _json_sha(graph)}
 
 
 def _destination(brain, destination):

@@ -1035,7 +1035,7 @@ export class ExternalAdviceService extends EventEmitter {
     if (selected === "ollama") throw new Error("Local Ollama uses no API key; configure its local model and endpoint instead.");
     if (["none", "cli"].includes(modelProvider(selected).key)) throw new Error("This connection does not accept API keys; use its server/CLI-owned authentication.");
     if (!providerEndpointConfigurable(selected) && input.endpoint !== undefined) throw new Error("This provider's credential uses its fixed official endpoint.");
-    if (review && (modelProvider(selected).endpointMode !== "fixed" || modelProvider(selected).key !== "required" ||
+    if (review && (!["required", "optional"].includes(modelProvider(selected).key) ||
         !Number.isSafeInteger(review.revision) || review.revision < 0)) throw new Error("Reviewed enrollment requires a fixed provider and exact revision.");
     const slot = modelProviderCredentialSlot(selected, input.endpoint), scoped = slot !== selected;
     const endpoint = scoped ? modelProviderEndpoint(selected, input.endpoint) : undefined;
@@ -1067,7 +1067,7 @@ export class ExternalAdviceService extends EventEmitter {
     review?: { revision: number; assertCurrent: () => void }): Promise<ExternalAdviceCredentialStatus[]> {
     const selected = provider(value), slot = modelProviderCredentialSlot(selected, endpoint);
     if (!providerEndpointConfigurable(selected) && endpoint !== undefined) throw new Error("This provider's credential uses its fixed official endpoint.");
-    if (review && (modelProvider(selected).endpointMode !== "fixed" || modelProvider(selected).key !== "required" ||
+    if (review && (!["required", "optional"].includes(modelProvider(selected).key) ||
         !Number.isSafeInteger(review.revision) || review.revision < 1)) throw new Error("Reviewed removal requires a fixed provider and exact revision.");
     await this.deviceMutation(async () => {
       const document = await this.readDevice(), previous = document.credentials[slot];

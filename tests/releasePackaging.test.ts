@@ -330,7 +330,7 @@ function verify(directory: string, ...options: string[]): string {
   const result = spawnSync(
     process.execPath,
     [
-      join(repository, "scripts/verify-release-artifacts.mjs"),
+      join(repository, "scripts/checks/verify-release-artifacts.mjs"),
       "--directory",
       directory,
       "--source-commit",
@@ -731,7 +731,7 @@ describe("stable release artifact gate", () => {
       copyFileSync(path, join(stagedReview, basename(path)));
     }
     const checkIntake = () => spawnSync(process.execPath,
-      ["scripts/verify-native-windows-arm64-release-intake.mjs", staged, sourceCommit, present.approvalSha],
+      ["scripts/checks/verify-native-windows-arm64-release-intake.mjs", staged, sourceCommit, present.approvalSha],
       { cwd: repository, encoding: "utf8", timeout: 5000 });
     const approved = checkIntake();
     expect(approved.stderr).toBe("");
@@ -745,7 +745,7 @@ describe("stable release artifact gate", () => {
 
   it("derives an unapproved native ARM64 review draft from exact installed evidence and packages", () => {
     const fixture = nativePromotionFixture(undefined, undefined, true);
-    const draft = () => spawnSync(process.execPath, ["scripts/verify-native-windows-arm64-release-intake.mjs", "--draft",
+    const draft = () => spawnSync(process.execPath, ["scripts/checks/verify-native-windows-arm64-release-intake.mjs", "--draft",
       fixture.directory, dirname(fixture.approvalPath), sourceCommit], { cwd: repository, encoding: "utf8", timeout: 5000 });
     const result = draft();
     expect(result.stderr).toBe("");
@@ -776,7 +776,7 @@ describe("stable release artifact gate", () => {
   });
 
   it("binds both Windows smoke artifact sizes for native intake", () => {
-    const producer = readFileSync(join(repository, "scripts", "smoke-windows-package.ps1"), "utf8")
+    const producer = readFileSync(join(repository, "scripts", "checks", "smoke-windows-package.ps1"), "utf8")
       .split("$PackageEvidence = @{")[1] ?? "";
     const fixture = nativePromotionFixture();
     const smoke = JSON.parse(readFileSync(fixture.smokePath, "utf8"));
@@ -789,7 +789,7 @@ describe("stable release artifact gate", () => {
       delete record.bytes;
       writeFileSync(fixture.smokePath, JSON.stringify({ ...smoke, [layout]: record }));
       const draft = spawnSync(process.execPath,
-        ["scripts/verify-native-windows-arm64-release-intake.mjs", "--draft", fixture.directory, dirname(fixture.approvalPath), sourceCommit],
+        ["scripts/checks/verify-native-windows-arm64-release-intake.mjs", "--draft", fixture.directory, dirname(fixture.approvalPath), sourceCommit],
         { cwd: repository, encoding: "utf8", timeout: 5000 });
       expect(draft.status).not.toBe(0);
       expect(draft.stderr).toMatch(/package artifact name or file identity differs from its signed smoke/);

@@ -111,7 +111,7 @@ class LinuxVulkanBuildCustody(unittest.TestCase):
                 for copy in (resources / "engine/omni_core", frozen):
                     shutil.copytree(native, copy / "native")
                     shutil.copytree(kernels, copy / "kernels")
-                packaged = runpy.run_path(str(ROOT / "scripts/verify-mini-vulkan-package.py"))["verify"]
+                packaged = runpy.run_path(str(ROOT / "scripts/checks/verify-mini-vulkan-package.py"))["verify"]
                 self.assertEqual(packaged(resources, "linux", "x64")["shaderSha256"], manifest["shaderSha256"])
                 alternate = frozen / "native" / shader.name
                 alternate.write_bytes(b"\x03\x02\x23\x07" + bytes(20))

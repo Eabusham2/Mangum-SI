@@ -352,32 +352,32 @@ describe("project integrity", () => {
     expect(workflow).toContain(
       "windows-package-smoke-${{ matrix.arch }}.json"
     );
-    expect(read("scripts/smoke-engine.ps1")).toContain(
+    expect(read("scripts/checks/smoke-engine.ps1")).toContain(
       'Invoke-WorkerRpc -Id "health" -Method "health"'
     );
-    expect(read("scripts/smoke-engine.ps1")).toContain("if (-not $HealthOnly) {");
-    expect(read("scripts/smoke-engine.ps1")).toContain(
+    expect(read("scripts/checks/smoke-engine.ps1")).toContain("if (-not $HealthOnly) {");
+    expect(read("scripts/checks/smoke-engine.ps1")).toContain(
       'Invoke-WorkerRpc -Id "create" -Method "create"'
     );
-    expect(read("scripts/smoke-engine.ps1")).toContain(
+    expect(read("scripts/checks/smoke-engine.ps1")).toContain(
       'Invoke-WorkerRpc -Id "load" -Method "load"'
     );
-    expect(read("scripts/smoke-windows-package.ps1")).toContain(
+    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
       '-ArgumentList @("/S", "/D=$InstallRoot")'
     );
-    expect(read("scripts/smoke-windows-package.ps1")).toContain(
+    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
       '"Omni AGI Studio.exe"'
     );
-    expect(read("scripts/smoke-windows-package.ps1")).toContain(
+    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
       "Get-InstalledAppExecutable"
     );
-    expect(read("scripts/smoke-windows-package.ps1")).toContain(
+    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
       "Installed desktop executable disappeared during the worker smoke."
     );
-    expect(read("scripts/smoke-windows-package.ps1")).toContain(
+    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
       "Get-PeArchitecture"
     );
-    expect(read("scripts/smoke-windows-package.ps1")).toContain(
+    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
       "Remove-TreeWithRetry"
     );
     expect(packageDocument.scripts["package:win"]).toContain("-Arch x64");
@@ -506,7 +506,7 @@ describe("project integrity", () => {
     expect(linux).toContain("--desktop-shell");
     expect(linux).toContain("npm run test:node:ci");
     expect(linux).toContain("python -m compileall -q engine");
-    const posixSmoke = read("scripts/smoke-posix-package.mjs");
+    const posixSmoke = read("scripts/checks/smoke-posix-package.mjs");
     expect(posixSmoke).toContain("xvfb-run");
     expect(posixSmoke).toContain('rm(debRoot, { recursive: true, force: true })');
     expect(posixSmoke).toContain('rm(appImageRoot, { recursive: true, force: true })');
@@ -550,10 +550,10 @@ describe("project integrity", () => {
     expect(read("scripts/package-posix.sh")).toContain(
       '[[ -n "${CSC_LINK:-}" ]] || unset CSC_LINK'
     );
-    expect(read("scripts/verify-release-artifacts.mjs")).toContain(
+    expect(read("scripts/checks/verify-release-artifacts.mjs")).toContain(
       "SHA256SUMS.txt"
     );
-    expect(read("scripts/verify-release-artifacts.mjs")).toContain(
+    expect(read("scripts/checks/verify-release-artifacts.mjs")).toContain(
       "publicReleaseAssetName"
     );
     expect(read("scripts/build-engine-posix.sh")).toContain(
@@ -562,7 +562,7 @@ describe("project integrity", () => {
     expect(read("scripts/package-posix.sh")).toContain(
       "requires a matching host"
     );
-    expect(read("scripts/verify-release.mjs")).toContain(
+    expect(read("scripts/checks/verify-release.mjs")).toContain(
       "requestedTag === expectedTag"
     );
   });

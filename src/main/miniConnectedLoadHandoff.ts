@@ -142,7 +142,8 @@ export function decodeMiniConnectedLoadDescriptor(value: unknown): MiniConnected
   let trainingStorage: DeviceResourceSettings | undefined;
   if (includesTraining) {
     const budget = exact(row.trainingSpill, ["workingRamBytes", "privateStorageBytes", "activationStorageBytes", "allocationUnitBytes"], "training spill cap");
-    if (![budget.workingRamBytes, budget.privateStorageBytes, budget.activationStorageBytes, budget.allocationUnitBytes].every(count) ||
+    if (!count(budget.workingRamBytes) || !count(budget.privateStorageBytes) ||
+        !count(budget.activationStorageBytes) || !count(budget.allocationUnitBytes) ||
         budget.allocationUnitBytes < 65536 || budget.allocationUnitBytes % 4096 ||
         budget.privateStorageBytes % budget.allocationUnitBytes || budget.activationStorageBytes % budget.allocationUnitBytes ||
         BigInt(budget.privateStorageBytes) + BigInt(budget.activationStorageBytes) >= BigInt(row.requiredStorageBytes) ||

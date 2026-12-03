@@ -51,54 +51,17 @@ This is a presentation deadline, not a tool timeout, automatic approval or
 remote cancellation. The renderer's sequence check prevents a failed old
 acknowledgement from reversing a newer restoration.
 
-## Recorded evidence
+## Development checks
 
-Nine distinct new pure contracts passed across scoped runs: five host cases,
-three renderer-helper cases and one preload case. They cover capability
-negotiation, missing/unsupported modes, actual acknowledgement gating, other
-fullscreen owners, wrong or late acknowledgement identity, timeout, Stop,
-retirement and sequence filtering. The production `McpAppService` fixture
-performs its actual handshake with a synthetic permitted resource result and
-proves the mode change adds no tool execution. Its initial fixture was missing
-the existing required resource provenance; only that failed case was corrected
-and repeated, while the production guard remained intact.
+The reusable `tests/e2e/mcp-app-host-main.ts` fixture exercises inline/fullscreen
+requests, held or refused acknowledgements, access retirement and restoration.
+Its instance marker distinguishes a preserved iframe from a reload. Synthetic
+receipts do not represent a neural operation or a real provider response.
 
-Renderer tests use an inert dialog object; they prove helper decisions and
-node-preserving operations, not actual Electron rendering, focus or screen-reader
-behavior. No old roots/logging/tasks/App suites were repeated. No provider,
-credential, native brain, Load, training, hardware or package test ran. Direct
-Electron presentation, theme/layout/accessibility coverage and packaged OS
-acceptance remain separate from these source checks.
+Run the fixture only with a dedicated test profile and its configured local
+origin. The default fixture origin uses port 5192; `OMNI_MCP_APP_UI_ORIGIN`
+selects an existing fixture server, and `OMNI_MCP_APP_UI_DATA` selects its
+isolated profile. Never use a production instance directory.
 
-## Existing Electron fixture composition
-
-`tests/e2e/mcp-app-host-main.ts` and its existing preload/page now carry the
-same presentation event and acknowledgement path. The synthetic App declares
-inline/fullscreen and has its own Request fullscreen/Request inline buttons.
-It displays a per-document instance marker, resulting host-context mode and
-actual RPC response, so a UI audit can distinguish resizing from reloading.
-The existing synthetic tool remains separate and is not run by these controls.
-
-The fixture page offers Normal, Hold, Refuse and explicit access retirement
-three seconds after a fullscreen acknowledgement. Held acknowledgements can be
-released after the five-second restoration to inspect late-receipt refusal.
-Retirement updates the fixture access control and the production App component;
-Restore enables only this synthetic source for an explicit fresh Open. Mode
-events and acknowledgements enter its visible host trace without private view
-tokens. No PIP/device or other unsupported capability is declared.
-
-The tiny main entry was bundled successfully (183 KiB, 24 ms) and the preload
-passed Node's syntax check. It was not launched by this lane. Root owns the
-current desktop audit and the following bounded computer-use check.
-
-From the repository root, with the existing Vite fixture server on port 5189:
-
-```sh
-./node_modules/.bin/esbuild tests/e2e/mcp-app-host-main.ts --bundle --platform=node --format=cjs --external:electron --outfile=.runtime/mcp-app-host-ui/main.cjs
-```
-
-Set `OMNI_MCP_APP_UI_ORIGIN=http://127.0.0.1:5189` and
-`OMNI_MCP_APP_UI_DATA` to an existing dedicated temporary profile, then launch
-`./node_modules/.bin/electron .runtime/mcp-app-host-ui/main.cjs`. Without an
-origin override the existing fixture defaults to port 5192. Neither profile is
-the user's production Omni instance directory.
+Host/preload contracts and inert dialog tests do not qualify actual Electron
+focus, screen-reader behavior, themes or packaged operating-system behavior.

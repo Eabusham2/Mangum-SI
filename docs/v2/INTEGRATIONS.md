@@ -359,16 +359,19 @@ RSI can also set `recursive:true`. This invokes the same operation as `/nap` and
 the Nap button, using this brain's registered evaluation data. It cannot be
 combined with a direct weight patch, source edit, unrelated architecture change,
 or `latentReplay:true`. It is not an enable/disable setting.
-Nap writes existing native core parameters, not newly added memory layers.
-Completed results identify `placement:"existing-native-core"`, the exact
-`targetPaths`, `existingParametersUpdated:true`, `modelTopologyPreserved:true`, and
-`addedMemoryLayerCount:0`. Ordinary native parallel-contact plasticity remains
-available inside those existing owners. The native evaluator independently verifies those
-claims against the original brain and the completed candidate; an older
-memory-expansion receipt cannot authorize a new Nap run.
+Nap transfers learning into durable connections in the same brain. It may
+append or reuse explicitly owned temporary experts in its existing regions,
+then reset only those temporary senders after the transfer completes.
+Completed results identify
+`placement:"existing-regional-FFN-temporary-native-experts"`, exact `targetPaths`,
+`existingParametersUpdated:true`, actual `addedMemoryLayerCount` and expert
+counts, and native temporary-reset receipts. `modelTopologyPreserved` reflects
+whether capacity was added. Established active experts and permanent bases
+are not reset. The native evaluator checks the actual owners, transfer and
+candidate state; an older incompatible receipt cannot authorize a new run.
 Completion also requires `timescales` evidence with `scope:"nap-only"`,
 `mechanism:"accumulated-native-gradients"`, `ordinaryLearningChanged:false`,
-`recyclingPerformed:false`, and at least two actual parameter groups. Native
+`recyclingPerformed:true`, and at least two actual parameter groups. Native
 proof binds the group ownership, captured observations, due updates and final
 partial flush; smaller learning rates alone do not satisfy this contract.
 

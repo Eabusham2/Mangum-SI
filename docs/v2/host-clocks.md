@@ -52,37 +52,29 @@ Full merge projects clock state into the new owner. Proven identical ID/content 
 
 ## Tool teaching
 
-`host-clocks-scheduled-wakeups-4` is a separately versioned declared capability pack. It covers clock/schedule actions, typed event watches, source discovery, running-app metadata and explicit Load choice. All examples are marked project-authored declarations with `executedHostActions: false`; placeholders are not fake successful executions. Initial Build teaches it before first chat, and existing loaded native minds use the existing supplementary capability mechanism. Frozen origin-v3 records are not changed. No readiness quiz, hidden system prompt, foreign teacher or model training was run as part of these host tests.
+The Clock tools use a separately versioned declared capability pack. It covers clock/schedule actions, typed event watches, source discovery, running-app metadata and explicit Load choice. Examples are project-authored declarations with `executedHostActions: false`, not successful execution receipts. Initial Build teaches the pack before first chat; existing loaded native minds use the supplementary capability mechanism. Frozen origin-v3 records are not changed.
 
-## Recorded verification and boundaries
+## Verification boundary
 
-Scoped host fixtures, not trained-intelligence qualification:
+Clock and portability checks exercise timing, saved command scope, access
+revocation, deduplication and recovery. They do not prove OS notification
+delivery or a resource-admitted native scheduled turn on every platform.
+Notifications remain requests, and the app must be running to dispatch.
 
-- 17 fake-clock/real-SQLite service cases: zones, monotonic laps, restart gaps, awake clock changes, actual suspend/resume gap reconciliation, unloaded/busy/shutdown behavior, explicit resource-admitted Load, revoked access, immutable pending scope, no committed replay, repeats, pause/cancel, actual rate history and event/request deduplication.
-- Six real file/SQLite portability cases: archive/adopt, existing fork hook, all 130 rows beyond a page window, unsafe extra-file rejection, idempotent merge, source-owner/input integrity, and same-owner recovery command retention.
-- Two real ToolExecutor/intent/SQLite cases with mocked host edges: Ask approval binds the exact Load flag; Off/revocation stops dispatch. Terminal outcome callback is observed; no neural inference is claimed.
-- One declared-pack case validates every example against the actual structural schema and confirms full action coverage, deterministic hash and a separate prior pack.
-- Latest combined run: **26 cases passed**, 2.61 seconds test execution (9.79 seconds including runner startup/collection).
-- After the small-store DELETE-journal refinement, the eight affected portability/tool cases passed again (2.73 seconds test execution). Node TypeScript and the repository whitespace check passed at this scoped handoff.
+[Google, Outlook and iCloud/CalDAV connections](calendars.md) use a separate
+permissioned calendar tool. They do not change reminder timing or authorize
+arbitrary recurring-calendar edits or wakeups while the app is closed.
 
-At that verification checkpoint, remaining scope included packaged OS-specific notifications and power-event delivery, real resource-admitted native scheduled wake/continuation end-to-end, timezone-aware recurring local-time/RRULE calendars or external calendar providers, and the broader reusable-script/VM/market-stimulus automation system. Typed event signals are supported; this slice is not an arbitrary unattended script runner. Detailed hardware/sensor performance remains the resource-tool lane. No user-corpus training, API/provider call, CI, commit or release was performed in that checkpoint.
+## Action-file delivery
 
-Later additions provide native [Google, Outlook and iCloud/CalDAV connections](calendars.md)
-through their separate permissioned calendar tool. This does not change reminder
-timing or imply support for arbitrary recurring-calendar edits or wakeups while
-the app is closed.
+The clock also supports explicit `automation` delivery with an immutable
+file revision and input reference. It retains an independent durable run
+handoff without overloading notification/task text or changing native
+wake/Load semantics. Event handoff does not wait for a pending neural wake;
+both owners share the existing clock.
 
-## Independent action-file extension
-
-The subsequent R164 host implementation adds an explicit `automation`
-delivery with an immutable file revision/input reference and an independent
-durable run handoff. It does not overload notification/task text or change
-native wake/Load semantics. Event handoff does not wait for a pending neural
-wake; both delivery owners share this existing clock rather than starting a
-second timer loop. The current declared Clock pack is separately versioned
-`host-clocks-scheduled-wakeups-2`; the earlier results above describe the prior
-pack/scope. Reusable typed action/script delegation, unknown-effect review,
-per-step access and dormant portability are now described in
+Reusable typed action/script delegation, unknown-effect review, per-step
+access and dormant portability are described in
 [host-automations.md](host-automations.md). Arbitrary VM isolation, real market
-stimulus capture and universal third-party exactly-once execution remain
-unproved; the earlier open native/platform qualifications are unchanged.
+stimulus capture and universal third-party exactly-once execution are not
+established by these clock checks.

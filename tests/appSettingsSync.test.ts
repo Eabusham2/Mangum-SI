@@ -1,8 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 import { AppSettingsSync } from "../src/renderer/src/appSettingsSync";
-import { applyAppSettingsPatch, type AppSettingsApi, type AppSettingsSeed, type AppSettingsSnapshot } from "../src/shared/appSettings";
+import {
+  applyAppSettingsPatch,
+  type AppSettingsApi,
+  type AppSettingsSeed,
+  type AppSettingsSnapshot,
+  type AppSettingsUpdateRequest,
+  type AppSettingsDomainChange
+} from "../src/shared/appSettings";
 import { DEFAULT_APPEARANCE } from "../src/renderer/src/appearance";
 import { DEFAULT_APPEARANCE_WORKSPACE } from "../src/renderer/src/appearanceWorkspace";
+import type { IpcMainInvokeEvent } from "electron";
+import { registerAppSettingsIpc } from "../src/main/appSettingsIpc";
+import { IPC } from "../src/shared/ipc";
+import { settingsDomainMatches } from "../src/renderer/src/useSettingsDomainRefresh";
 
 const seed = (): AppSettingsSeed => ({ appearance: { ...DEFAULT_APPEARANCE }, workspace: { ...DEFAULT_APPEARANCE_WORKSPACE, profiles: [] } });
 const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
@@ -134,5 +145,44 @@ describe("revisioned interface synchronization", () => {
     const controller = new AppSettingsSync(initial, f.api), stop = controller.start();
     const from = controller.view(); controller.change({ appearance: { ...from.appearance, mode: "dark" }, workspace: from.workspace }, from); await flush();
     expect(f.api.update).toHaveBeenCalledTimes(1); expect(controller.view().appearance.mode).toBe("dark"); stop();
+  });
+});
+
+const snapshot = (): AppSettingsSnapshot => ({ revision: 1, initialized: true, appearance: { ...DEFAULT_APPEARANCE }, workspace: { ...DEFAULT_APPEARANCE_WORKSPACE, profiles: [] } });
+describe("trusted interface settings IPC", () => {
+  it("validates the human bridge, rechecks its sender at commit and removes handlers/listeners", async () => {
+    const handlers = new Map<string, (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown>();
+    const ipc = { handle: vi.fn((channel: string, handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown) => { handlers.set(channel, handler); }),
+      removeHandler: vi.fn((channel: string) => { handlers.delete(channel); }) };
+    let trusted = true, changed!: (value: AppSettingsSnapshot) => void;
+    const requireTrustedSender = vi.fn(() => { if (!trusted) throw new Error("Not trusted"); });
+    const stop = vi.fn(), broadcast = vi.fn();
+    const service = { get: vi.fn(async () => snapshot()), initializeLegacy: vi.fn(async () => snapshot()),
+      update: vi.fn(async (_request: AppSettingsUpdateRequest, guard?: () => void | Promise<void>) => { await guard?.(); return snapshot(); }),
+      onChanged: vi.fn((listener: (value: AppSettingsSnapshot) => void) => { changed = listener; return stop; }) };
+    const dispose = registerAppSettingsIpc({ ipc, requireTrustedSender, service, broadcast }), event = {} as IpcMainInvokeEvent;
+    expect(await handlers.get(IPC.appSettings.get)!(event)).toEqual(snapshot());
+    expect(() => handlers.get(IPC.appSettings.get)!(event, {})).toThrow(/no arguments/);
+    expect(() => handlers.get(IPC.appSettings.update)!(event, { expectedRevision: 1, requestId: "known", patch: { engine: {} } })).toThrow(/unknown/);
+    expect(service.update).not.toHaveBeenCalled();
+    await handlers.get(IPC.appSettings.update)!(event, { expectedRevision: 1, requestId: "known", patch: { appearance: { mode: "dark" } } });
+    expect(service.update).toHaveBeenCalledOnce();
+    service.update.mockImplementationOnce(async (_request, guard) => { trusted = false; await guard?.(); return snapshot(); });
+    await expect(handlers.get(IPC.appSettings.update)!(event, { expectedRevision: 1, requestId: "revoked", patch: {} })).rejects.toThrow(/Not trusted/);
+    changed(snapshot()); expect(broadcast).toHaveBeenCalledExactlyOnceWith(snapshot());
+    dispose(); expect(stop).toHaveBeenCalledOnce(); expect(handlers.size).toBe(0);
+  });
+});
+
+describe("settings metadata invalidation scope", () => {
+  const event = (changes: Partial<AppSettingsDomainChange> = {}): AppSettingsDomainChange => ({ scope: "brain", brainId: "brain-one", operation: "voice.update", sequence: 1, ...changes });
+  it("matches only committed operation domains and the intended brain", () => {
+    expect(settingsDomainMatches(event(), "brain-one", ["voice.update"])).toBe(true);
+    expect(settingsDomainMatches(event(), "brain-two", ["voice.update"])).toBe(false);
+    expect(settingsDomainMatches(event(), "brain-one", ["process-memory.update"])).toBe(false);
+    expect(settingsDomainMatches(event({ operation: "brain.configure" }), "*", ["brain."])).toBe(true);
+    expect(settingsDomainMatches(event({ scope: "installation", brainId: undefined, operation: "tool-preferences.update" }), "brain-two", ["tool-preferences.update"])).toBe(true);
+    expect(settingsDomainMatches(event({ sequence: Number.NaN }), "brain-one", ["voice.update"])).toBe(false);
+    expect(settingsDomainMatches(event({ scope: "brain", brainId: undefined }), undefined, ["voice.update"])).toBe(false);
   });
 });

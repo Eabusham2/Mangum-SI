@@ -151,8 +151,8 @@ routines retain their separate no-implicit-Load resource paths.
 
 ## Evidence
 
-Focused local evidence: 55 distinct inert tests, comprising
-`test_multibrain_ram_scopes.py` (20), `test_managed_ram_ceiling.py` (12),
+Historical local evidence: 55 distinct inert tests, comprising 20 retired
+multibrain RAM-scope cases, `test_managed_ram_ceiling.py` (12),
 `test_shared_resource_ledger.py` (10), `test_worker_stdio_policy.py` (3), and
 `test_device_resources.py` (10). The new tests include a real two-process SQLite
 reservation race; the payload is quota bookkeeping, not neural work. Injected
@@ -160,9 +160,8 @@ process tables/readings and AST-extracted transport methods cover the remaining
 paths. One initial device-test launch lacked its import root and ran no tests;
 the corrected invocation from `engine/` passed all ten.
 
-The combined-host follow-up adds `test_owner_process_inventory.py` (17 pure
-stdlib/SQLite cases) and one new production sampler-to-policy cap regression in
-`test_multibrain_ram_scopes.py` (now 21). Those cover common-frame birth/RSS,
+The historical combined-host follow-up added 17 pure stdlib/SQLite inventory
+cases and a sampler-to-policy cap regression. Those covered common-frame birth/RSS,
 exact native actor union, per-owner helper charging, closed versus reused PIDs,
 empty prepared/cold-start ownership, missing workers, ownership/cache races and
 the read-only session-bound metadata consumer. Three additional
@@ -175,7 +174,7 @@ prior evidence and are not a new summed end-to-end runtime claim.
 The scoped main-process contracts have 42 passing non-neural tests:
 `engineSupervisorPool.test.ts` (8), `managedWorkerMemory.test.ts` (2),
 `sharedResourceRegistry.test.ts` (22), `independentBrainOwnership.test.ts` (8),
-and `buildProgressEvents.test.ts` (2). They use deferred in-memory supervisors,
+and the host-event checks now in `buildProgressPresentation.test.ts` (2). They use deferred in-memory supervisors,
 injected byte/PID observations, temporary quota databases and UI correlation
 projections. They do not construct or load a neural brain. A Node typecheck also
 passed. Renderer tab/split integration and any later host-helper checks have
@@ -184,7 +183,7 @@ their own evidence; these 42 tests do not by themselves establish those paths.
 The numeric-custody follow-up passed 45 focused main tests across
 `managedMemoryInventory.test.ts` (4), `ownedHostProcesses.test.ts` (2),
 `runtimeResidencyCollector.test.ts` (11), `managedWorkerMemory.test.ts` (2),
-`pluginRuntimeResources.test.ts` (4), and `sharedResourceRegistry.test.ts` (22).
+the retired plugin resource fixture (4), and `sharedResourceRegistry.test.ts` (22).
 These overlap the earlier scope and must not be added as distinct totals.
 Twenty-three affected plugin/clipboard/process-memory/mock-spawn regressions
 also passed, with overlap separately identified in the test files. Node

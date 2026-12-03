@@ -5,7 +5,7 @@ import { constants } from "node:fs";
 import { lstat, mkdtemp, open, rm, type FileHandle } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { miniFactorLayout, miniFactorLayouts, type MiniFactorSizing } from "./miniNativeArchitecture";
-import { checkedMiniExpertInventory } from "./miniExpertGrowth";
+import { checkedMiniExpertInventory, checkedMiniNapControlNames } from "./miniExpertGrowth";
 import { normalizedMiniLearnedPayload, type NormalizedMiniLearnedPayload } from "./miniLearnedPayloadSeal";
 import { copyMutableFileIsolated, writeMutableFileIsolated } from "./mutableFileIsolation";
 import { canonicalNativeJsonMember, omitNativeJsonObjectMember, rewriteNativeJsonValues } from "./nativeJsonValues";
@@ -139,6 +139,8 @@ async function verifyOwnerClosure(source: MiniSelectedRoleFile, options: WholeBr
   control(args + "grounded_route_updates", "I64", [argumentCount]);
   for (const field of ["training_steps", "grounded_steps"]) control(args + field, "I64", []);
   const topology = control("memory_topology", "U8", [seriesCount("memory_topology")]);
+  const napExperts = checkedMiniExpertInventory(descriptor, Object.keys(owners));
+  for (const name of checkedMiniNapControlNames(Object.keys(controls), napExperts.expertCount)) control(name, "I64", [2]);
   if (covered.size !== Object.keys(controls).length) fail("extra control seals");
 
   const topologyBytes = topology.end - topology.start;

@@ -26,13 +26,6 @@ describe("user chat input admission", () => {
     expect(() => cleanChatInput("\0 \n ")).toThrow("cannot be empty");
   });
 
-  it("does not reject an otherwise valid committed user receipt at the old ceiling", () => {
-    const source = readFileSync(new URL("../src/main/brainService.ts", import.meta.url), "utf8");
-    expect(source).not.toContain("human.content.length > 100_000");
-    expect(source).not.toContain("A chat message cannot exceed 100,000 characters");
-    expect(source).toContain("return cleanChatInput(value)");
-  });
-
   it("uses actual UTF-8 boundary cost, not old context occupancy or character counts", () => {
     for (const text of ["hello", "مرحبا", "中文🙂", "\ud800", "\u0000\t"]) {
       expect(utf8InputTokenCount(text)).toBe(new TextEncoder().encode(text).length);

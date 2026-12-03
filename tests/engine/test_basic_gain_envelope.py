@@ -13,7 +13,7 @@ import unittest
 
 import torch
 
-from test_basic_gains import BasicGainCases as _Helpers
+import test_basic_gains as _fixture_basic_gains
 from omni_core import basic_gains as V, basic_native_state as C
 from omni_core.basic_learning import basic_packed_online_step
 from omni_core.basic_packed_owner import BasicOwnerCleanupPending
@@ -22,11 +22,11 @@ from omni_core.basic_training_namespace import BasicTrainingNamespace
 
 class BasicGainEnvelopeCases(unittest.TestCase):
     # No inheritance/alias of any old test method; exactly ONE new selector.
-    setUpClass = classmethod(_Helpers.setUpClass.__func__)
-    retire_native = classmethod(_Helpers.retire_native.__func__)
-    setUp, retire = _Helpers.setUp, _Helpers.retire
-    pager, activity, born = _Helpers.pager, _Helpers.activity, _Helpers.born
-    raw, delta, save = staticmethod(_Helpers.raw), _Helpers.delta, _Helpers.save
+    setUpClass = classmethod(_fixture_basic_gains.BasicGainCases.setUpClass.__func__)
+    retire_native = classmethod(_fixture_basic_gains.BasicGainCases.retire_native.__func__)
+    setUp, retire = _fixture_basic_gains.BasicGainCases.setUp, _fixture_basic_gains.BasicGainCases.retire
+    pager, activity, born = _fixture_basic_gains.BasicGainCases.pager, _fixture_basic_gains.BasicGainCases.activity, _fixture_basic_gains.BasicGainCases.born
+    raw, delta, save = staticmethod(_fixture_basic_gains.BasicGainCases.raw), _fixture_basic_gains.BasicGainCases.delta, _fixture_basic_gains.BasicGainCases.save
 
     def test_original_restored_private_overlap_strided_stats_aliases_and_exact_ack_envelope(self):
         domain, (norm, scalar) = self.born("envelope-original")

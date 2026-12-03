@@ -83,7 +83,7 @@ issued matching live registry, never by reusing a previous output or cache.
   restoration, paged-cache, retirement, publication and no-real-evidence-from-
   inert-receipts contracts. Fake tensors and clocks exercise control flow,
   not neural outputs, provider responses, real devices or measured speed.
-- `tests/nativeMixedRegionCandidate.test.tsx`: strict main-process descriptor
+- Mixed-region checks in `tests/nativeOperationAutoControls.test.tsx`: strict main-process descriptor
   parsing, nested copy isolation, hash/home/participants/range checks, six-kind
   discrimination and honest sequential participant labels.
 - Python syntax compilation and Node/Web TypeScript checks cover the touched

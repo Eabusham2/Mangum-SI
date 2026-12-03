@@ -3,6 +3,7 @@
 from pathlib import Path
 from hashlib import sha256
 import json
+import os
 import runpy
 import shutil
 import struct
@@ -205,6 +206,25 @@ class WindowsArm64SourceCandidateTests(unittest.TestCase):
         script = runpy.run_path(str(FREEZE_SCRIPT))
         self.assertIn("verify_package_candidate", script, "The normal package path needs a frozen candidate verifier")
         return script["verify_package_candidate"]
+
+    def test_native_source_inventory_copies_unstaged_script_move(self):
+        inventory = runpy.run_path(str(FREEZE_SCRIPT))["source_inventory"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout, _, _ = package_fixture(root)
+            old = "scripts/probe.py"
+            new = "scripts/checks/probe.py"
+            body = b"# fixture check\n"
+            expected = put(checkout, old, body)
+            subprocess.run(["git", "-C", str(checkout), "add", "--", old], check=True, timeout=10)
+            (checkout / new).parent.mkdir()
+            (checkout / old).rename(checkout / new)
+            copied = root / "copied"
+            snapshot = inventory(checkout, os.environ, copied)
+            self.assertNotIn(old, snapshot)
+            self.assertEqual(snapshot[new], expected)
+            self.assertEqual((copied / new).read_bytes(), body)
+            self.assertFalse((copied / old).exists())
 
     def test_exact_frozen_payload_can_be_selected_and_verified_in_package_resources(self):
         verify = self.package_verifier()

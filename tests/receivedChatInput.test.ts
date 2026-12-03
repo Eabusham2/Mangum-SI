@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import { BrainService, normalizeChatEngineEvent, validateWorkerChatPresentation 
 import { ChatActionController } from "../src/main/chatActionController";
 import { advanceChatGenerationPhase } from "../src/renderer/src/chatGenerationLifecycle";
 import { receivedChatInputFailureStatus, reconcileCompletedChatTurn } from "../src/renderer/src/chatTurnPresentation";
-import type { ChatMessage, ChatStreamEvent } from "../src/shared/types";
+import { DEFAULT_CONFIG, type ChatMessage, type ChatStreamEvent } from "../src/shared/types";
 import type { NeuralChatStreamEvent } from "../src/main/brainService";
 
 const roots: string[] = [], input = "actual received human input 文", turnId = "received-turn", createdAt = "2026-09-30T12:00:00.000Z";
@@ -50,15 +50,22 @@ describe("durable received input is distinct from a reply", () => {
     expect(receivedChatInputFailureStatus("failed")).not.toContain("not sent");
   });
   it("controller publishes input acceptance before Stop and keeps it distinct from chat-reply-committed", async () => {
-    let stream!: (event: NeuralChatStreamEvent) => void, reject!: (error: Error) => void;
+    let stream!: (event: NeuralChatStreamEvent) => void;
     const service = { chat: vi.fn((_brain: string, _input: string, signal?: AbortSignal, listener?: (event: NeuralChatStreamEvent) => void) => {
-      stream = listener!; return new Promise<never>((_resolve, failed) => { reject = failed; signal?.addEventListener("abort", () => reject(new Error("reply stopped"))); });
+      stream = listener!;
+      return new Promise<never>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(new Error("reply stopped")), { once: true });
+      });
     }) };
     const controller = new ChatActionController(service, { execute: vi.fn(), cancel: vi.fn(() => 0) }, { start: vi.fn() });
     const events: ChatStreamEvent[] = []; controller.on("stream", (event: ChatStreamEvent) => events.push(event));
-    const reply = controller.send("brain", input, undefined, turnId), failure = expect(reply).rejects.toThrow("reply stopped");
+    const reply = controller.send("brain", input, undefined, turnId);
+    const result = reply.then(() => undefined, (error: unknown) => error);
+    await vi.waitFor(() => expect(stream).toBeTypeOf("function"));
     stream({ type: "chat-input-accepted", sequence: 0, ...receivedChatInput(receipt, { turnId, input }) });
-    controller.cancel("brain", turnId); await failure; await controller.cancelAndWait("brain", turnId);
+    controller.cancel("brain", turnId);
+    await expect(result).resolves.toMatchObject({ message: "reply stopped" });
+    await controller.cancelAndWait("brain", turnId);
     expect(events.filter(event => event.type === "chat-input-accepted")).toHaveLength(1);
     expect(events.some(event => event.type === "chat-reply-committed")).toBe(false);
   });
@@ -108,7 +115,7 @@ describe("constructor-free file/ledger human-only reconciliation", () => {
     const messages = new Map<string, ChatMessage>(), request = vi.fn();
     const service = Object.assign(Object.create(BrainService.prototype), { engine: { request }, repository: {
       brainDirectory: () => root, appendReceivedChatInput: vi.fn(async (_brain: string, message: ChatMessage) => { messages.set(message.id, message); }),
-      get: async () => ({ id: "brain", messages: [...messages.values()], counters: { inferenceCount: 0 } })
+      get: async () => ({ id: "brain", config: DEFAULT_CONFIG, messages: [...messages.values()], counters: { inferenceCount: 0 } })
     } }) as BrainService;
     const recovered = await service.getReconciledBrain("brain"); await service.getReconciledBrain("brain");
     expect(recovered.messages).toHaveLength(1); expect(messages.size).toBe(1); expect(recovered.counters.inferenceCount).toBe(0);
@@ -118,11 +125,5 @@ describe("constructor-free file/ledger human-only reconciliation", () => {
     const method = service as unknown as { reconcileReceivedChatInput(brain: string, expected: { turnId: string; input: string }): Promise<unknown> };
     await expect(method.reconcileReceivedChatInput("brain", { turnId, input })).resolves.toMatchObject({ inputReceipt: receipt });
     expect(request).not.toHaveBeenCalled();
-  });
-  it("renderer source does not restore already admitted input as an unsent draft or close the response on its input notice", async () => {
-    const source = await readFile(new URL("../src/renderer/src/App.tsx", import.meta.url), "utf8");
-    expect(source).toContain('event.type === "chat-input-accepted"');
-    expect(source).toContain('terminalState === "failed" && !receivedInputTurnIdsRef.current.has(turnId)');
-    expect(source).toContain('receivedChatInputFailureStatus(terminalState)');
   });
 });

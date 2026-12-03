@@ -6,11 +6,7 @@ An ancestral cursor cannot be passed directly to the larger connected decoder:
 its KV geometry, action space and stochastic frontier belong to its original
 native owner.
 
-The user deferred the current-format inherited host/Worker integration proof
-on October 13. It is not a current-goal test requirement and has not passed.
-No replacement microfixture or neural execution is scheduled. The following
-implementation and historical evidence remain preserved without turning that
-deferral into a capability claim.
+Current-format inherited host/Worker continuation is not yet qualified.
 
 ## Implemented boundary
 
@@ -79,155 +75,65 @@ deferral into a capability claim.
 
 ## Publication ordering
 
-The first actual inherited fixture found a real self-lock: the outer regional
-rollback transaction held `BEGIN IMMEDIATE` while `DirtyShardPlan` tried to open
-the same cache for immutable graph publication. `prepare_publication()` now
-releases/commits the derived-cache writer transactions before staging the root,
-while keeping packed/control before-images alive. The atomic root metadata is
-still the sole durable generation authority. A failed staging operation restores
-learned bytes and requires cold recovery, which rebuilds derived caches from the
-previous committed graph; it may not continue from a half-published warm view.
+`prepare_publication()` releases the regional derived-cache writer
+transactions before `DirtyShardPlan` stages the immutable graph. Holding
+`BEGIN IMMEDIATE` during that step would lock publication out of the same
+cache. Packed and control before-images stay alive. Atomic root metadata is
+the sole durable generation authority. Failed staging restores learned
+bytes and requires cold recovery from the previous committed graph, not
+continuation from a partially published warm view.
 
-## Evidence and limits
+## Verification boundaries
 
-- Initial focused protocol plus connected runtime-adoption checks: **7 passed,
-  0.299 s**. They cover ownership, unsafe paths, duplicate turn rejection,
-  effect namespaces and unchanged existing activity-adoption behavior.
-- Two additional argument/evidence cases passed **0.002 s**: ordinary user JSON
-  arguments are not rekeyed, and aliased new root evidence preserves the actual
-  external effect/payload while rejecting a tampered receipt.
-- Actual saved-native setup reused an already initialized project fixture.
-  Original pause, standalone reference continuation, full merged origin and
-  queue adoption completed. The borrowed source frontier advanced from `e` to
-  `ed` and durably re-suspended; root inference/experience counters did not move
-  during this decoding-only segment. No initial curriculum or user corpus ran.
-- The first final-publication attempt **failed** after **503.705 s** with the
-  SQLite self-lock above. It is not a pass. The exact saved suspended frontier
-  was retained; the repaired final-only proof continues from that state instead
-  of repeating training, reference generation or merge assembly.
-- With the publication boundary repaired, actual finalization produced exactly
-  the standalone reference text (`eddeesa`), incremented root inference once,
-  committed the reply, and returned an idempotent no-events/no-actions retry.
-  The following cold reload **failed** because ancestry fields had been added
-  to the stable native receipt's closed schema (**646.847 s** for that staged
-  attempt). `mapped_native_turn_receipt` now validates the closed schema before
-  publication; ancestry remains beside the receipt in result/trace metadata.
-- A **targeted 88.055 s recovery passed** after removing only those obsolete
-  extra provenance keys from this lane's private fixture: actual native cold
-  load, unchanged core/plastic files, matching committed native checksum,
-  retained message, and idempotent no-effect retry. Neither decoding nor
-  learning was repeated. This targeted recovery is **not** a fresh complete
-  current-tree end-to-end pass.
-- Additional focused cases passed for SQLite publication-lock release, unloaded
-  Stop without a neural load/weight mutation, stable mapped receipts, old-root
-  cold-working recovery versus valid new-root retention, and late-evidence
-  durability/idempotency/source isolation. The final late-evidence metadata
-  fixture passed **0.137 s**; the stricter working recovery case passed
-  **0.020 s**. Across the separate affected runs there are 14 distinct small
-  protocol/adoption cases; this is not a repeatedly rerun broad test suite.
-- A separate paused-clock publication case passed **0.012 s**: only the new
-  private runtime's clock changes, and unpaused or changed-learned bindings are
-  refused. RAM/disk admission covers this metadata publication too.
-- The newer native vector-export resource guard has **three distinct focused
-  cases**: immediate larger-peak/periodic/cancellation/refusal checks and exact
-  resident companion/order equivalence (**2 cases / 0.391 s**), then an actual
-  paged-vs-resident equivalence case (**1 case / 2.754 s**). The paged test refuses
-  aggregate pages before allocation and shrinks the same unadvanced cursor
-  until it fits; every row, strength/resistance byte and repeated contact is
-  retained. No per-row `row_payload` fallback is allowed in that case.
-- The first new-clock fixture cold load was deliberately interrupted before
-  generation at **254.301 s** in repeated per-row resource sampling. Its prepared
-  immutable-origin clone was retained. A single retry using the initial
-  scratch-approval guard reached registered-owner-loaded at **408.288 s**; that
-  process imported the exporter BEFORE the subsequent bounded page-provider
-  optimization. These are not paired completed benchmarks, do not establish a
-  speedup ratio, and are not evidence for the final exporter's end-to-end speed.
-- That single retained-clone retry ultimately captured a genuine new supported
-  frontier at **1,023.892 s total**: checkpoint
-  `0b9f3cea3c8e44028b78256ae0471756`, prefix `e`, unchanged joint learned checksum
-  `823b1e4acd4a46a8dd0019b65eecd3bbee25feaa37ffaf6e8d9df03a8724b0e9`, unchanged
-  original source and accepted input/counters. It restored no historical cursor
-  and ran no initial curriculum or model training. The existing native region
-  supplied all computation. **The 17-minute latency fails the short-fixture
-  performance intent**, despite the semantic capture succeeding; latency and
-  final integrated Worker continuation remain separate open gates.
-- `reference_current_frontier(existingRoot, execution_id, cancelled=...)` is a
-  test-only independent current-frontier oracle, not the old `eddeesa` output.
-  It restores the same authentic cursor in a private borrowed runtime, skips
-  finalization/learning/effects, presents the real generated tokens, checks
-  unchanged learned state/counters/root metadata/source/origin, and removes only
-  its generated unreferenced runtime. A Worker test may call it after its first
-  explicit Load but BEFORE actual continuation, avoiding another model Load.
-  Its existence is not a passing current Worker or language-quality result.
-- The actual closure generator authenticated **32 files / 4,575,564 bytes** in
-  the retained fixture, including its native cursor and completed result. This
-  inventory check alone is not a native snapshot/export/import round trip.
-- The new current-seal fixture's root-owned private original is explicitly
-  included by the closure hook (not assumed to be an external frozen parent).
-  Metadata-only inventory authenticated **32 files / 4,543,899 bytes**, including
-  its original native active pointer. No model was loaded; this remains an
-  inventory check, not an export/import execution round trip.
-- Structural tests can control an untrained action head to Talk so the fixture
-  exercises actual decoding/cache/mutation/persistence rather than getting stuck
-  on arbitrary actions. This does not prove learned organic action competence,
-  useful fluency, broad recall, or semantic quality of a merged trained model.
-- Exact continuation currently requires the recorded compute backend. CPU
-  fixtures are not CUDA, cross-device numerical-equivalence, full MCP/tool/media
-  execution, UI or large-user-data qualification. Host routing/portability has
-  its own acceptance lane and is not inferred from the queue component.
-- A fresh production Worker/host inherited-turn path on the final integrated
-  tree remains the lifecycle lane's gate. Its previous source cursor predates
-  the mandatory activity-clock/compatibility seals and remains historical
-  evidence only. `capture_connected_execution_fixture.py` can produce a NEW
-  actual token frontier from an authenticated immutable-origin clone and its
-  registered source modules. It reads the already-accepted short human input,
-  uses the source's existing disabled slow-learning configuration, and checks
-  unchanged learned state/counters/input receipts. It never restores the old
-  cursor or repeats initial training/merge assembly. This explicit fixture
-  helper is not a product migration or neural capability proof. Cross-hardware
-  kernel/ISA/runtime equality and long-Unload activity-clock semantics remain
-  qualification boundaries; a backend string alone does not prove them.
-- The one permitted current Worker attempt verified the authentic runtime seal
-  at **1.166 s**, but its first explicit Load did not finish within the budget.
-  Cooperative cancellation was requested at 110 s and acknowledged safely at
-  **113.192 s**. It performed no reference decode, turn continuation,
-  re-suspension, second Load or training. The integrated Worker gate is
-  **failed/open for latency**, not passed; no retry was made. The saved authentic
-  capture remains available as archival evidence if executable source seals
-  subsequently change.
+- Component checks cover ownership, unsafe paths, duplicate turns, effect
+  aliases and tampered receipts, paused-clock publication, and durable late
+  evidence. They also cover unloaded Stop and cold-working recovery against
+  the old root without reverting pages from a valid new generation.
+- An older saved-native run verified that borrowing and re-suspending a
+  frontier preserved the root's inference and experience counters.
+  Finalization matched standalone decoding and the completed retry emitted
+  no events or actions. Its first cold reload rejected extra ancestry fields
+  in the closed native receipt schema. The mapper validates that schema and
+  stores ancestry separately. Targeted recovery verified a corrected saved
+  receipt and unchanged learned files; it was not a fresh end-to-end run.
+- The vector-export component checks verify exact resident/paged order and
+  bytes, including repeated contacts and strengths/resistances. Admission
+  refuses an oversized page before allocation and retries at the same cursor
+  with a smaller page. Those checks do not establish end-to-end load speed.
+- Closure inventory checks authenticate the private original, native cursor
+  and completed result where present. They are not execution round trips
+  through export/import. Talk-only fixtures do not demonstrate learned action
+  selection, useful fluency, or semantic quality. Recorded-backend matching
+  is necessary, not proof of cross-device kernel/runtime parity, external
+  tool/media execution, long-Unload timing, or production UI acceptance.
 
-## October 13 current host proof dependency boundary
+## Current-format host and Worker qualification
 
-The production host's inherited lost-final-acknowledgement path now reconciles
-the committed root queue/native receipt against the original adopted human
-identity, input hash and epoch. One new constructor-free host/SQLite regression
-passed in 112 ms; public completed Resume does not dispatch or load again.
-That source/host result is separate from current-format native acceptance.
+A supported native frontier was captured from an authenticated immutable-origin
+clone using the registered source modules, without restoring a historical
+cursor or training again. Capture succeeded but missed the short-fixture
+latency target. A subsequent Worker attempt verified the runtime seal but
+cancelled its initial Load within the test budget, without decoding or
+continuing the turn. **The integrated continuation did not pass.**
 
-The one approved new host proof invocation stopped at its selected-file
-preflight in 2.279 seconds, before any Worker, Load or token computation: its
-old flat replay path was absent. Logs remain under
-`omni-connected-current-seal-host-JHhuUP`. This is not a native continuation
-outcome. The subsequent read-only declaration-aware preflight found the exact
-parent-b metadata hash `07470379b0acadfde0a99db8dada5eaf9204306fa593b7eb57c44c066bb653df`
-missing from all native input aliases in both known D9 and F8 fixtures. Their
-distinct b region is not deduplicated to a. The original D9 b paths and known
-verified-curriculum parent copy also lack the required file; substrate-only
-graph metadata cannot replace it. No metadata was reconstructed, no historical
-cursor was restamped and no second neural invocation ran.
+`capture_connected_execution_fixture.py` can capture a new frontier from a
+complete immutable source, using the already accepted input and checking that
+learned state, counters and input receipts remain unchanged.
+`reference_current_frontier(existingRoot, execution_id, cancelled=...)` is a
+test-only comparison using the same verified cursor in a private borrowed
+runtime. It decodes without finalization, learning or external effects and
+does not substitute for production Worker continuation.
 
-The corrected helper requires sixteen selected files, stream-hashed using declared
-generation paths and exact manifest hashes, with read-only preflight and
-cleanup on refusal. This selected inventory does not claim every parent
-payload or completed external effect was covered. Current-format inherited
-host/Worker continuation remains open pending a genuine surviving dependency
-and a separately approved bounded integration attempt.
+Host-only reconciliation checks confirm that lost final acknowledgements can
+be resolved against the committed root receipt and the original adopted input
+identity, without loading or redispatching a completed turn. A separate
+host/Worker attempt stopped in preflight before starting a Worker. The restored
+fixture inventory did not contain authenticated parent metadata or required
+current-generation and immutable-origin payloads. Selected-file validation is
+read-only, uses declared generation paths and exact hashes, and cannot certify
+uninspected payloads or external effects. See
+[fixture requirements](instance-lifecycle.md#inherited-completion-reconciliation-and-fixture-requirements).
 
-The later strict read-only A qualifier also refused its retained current
-generation: a required committed core blob is missing, and the immutable
-origin lacks six required files. Three new standard-library custody helper
-checks passed in 15 ms, with no native imports/Load/training. The user then
-deferred this proof. Missing fixture custody remains recorded, but is not an
-active current-goal test blocker; no origin or legacy frontier was repaired,
-reconstructed or resealed, and no replacement harness or microfixture was
-created. See the lifecycle source-qualification section for the exact files.
+Current-format production host/Worker acceptance remains **open and deferred**.
+Completing it requires a complete authenticated source and a fresh integration
+check. Historical frontiers are archival evidence, not executable substitutes.

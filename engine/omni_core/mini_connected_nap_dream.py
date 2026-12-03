@@ -61,7 +61,8 @@ class _Development:
 
 def _samples(lifetime, texts, recipe, rng, practice):
     student, stopped = lifetime.readout, lifetime.stopped
-    participants = tuple(region.decoder for region in student.decoder.regions if region.decoder.experts)
+    from .mini_nap_recycling import mini_nap_available_indices
+    participants = tuple(region.decoder for region in student.decoder.regions if mini_nap_available_indices(region.decoder))
     budget = min(recipe.rollout_tokens, max(1, _training_window(student) // 4))
     policy = policy_source_identity(student)
     samples, draws = [], 0

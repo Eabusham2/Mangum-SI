@@ -268,6 +268,12 @@ class NapGradientRecord:
 
 
 def _inventory(brain, projections):
+    from .mini_native_linear import MiniNativeLinear
+    from .mini_paged_owner import MiniPagedProjection
+    from .mini_paged_vector import MiniPagedVector
+    if projections and all(type(value) in (MiniNativeLinear, MiniPagedProjection, MiniPagedVector) for value in projections):
+        from .mini_nap_recycling import mini_nap_inventory
+        return mini_nap_inventory(brain, projections)
     from .model import PackedAdaptiveBitLinear
     from .ultra_torch import UltraPackedEmbedding, UltraPackedLinear, UltraTorchMatrixOwner
     from .basic_packed_owner import BasicPackedOwner
@@ -543,6 +549,9 @@ def _basic(brain, roots, entries, loss_fn, record, apply, rate, cancelled):
 
 def _selected_sha256(brain, family, entries, cancelled, *, _owner_sha256=None):
     """Hash only the genuine selected learned contacts in bounded windows."""
+    if family == "mini":
+        from .mini_nap_recycling import mini_selected_checksum
+        return mini_selected_checksum(entries, cancelled, _owner_sha256)
     aggregate = hashlib.sha256(b"omni-nap-selected-native-contacts-v1\0")
     with brain.resource_policy.reserve_ram(_WINDOW * 3, "Nap selected native contact fingerprint"):
         for name, owner, rows, columns, bias in entries:
@@ -672,6 +681,12 @@ def nap_gradient_step(brain, projections, loss_fn, *, apply, learning_rate, canc
     No clipping, loss normalization, extra sample cap or global RNG draw is
     introduced. Native runtime ownership and Stop remain authoritative.
     """
+    from .mini_native_linear import MiniNativeLinear
+    from .mini_paged_owner import MiniPagedProjection
+    from .mini_paged_vector import MiniPagedVector
+    if projections and all(type(value) in (MiniNativeLinear, MiniPagedProjection, MiniPagedVector) for value in projections):
+        from .mini_nap_recycling import mini_nap_gradient_step
+        return mini_nap_gradient_step(brain, projections, loss_fn, apply=apply, learning_rate=learning_rate, cancelled=cancelled)
     if type(apply) is not bool or not callable(loss_fn) or cancelled is not None and not callable(cancelled):
         raise ValueError("Nap gradient step needs explicit apply/loss/cancellation policies")
     rate = _finite(learning_rate, "Nap native learning rate")

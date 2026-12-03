@@ -47,8 +47,9 @@ data class SavedTurnResume(val turnId: String, val checkpointId: String, val exe
 sealed interface SavedTurnInspection {
     data object None : SavedTurnInspection
     data class Ready(val saved: SavedTurnResume) : SavedTurnInspection
-    data class StudioReview(val id: String, val fileCount: Int?) : SavedTurnInspection {
-        val isConnection get() = fileCount == null
+    data class StudioReview(val id: String, val fileCount: Int?, val disclosure: String? = null,
+        val page: Int = 1, val pageCount: Int = 1, val pageSha256: String? = null, val route: String? = null) : SavedTurnInspection {
+        val isConnection get() = route == "connection-review" || fileCount == null && disclosure == null
     }
 }
 data class MobileTaskFile(val id: String, val displayName: String, val bytes: Long, val sha256: String)
@@ -161,7 +162,13 @@ data class MobileToolReviewReference(val actionEventId: String, val turnId: Stri
 
 data class MobileQuestionOption(val id: String, val label: String, val description: String?)
 data class MobileQuestion(val id: String, val requestSha256: String, val prompt: String, val detail: String?, val mode: String,
-    val options: List<MobileQuestionOption>, val minSelections: Int, val maxSelections: Int, val allowOther: Boolean)
+    val options: List<MobileQuestionOption>, val minSelections: Int, val maxSelections: Int, val allowOther: Boolean,
+    val reviewToken: String? = null, val explicitResponseRequired: Boolean = false)
+
+data class MobileHostFolderReview(val reviewId: String, val pathSha256: String, val path: String)
+data class MobileHostFolderEntry(val name: String, val path: String)
+data class MobileHostFolderPage(val configSha256: String, val path: String, val parent: String?,
+    val entries: List<MobileHostFolderEntry>, val nextOffset: Int?, val review: MobileHostFolderReview)
 
 internal data class MobileBrainMapRowTarget(val view: String, val moduleId: String)
 
@@ -417,24 +424,18 @@ class OmniGatewayClient(
     fun savedTurn(brainId: String): SavedTurnInspection {
         val response = requestJson("/v1/brains/${encodePath(brainId)}/resume", "GET", null, true)
         requireSchema(response)
-        if (response.has("reconnectReview")) {
-            val review = response.optJSONObject("reconnectReview") ?: throw IOException("Studio returned an invalid connection review.")
-            val id = review.getString("id")
-            require(!response.has("fileReview") && response.has("resume") && response.isNull("resume") &&
-                runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)) {
-                "Studio returned an invalid connection review."
-            }
-            return SavedTurnInspection.StudioReview(id, null)
-        }
-        if (response.has("fileReview")) {
-            val review = response.optJSONObject("fileReview") ?: throw IOException("Studio returned an invalid saved-file review.")
+        if (response.has("fileReview") || response.has("turnReview") || response.has("reconnectReview")) {
+            val review = response.optJSONObject("fileReview") ?: response.optJSONObject("turnReview") ?: response.getJSONObject("reconnectReview")
             val id = review.getString("id")
             val count = review.opt("fileCount") as? Int
-            require(response.has("resume") && response.isNull("resume") && count != null && count in 1..4 &&
+            require(response.has("resume") && response.isNull("resume") && (!response.has("fileReview") || count != null && count > 0) &&
                 runCatching { java.util.UUID.fromString(id).toString() == id }.getOrDefault(false)) {
                 "Studio returned an invalid saved-file review."
             }
-            return SavedTurnInspection.StudioReview(id, count)
+            val page = review.getInt("page"); val pages = review.getInt("pageCount"); val digest = review.getString("pageSha256")
+            require(page > 0 && pages >= page && Regex("^[a-f0-9]{64}$").matches(digest))
+            return SavedTurnInspection.StudioReview(id, count, review.getString("disclosure"), page, pages, digest,
+                if (response.has("reconnectReview")) "connection-review" else null)
         }
         val saved = response.optJSONObject("resume") ?: return SavedTurnInspection.None
         return SavedTurnInspection.Ready(SavedTurnResume(saved.getString("turnId"), saved.getString("checkpointId"),
@@ -442,14 +443,17 @@ class OmniGatewayClient(
     }
 
     fun requestSavedTurnStudioReview(brainId: String, review: SavedTurnInspection.StudioReview): Boolean {
-        val route = if (review.isConnection) "connection-review" else "file-review"
+        val route = if (review.isConnection) "connection-review" else if (review.fileCount == null) "review" else "file-review"
         val expected = if (review.isConnection) "reconnected" else "approved"
+        val body = JSONObject().put("reviewId", review.id)
+        review.pageSha256?.let { body.put("pageSha256", it).put("confirmed", true) }
         val reply = requestJson("/v1/brains/${encodePath(brainId)}/resume/$route", "POST",
-            JSONObject().put("reviewId", review.id), true, readTimeoutMs = 125_000, activeRequests = activeSavedTurnReviews)
+            body, true, readTimeoutMs = 125_000, activeRequests = activeSavedTurnReviews)
         requireSchema(reply)
         return when (reply.optString("status")) {
             expected -> true
             "declined" -> false
+            "more" -> false
             else -> throw IOException("Studio did not confirm the saved-reply review.")
         }
     }
@@ -567,7 +571,8 @@ class OmniGatewayClient(
                     val option = options.getJSONObject(item)
                     MobileQuestionOption(option.getString("id"), option.getString("label"),
                         option.optString("description").takeIf { it.isNotBlank() })
-                }, question.getInt("minSelections"), question.getInt("maxSelections"), question.getBoolean("allowOther"))
+                }, question.getInt("minSelections"), question.getInt("maxSelections"), question.getBoolean("allowOther"),
+                question.optString("reviewToken").takeIf { it.isNotBlank() }, question.optBoolean("explicitResponseRequired"))
         }
     }
 
@@ -856,11 +861,31 @@ class OmniGatewayClient(
         return MobileResourceSettings.parse(value, expectedStorage = draft)
     }
 
-    fun requestSpillDrives(brainId: String, reviewed: MobileResourceSettings): MobileResourceSettings {
+    fun requestSpillDrives(brainId: String, reviewed: MobileResourceSettings, directories: List<MobileHostFolderReview>? = null): MobileResourceSettings {
         val body = reviewed.confirmedSpillDriveRequest()
+        if (directories != null) {
+            require(directories.isNotEmpty()) { "Select at least one host folder." }
+            body.put("spillDirectories", org.json.JSONArray(directories.map {
+                JSONObject().put("reviewId", it.reviewId).put("pathSha256", it.pathSha256)
+            }))
+        }
         val value = requestJson("/v1/brains/${encodePath(brainId)}/resources", "POST", body, true)
         requireSchema(value)
         return MobileResourceSettings.parse(value)
+    }
+
+    fun hostSpillDirectories(brainId: String, path: String? = null, offset: Int? = null): MobileHostFolderPage {
+        val query = listOfNotNull(path?.let { "path=${encodePath(it)}" }, offset?.let { "offset=$it" }).joinToString("&")
+        val value = requestJson("/v1/brains/${encodePath(brainId)}/resources/spill-directories?$query", "GET", null, true)
+        requireSchema(value)
+        require(value.getString("brainId") == brainId) { "The host folder review changed brains." }
+        val selected = value.getString("path"), source = value.getJSONObject("review"), rows = value.getJSONArray("entries")
+        val sha = source.getString("pathSha256")
+        require(sha.matches(Regex("^[a-f0-9]{64}$"))) { "The host folder source review is missing." }
+        return MobileHostFolderPage(value.getString("configSha256"), selected,
+            value.optString("parent").takeIf { it.isNotEmpty() }, (0 until rows.length()).map {
+                val row = rows.getJSONObject(it); MobileHostFolderEntry(row.getString("name"), row.getString("path"))
+            }, value.optInt("nextOffset", -1).takeIf { it >= 0 }, MobileHostFolderReview(source.getString("id"), sha, selected))
     }
 
     fun acceleratorSettings(brainId: String, reviewed: MobileAcceleratorSettings?, allocation: MobileAcceleratorAllocation?,
@@ -896,6 +921,45 @@ class OmniGatewayClient(
             "declined" -> false
             else -> throw IllegalArgumentException("Studio returned an invalid access acknowledgement.")
         }
+    }
+
+    internal fun prepareAccessChange(brainId: String, command: JSONObject): JSONObject {
+        val result = requestJson(accessPath(brainId), "POST", command, true, readTimeoutMs = 60_000)
+        result.requireAccessOwner(brainId)
+        require(result.optString("state") in listOf("applied", "declined", "review-required", "inspected")) { "Invalid access review response." }
+        if (result.optString("state") == "review-required") {
+            val page = result.getJSONObject("review")
+            require(page.getString("id").isNotEmpty() && Regex("^[a-f0-9]{64}$").matches(page.getString("pageSha256")) &&
+                page.getInt("page") in 1..page.getInt("pageCount") && page.getString("scope") in listOf("brain", "installation"))
+            page.getString("detail")
+        }
+        return result
+    }
+
+    internal fun advancedSettings(brainId: String): JSONObject {
+        val result = requestJson(accessPath(brainId) + "/settings", "GET", null, true)
+        result.requireAccessOwner(brainId)
+        val operations = result.getJSONObject("catalog").getJSONArray("operations")
+        for (index in 0 until operations.length()) {
+            val row = operations.getJSONObject(index)
+            require(row.getString("id").isNotEmpty())
+            row.getString("label"); row.getString("scope"); row.getBoolean("mutates"); row.getJSONObject("inputSchema")
+        }
+        return result
+    }
+
+    internal fun authenticationStatus(brainId: String, authenticationId: String): JSONObject {
+        val result = requestJson(accessPath(brainId) + "/auth/${encodePath(authenticationId)}", "GET", null, true)
+        result.requireAccessOwner(brainId)
+        return result
+    }
+
+    internal fun pluginSource(brainId: String, pluginId: String, contentSha256: String): String {
+        require(Regex("^[a-f0-9]{64}$").matches(contentSha256))
+        val result = requestJson(accessPath(brainId) + "/plugins/${encodePath(pluginId)}/source?contentSha256=$contentSha256", "GET", null, true)
+        result.requireAccessOwner(brainId)
+        require(result.optString("contentSha256") == contentSha256)
+        return result.getString("source")
     }
 
     fun brainSettings(brainId: String, reviewed: MobileBrainSettings? = null, change: MobileBrainSettingChange? = null): MobileBrainSettings {
@@ -960,6 +1024,7 @@ class OmniGatewayClient(
         val answer = if (text != null) JSONObject().put("text", text)
             else JSONObject().put("optionIds", org.json.JSONArray(optionIds))
         val body = JSONObject().put("requestSha256", question.requestSha256).put("response", answer)
+        question.reviewToken?.let { body.put("reviewToken", it) }
         val reply = requestJson("/v1/brains/${encodePath(brainId)}/questions/${encodePath(question.id)}/respond", "POST", body, true)
         requireSchema(reply)
         check(reply.optString("questionId") == question.id && reply.optString("status") == "answered") {

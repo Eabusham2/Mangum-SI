@@ -68,27 +68,10 @@ publishing their data. The API exposes `history`, `historyBytes` and paged
 
 ## Focused evidence
 
-Only new fake-host/small-SQLite fixtures ran. No model/brain, training, provider,
-remote service, device, personal source, or real host effect executed.
-
-- Six new cases passed in **2.165 s**. One existing view completed **270** unique
-  cheap fake calls, retained zero terminal live request/host-ID entries, replayed
-  request 0 without another effect, and refused changed operands. Other cases
-  cover RAM/disk pressure before work, lost acknowledgment without replay,
-  cancellation during pending disk admission, private Ask/final review replay,
-  complete over-frame output/history byte pages, and real export-envelope
-  copy/merge with dormant state and unchanged original file checksum.
-- One distinct already-closing owner-boundary case passed in **11 ms**; the six
-  completed cases were skipped, not rerun.
-- Owned-file syntax transpilation and scoped tracked-file whitespace checks
-  passed. Existing old fixtures received only mechanical temporary-store/fake
-  admission constructor injection; their previous suite was not rerun in this lane.
-
-Root subsequently wired required resource/disk/root options, suspend/recovery
-closure, typed main/preload/IPC history operations and the lazy history UI in the
-existing Plugin Manager. Two new history UI cases, one affected preload history
-case, and coordinated main/renderer TypeScript compilation passed. Actual native
-panel-history and packaged acceptance are not inferred from those checks.
-These focused source cases do
-not prove every platform, arbitrary third-party panel quality, perfect OS memory
-enforcement, or trained native understanding of tools.
+Small SQLite and fake-host fixtures completed 270 distinct calls in one view,
+kept no terminal requests live, and resolved an exact retry without repeating
+the effect. They also cover resource pressure, lost acknowledgments, closing
+and recovery races, private reviews, over-frame history pages, and dormant
+copies. Preload and Plugin Manager fixtures cover history delivery and display
+without real host effects. These checks do not establish packaged behavior, arbitrary
+third-party panel quality, hard OS memory enforcement, or learned tool use.

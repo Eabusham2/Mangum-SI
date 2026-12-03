@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import ts from "typescript";
 import type { UserQuestionRecord, UserQuestionResponse } from "../src/shared/userQuestions";
+import { clearSubmittedChatDraft } from "../src/renderer/src/chatTurnPresentation";
 import { nativeUnlearningConsentAnswer, respondToNativeUnlearningConsent } from "../src/renderer/src/nativeUnlearningConsent";
 
 function question(): UserQuestionRecord {
@@ -74,13 +76,51 @@ describe("exact fresh composer cleanup consent (components only)", () => {
     await expect(respondToNativeUnlearningConsent(f.input)).rejects.toThrow("not confirmed");
   });
 
-  it("runs the fresh control intercept before ordinary send, queue and resource/load gates", () => {
+  it("consumes the exact cleanup choice before the App submits or queues an ordinary turn", async () => {
     const source = readFileSync(new URL("../src/renderer/src/App.tsx", import.meta.url), "utf8");
-    const submit = source.slice(source.indexOf("const submitOrdinaryTurn ="), source.indexOf("const discardQueuedTurns ="));
-    expect(submit.indexOf("respondToNativeUnlearningConsent")).toBeLessThan(submit.indexOf("queueCurrentTurn()"));
-    expect(submit.indexOf("respondToNativeUnlearningConsent")).toBeLessThan(submit.indexOf("void send()"));
-    expect(submit).toContain("clearSubmittedChatDraft(current, text)");
-    expect(submit).not.toContain("setOptimisticHumans"); expect(submit).not.toContain("persistDeliveryReceipt");
-    expect(nativeUnlearningConsentAnswer(" yes ")).toBe("yes");
+    const app = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    function findSubmit(node: ts.Node): ts.Expression | undefined {
+      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === "submitOrdinaryTurn")
+        return node.initializer;
+      return ts.forEachChild(node, findSubmit);
+    }
+    const submit = findSubmit(app);
+    expect(submit).toBeDefined();
+    const code = ts.transpileModule(`const submit = ${submit!.getText(app)};`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+    }).outputText;
+
+    for (const sending of [false, true]) {
+      const f = fixture(" yes "), send = vi.fn(), queueCurrentTurn = vi.fn(), onToast = vi.fn();
+      let draft = f.input.text;
+      const setCleanupConsentBusy = vi.fn();
+      const scope = {
+        input: draft,
+        brain: { id: f.input.brainId },
+        cleanupConsentBusyRef: { current: false },
+        cleanupConsentOwnerRef: { current: 0 },
+        currentBrainIdRef: { current: f.input.brainId },
+        cleanupFence: { snapshot: () => 1, current: () => true },
+        taskAttachmentDraft: { entries: [], busy: false },
+        window: { omni: { questions: f.input.api } },
+        isLearnCommand: () => false,
+        sideChatCommand: () => undefined,
+        nativeUnlearningConsentAnswer, respondToNativeUnlearningConsent,
+        sending, activeTurnIdRef: { current: undefined }, liveVoiceGenerationActive: false,
+        setCleanupConsentBusy, clearSubmittedChatDraft,
+        setInput: (update: (current: string) => string) => { draft = update(draft); },
+        send, queueCurrentTurn, onToast
+      };
+      const submitOrdinaryTurn = new Function(...Object.keys(scope), `${code}; return submit;`)(...Object.values(scope)) as () => void;
+      submitOrdinaryTurn();
+      await vi.waitFor(() => expect(setCleanupConsentBusy).toHaveBeenLastCalledWith(false));
+      expect(f.respond).toHaveBeenCalledExactlyOnceWith({
+        brainId: f.input.brainId, questionId: "actual-question", response: { optionIds: ["yes"] }
+      });
+      expect(draft).toBe("");
+      expect(send).not.toHaveBeenCalled();
+      expect(queueCurrentTurn).not.toHaveBeenCalled();
+      expect(onToast).not.toHaveBeenCalled();
+    }
   });
 });

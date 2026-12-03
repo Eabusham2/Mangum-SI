@@ -130,7 +130,7 @@ library. These checks do not create a brain or run neural training.
 ### Windows encoded microphone checks
 
 Windows CI and stable-release jobs require
-`python -I scripts/run-windows-live-audio-tests.py` after installing the CPU
+`python -I scripts/checks/run-windows-live-audio-tests.py` after installing the CPU
 worker lock. The synthetic WebM/Opus clip goes through a real fixture FFmpeg
 and Win32 subprocess pipes; the test checks the full decoded PCM and tail,
 exact codec reuse, deadline retirement, and refusal of incomplete input. A

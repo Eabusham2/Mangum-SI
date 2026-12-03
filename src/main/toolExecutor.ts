@@ -1184,7 +1184,8 @@ export class ToolExecutor {
     };
     try {
       if (companionApproval) {
-        if (!origin || !invocation.approvalToken || (companionApproval === "offline-plugin") !== invocation.toolId.startsWith("plugin."))
+        if (!origin || !invocation.approvalToken || companionApproval !== "complete" &&
+            (companionApproval === "offline-plugin") !== invocation.toolId.startsWith("plugin."))
           throw new Error("An exact companion approval requires its live pairing, matching operation kind and one-use token.");
         await requireCurrentOrigin();
       }
@@ -1203,7 +1204,7 @@ export class ToolExecutor {
       const effectiveInvocation = resolvedPlugin?.nested ?? invocation;
       if ((companionApproval === "offline-plugin" && (!resolvedPlugin || effectiveInvocation.brainId !== invocation.brainId ||
           !companionOfflinePluginDelegate(effectiveInvocation.toolId, effectiveInvocation.action, effectiveInvocation.arguments))) ||
-          (companionApproval !== undefined && companionApproval !== "offline-plugin" && resolvedPlugin))
+          (companionApproval !== undefined && companionApproval !== "offline-plugin" && companionApproval !== "complete" && resolvedPlugin))
         throw new Error("The approved operation changed; return to the current review.");
       let transcriptText: string | undefined;
       if (effectiveInvocation.toolId === VOICE_TRANSCRIPT_TOOL) {

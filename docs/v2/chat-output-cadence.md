@@ -11,7 +11,7 @@ It preserves Unicode surrogate pairs, rejects invalid budgets instead of
 scheduling a never-draining loop, and flushes all remaining text immediately at
 the caller's terminal boundary. Reset retires only scheduled presentation work.
 
-Four new `tests/chatFrameBudget.test.ts` cases passed in 3 ms: an exact large
+Four frame-budget checks, now in `tests/chatStreaming.test.tsx`, passed in 3 ms in the original run: an exact large
 multi-delta burst publishes in one default frame, explicit pacing keeps a
 surrogate pair intact, terminal flush preserves the paced suffix, and invalid
 budgets are refused. Existing closed streaming suites were not rerun.

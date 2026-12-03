@@ -396,7 +396,8 @@ def _open_teacher(lifetime, architecture, *, role="teacher", trial_source=None):
         lifetime.cleanup.append(lambda: opened.__exit__(None, None, None))
         lifetime.cortex = bind_mini_connected_cortex(checkpoint.decoder, checkpoint.links, architecture)
     if (checkpoint.decoder is lifetime.brain.decoder or checkpoint.links is lifetime.mount.checkpoint.links
-            or checkpoint.selected_root != lifetime.mount.checkpoint.selected_root or checkpoint.suspended_clock is not None
+            or checkpoint.selected_root != (lifetime.mount.checkpoint.selected_root if trial_source is None
+                else trial_source.lifetime.checkpoint.selected_root) or checkpoint.suspended_clock is not None
             or checkpoint.decoder._working_pager() is not working
             or checkpoint.decoder.config.vocab_size != lifetime.brain.config.vocab_size
             or checkpoint.decoder.config.max_seq_len != lifetime.brain.config.max_seq_len
@@ -410,9 +411,11 @@ def _all_owner_seals(checkpoint, cortex):
     from .mini_connected_links import _BANKS, _require_link_bank_graph
 
     cortex._require()
-    bank = _BANKS[checkpoint.links]
-    with bank.pager._lock:
-        links = _require_link_bank_graph(checkpoint.links, bank)
+    links = ()
+    if checkpoint.links is not None:
+        bank = _BANKS[checkpoint.links]
+        with bank.pager._lock:
+            links = _require_link_bank_graph(checkpoint.links, bank)
     owners = (*links, *(owner for host in cortex._hosts for owner in host.owners()))
     if len(set(owners)) != len(owners):
         raise ValueError("Connected Mini teacher found a duplicated native owner")
