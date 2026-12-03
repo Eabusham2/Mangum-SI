@@ -32,6 +32,11 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
 
   try {
     const page = await application.firstWindow();
+    await page.waitForLoadState("load");
+    await page.addInitScript(() => localStorage.setItem(
+      "omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" })
+    ));
+    await page.reload();
     await page.waitForLoadState("domcontentloaded");
 
     const resize = async (viewport: (typeof viewports)[number]): Promise<void> => {
@@ -53,30 +58,32 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
           )
         ).toBe(0);
         await page.getByRole("button", { name: "Build a new brain" }).click();
-        await expect(page.getByText("Step 1 of 4", { exact: true })).toBeVisible();
-        await expect(page.getByRole("button", { name: "Brain Library", exact: true })).toBeVisible();
+        await expect(page.getByRole("tabpanel").getByText("Step 1 of 4", { exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: "Open brain library", exact: true })).toBeVisible();
         await expect(page.getByRole("button", { name: /Continue/ })).toBeVisible();
         expect(
           await page.evaluate(
             () => document.documentElement.scrollWidth - document.documentElement.clientWidth
           )
         ).toBe(0);
-        await page.getByRole("button", { name: "Brain Library", exact: true }).click();
+        await page.getByRole("button", { name: "Open brain library", exact: true }).click();
       });
     }
 
     await resize(viewports[4]);
     await page
+      .getByRole("tabpanel")
       .locator("article.brain-card")
       .filter({ has: page.getByRole("heading", { name: "Aster", exact: true }) })
       .click();
     await expect(page.getByLabel("Message Aster")).toBeVisible();
+    const workspaceNavigation = page.getByRole("navigation", { name: "Workspace", exact: true });
 
     for (const viewport of viewports) {
       await test.step(`${viewport.name}: ${viewport.width}x${viewport.height}`, async () => {
         await resize(viewport);
 
-        await expect(page.getByLabel("Workspace")).toBeVisible();
+        await expect(workspaceNavigation).toBeVisible();
         await expect(page.getByLabel("Message Aster")).toBeVisible();
         await expect(page.getByLabel("Send message")).toBeVisible();
         const call = page.getByRole("button", { name: "Call", exact: true });
@@ -128,10 +135,10 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
           viewport.width + 1
         );
 
-        const workspaceButtons = page.getByLabel("Workspace").getByRole("button");
+        const workspaceButtons = workspaceNavigation.getByRole("button");
         await expect(workspaceButtons).toHaveCount(workspaceRoutes.length);
         for (const label of workspaceRoutes) {
-          const button = page.getByLabel("Workspace").getByRole("button", { name: label, exact: true });
+          const button = workspaceNavigation.getByRole("button", { name: label, exact: true });
           await button.evaluate((element) =>
             element.scrollIntoView({ block: "nearest", inline: "nearest" })
           );
@@ -179,7 +186,8 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
         );
         expect(unlabeledVisibleButtons).toEqual([]);
 
-        if (viewport.width <= 870) {
+        // A retained workspace uses its compact inspector up to 1050px.
+        if (viewport.width <= 1_050) {
           const inspectorToggle = page.getByLabel("Open cortex inspector");
           await expect(inspectorToggle).toBeVisible();
           await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");

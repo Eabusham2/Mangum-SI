@@ -40,10 +40,17 @@ type ContrastTarget = {
 };
 
 async function launchAppearanceApplication() {
-  return electron.launch({
+  const application = await electron.launch({
     args: [resolve(repository, "tests/e2e/responsive-main.cjs")],
     env: { ...inheritedEnvironment, NODE_ENV: "test", OMNI_RESPONSIVE_REPOSITORY: repository }
   });
+  const page = await application.firstWindow();
+  await page.waitForLoadState("load");
+  await page.addInitScript(() => localStorage.setItem(
+    "omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" })
+  ));
+  await page.reload();
+  return application;
 }
 
 async function selectAppearance(
@@ -481,9 +488,9 @@ test("actual chat recording controls and honest preview availability remain read
   const application = await launchAppearanceApplication();
   const report: Record<string, ContrastResult[]> = {};
   const targets: ContrastTarget[] = [
-    { id: "chat-record-control", selector: ".chat-call-toolbar > button[aria-controls='chat-capture-panel']", minimum: 4.5 },
-    { id: "chat-call-control", selector: ".chat-call-toolbar > button[aria-controls='chat-call-panel']", minimum: 4.5 },
-    { id: "recording-preview-availability", selector: "#chat-capture-panel .imagination-capture__notice", minimum: 4.5 }
+    { id: "chat-record-control", selector: ".chat-call-toolbar > button[aria-controls$='chat-capture-panel']", minimum: 4.5 },
+    { id: "chat-call-control", selector: ".chat-call-toolbar > button[aria-controls$='chat-call-panel']", minimum: 4.5 },
+    { id: "recording-preview-availability", selector: ".chat-capture-panel .imagination-capture__notice", minimum: 4.5 }
   ];
   try {
     const page = await application.firstWindow();
@@ -496,9 +503,11 @@ test("actual chat recording controls and honest preview availability remain read
           await selectAppearance(page, mode, pack.palette, pack.layout);
           const record = page.getByRole("button", { name: "Record", exact: true });
           const call = page.getByRole("button", { name: "Call", exact: true });
+          const capturePanel = page.locator(".chat-capture-panel");
+          await expect(record).toHaveAttribute("aria-controls", await capturePanel.getAttribute("id") ?? "");
           await record.click();
           await expect(record).toHaveAttribute("aria-expanded", "true");
-          await expect(page.locator("#chat-capture-panel").getByText("Recording is available in the desktop app.", { exact: true })).toBeVisible();
+          await expect(capturePanel.getByText("Recording is available in the desktop app.", { exact: true })).toBeVisible();
           await expect(page.locator(".chat-imagination-media")).toHaveCount(0);
           for (const [state, control] of [["record-hover-focus", record], ["call-hover-focus", call]] as const) {
             await control.scrollIntoViewIfNeeded();
@@ -514,7 +523,7 @@ test("actual chat recording controls and honest preview availability remain read
           }
           await record.click();
           await expect(record).toHaveAttribute("aria-expanded", "false");
-          await expect(page.locator("#chat-capture-panel")).toBeHidden();
+          await expect(capturePanel).toBeHidden();
         }
       }
     }

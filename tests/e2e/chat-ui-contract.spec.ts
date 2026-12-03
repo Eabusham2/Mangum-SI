@@ -21,6 +21,11 @@ test("offline Electron design preview preserves drafts and navigation without pr
 
   try {
     const page = await application.firstWindow();
+    await page.waitForLoadState("load");
+    await page.addInitScript(() => localStorage.setItem(
+      "omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" })
+    ));
+    await page.reload();
     await page.waitForLoadState("domcontentloaded");
     await page.setViewportSize({ width: 390, height: 844 });
     await page

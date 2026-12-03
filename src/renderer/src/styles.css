@@ -2962,15 +2962,15 @@ textarea:focus-visible,
 .desktop-updates-dialog progress { width: 100%; accent-color: var(--accent); }
 .desktop-updates-action { justify-self: start; }
 
-/* Hold space for the native caption buttons with an extra global action. */
+/* Keep global actions reachable before their labels crowd the titlebar. */
 @media (max-width: 900px) {
-  .titlebar__drag:has(.desktop-updates-trigger) > .titlebar__global-action {
+  .titlebar__drag > .titlebar__global-action {
     flex: 0 0 32px;
     min-width: 32px;
     width: 32px;
     padding: 0;
   }
-  .titlebar__drag:has(.desktop-updates-trigger) > .titlebar__global-action > span { display: none; }
+  .titlebar__drag > .titlebar__global-action > span { display: none; }
 }
 
 @media (max-width: 420px) {

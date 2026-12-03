@@ -11,7 +11,7 @@
 .onboarding-tour p { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
 .onboarding-header { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 13px 22px; border-bottom: 1px solid var(--border); }
 @media(max-width:650px){.titlebar .titlebar__global-action{flex:0 0 32px;min-width:32px;width:32px;padding:0;justify-content:center}.titlebar .titlebar__global-action>span,.titlebar .brand__name,.titlebar .brand__studio{display:none}}
-@media(max-width:380px){.titlebar__status--preview>span:last-child{display:none}}
+@media(max-width:420px){.titlebar__status--preview>span:last-child{display:none}}
 .onboarding-eyebrow { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 12px; font-weight: 600; }
 .onboarding-steps { flex: 0 0 auto; padding: 12px 22px 0; overflow-x: auto; }
 .onboarding-steps ol { list-style: none; display: flex; gap: 8px; margin: 0; padding: 0 0 5px; }

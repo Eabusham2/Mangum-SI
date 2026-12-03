@@ -29,6 +29,11 @@ test("offline preview keeps imagination recording in chat without claiming persi
     });
 
     const page = await application.firstWindow();
+    await page.waitForLoadState("load");
+    await page.addInitScript(() => localStorage.setItem(
+      "omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" })
+    ));
+    await page.reload();
     await page.waitForLoadState("domcontentloaded");
     await page.setViewportSize({ width: 390, height: 844 });
     await page
@@ -46,7 +51,8 @@ test("offline preview keeps imagination recording in chat without claiming persi
     await expect(navigation.getByRole("button", { name: "Imagination", exact: true })).toHaveCount(0);
     const record = page.getByRole("button", { name: "Record", exact: true });
     await record.click();
-    const panel = page.locator("#chat-capture-panel");
+    const panel = page.locator(".chat-capture-panel");
+    await expect(record).toHaveAttribute("aria-controls", await panel.getAttribute("id") ?? "");
     await expect(record).toHaveAttribute("aria-expanded", "true");
     await expect(panel.getByText("Recording is available in the desktop app.", { exact: true })).toBeVisible();
     await expect(page.locator(".chat-imagination-media")).toHaveCount(0);

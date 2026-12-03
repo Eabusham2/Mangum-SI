@@ -27,6 +27,12 @@ test("appearance follows the OS, persists, and keeps palette and layout independ
       }
     });
     const page = await application.firstWindow();
+    await page.waitForLoadState("load");
+    // This contract starts after the first-run tour, as the other UI fixtures do.
+    await page.addInitScript(() => localStorage.setItem(
+      "omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" })
+    ));
+    await page.reload();
     await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
     await page.waitForLoadState("domcontentloaded");
     const root = page.locator("html");
