@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from hashlib import sha256
+import io
 import json
 import os
 import runpy
@@ -13,12 +14,14 @@ import sysconfig
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import URLError
 import zipfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "build-windows-arm64-dependency-candidate.py"
 FREEZE_SCRIPT = ROOT / "scripts" / "build-windows-arm64-frozen-candidate.py"
+PREPARE_SCRIPT = ROOT / "scripts" / "prepare-windows-arm64-runtime.py"
 WHEEL = "pyarrow-26.0.1-cp311-cp311-win_arm64.whl"
 WORKER_PE_FILES = (
     "omni-engine.exe", "_internal/python311.dll", "_internal/pyarrow/lib.cp311-win_arm64.pyd",
@@ -81,6 +84,101 @@ def package_fixture(root, *, version=2, fake_machine=0xAA64, cuda=False, extra_e
         "cudaDeviceTested": False, "installedApplicationTested": False, "releaseQualified": False,
     }
     return checkout, stage / "worker-qualification.json", put_json(stage, "worker-qualification.json", row)
+
+
+class WindowsArm64RuntimeDownloadTests(unittest.TestCase):
+    URL = "https://dlcdn.apache.org/arrow/arrow-26.0.1/apache-arrow-26.0.1.tar.gz"
+    ARCHIVE = "https://archive.apache.org/dist/arrow/arrow-26.0.1/apache-arrow-26.0.1.tar.gz"
+
+    def response(self, body, url=None):
+        response = io.BytesIO(body)
+        response.url = url or self.URL
+        return response
+
+    def test_source_download_retries_timeout_without_retaining_partial_bytes(self):
+        download = runpy.run_path(str(PREPARE_SCRIPT))["download"]
+        partial = self.response(b"")
+        body = b"verified archive"
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "source.tar.gz"
+            with patch.object(partial, "read", side_effect=[b"partial prefix", TimeoutError("read timed out")]), \
+                    patch.dict(download.__globals__, {"urlopen": lambda *a, **k: next(responses), "sleep": lambda _: None}):
+                responses = iter((partial, self.response(body)))
+                try:
+                    download(self.URL, destination, "sha256", sha256(body).hexdigest())
+                except TimeoutError as error:
+                    self.fail(f"Source timeout was not retried: {error}")
+            self.assertEqual(destination.read_bytes(), body)
+
+    def test_source_download_falls_back_to_official_archive_after_bounded_retries(self):
+        download = runpy.run_path(str(PREPARE_SCRIPT))["download"]
+        attempts = []
+        body = b"verified archive"
+
+        def request(url, *, timeout):
+            attempts.append(url)
+            if url == self.URL:
+                raise URLError("connection timed out")
+            self.assertEqual(url, self.ARCHIVE)
+            return self.response(body, url)
+
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "source.tar.gz"
+            with patch.dict(download.__globals__, {"urlopen": request, "sleep": lambda _: None}):
+                try:
+                    download(self.URL, destination, "sha256", sha256(body).hexdigest(), fallback_urls=(self.ARCHIVE,))
+                except (TypeError, URLError) as error:
+                    self.fail(f"Official source fallback was not attempted: {error}")
+            self.assertEqual(destination.read_bytes(), body)
+            self.assertEqual(attempts, [self.URL] * 3 + [self.ARCHIVE])
+
+    def test_source_download_exhaustion_names_url_and_removes_only_its_partial_file(self):
+        download = runpy.run_path(str(PREPARE_SCRIPT))["download"]
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "source.tar.gz"
+            sibling = Path(directory) / "unrelated.tar.gz"
+            sibling.write_bytes(b"keep me")
+            # Fail after a write, not just while opening the connection.
+            def request(*args, **kwargs):
+                response = self.response(b"")
+                response.read = unittest.mock.Mock(side_effect=[b"partial", URLError("connection reset")])
+                return response
+
+            with patch.dict(download.__globals__, {"urlopen": request, "sleep": lambda _: None}):
+                with self.assertRaisesRegex((RuntimeError, URLError), "https://dlcdn.apache.org/arrow/"):
+                    download(self.URL, destination, "sha256", "0" * 64)
+            self.assertFalse(destination.exists())
+            self.assertEqual(sibling.read_bytes(), b"keep me")
+
+    def test_source_integrity_failure_is_terminal_and_removes_owned_file(self):
+        download = runpy.run_path(str(PREPARE_SCRIPT))["download"]
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "source.tar.gz"
+            with patch.dict(download.__globals__, {"urlopen": lambda *a, **k: self.response(b"wrong archive")}):
+                with self.assertRaisesRegex(ValueError, "checked-in digest"):
+                    download(self.URL, destination, "sha256", "0" * 64)
+            self.assertFalse(destination.exists())
+
+    def test_source_download_refuses_existing_destination_without_changing_it(self):
+        download = runpy.run_path(str(PREPARE_SCRIPT))["download"]
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "source.tar.gz"
+            destination.write_bytes(b"pre-existing archive")
+            with patch.dict(download.__globals__, {"urlopen": lambda *a, **k: self.response(b"new archive")}):
+                with self.assertRaises(FileExistsError):
+                    download(self.URL, destination, "sha256", "0" * 64)
+            self.assertEqual(destination.read_bytes(), b"pre-existing archive")
+
+    def test_source_download_rejects_non_https_request_and_redirect(self):
+        download = runpy.run_path(str(PREPARE_SCRIPT))["download"]
+        for url, redirect in ((self.URL.replace("https:", "http:"), self.URL),
+                              (self.URL, self.URL.replace("https:", "http:"))):
+            with self.subTest(url=url, redirect=redirect), tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "source.tar.gz"
+                with patch.dict(download.__globals__, {"urlopen": lambda *a, **k: self.response(b"", redirect)}):
+                    with self.assertRaisesRegex(ValueError, "HTTPS"):
+                        download(url, destination, "sha256", sha256(b"").hexdigest())
+                self.assertFalse(destination.exists())
 
 
 class WindowsArm64SourceCandidateTests(unittest.TestCase):

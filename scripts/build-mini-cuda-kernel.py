@@ -129,6 +129,9 @@ def build(compiler, destination, sm, *, required_toolkit=None, direct=False):
                 command.extend(f"--generate-code=arch=compute_{target},code=sm_{target}" for target in DIRECT_GPU_TARGETS)
                 command.append("--generate-code=arch=compute_60,code=compute_60")
         if sys.platform != "win32":
+            # The component archives use lib/, unlike nvcc's default lib64/.
+            # LD_LIBRARY_PATH cannot resolve the static cudart/cudadevrt archives.
+            command.extend("-L" + path for path in library_paths)
             command.append("-Xcompiler=-fPIC")
         if sm is not None:
             command.append("--gpu-architecture=sm_" + sm)

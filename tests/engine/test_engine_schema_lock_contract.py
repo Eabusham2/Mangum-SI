@@ -176,6 +176,36 @@ class EngineSchemaLockContractFixtures(unittest.TestCase):
             for core in cores:
                 self.assertEqual(list((core / "native").iterdir()), [])
 
+    def test_linux_cuda_static_linker_searches_component_and_full_toolkit_library_layouts(self):
+        # Omitting nvcc's -L option reproduces CI's missing cudadevrt/cudart_static
+        # failure: LD_LIBRARY_PATH alone serves the loader, not the static linker.
+        class CompileBoundary(Exception):
+            pass
+
+        for architecture, library_directory in (("x86_64", "lib"), ("aarch64", "lib"), ("x86_64", "lib64")):
+            with self.subTest(architecture=architecture, library_directory=library_directory), \
+                    tempfile.TemporaryDirectory() as directory, \
+                    patch.object(CUDA_BUILD.sys, "platform", "linux"), \
+                    patch.object(CUDA_BUILD.platform, "machine", return_value=architecture):
+                root = Path(directory).resolve()
+                compiler = root / "toolkit/bin/nvcc"
+                compiler.parent.mkdir(parents=True)
+                library = root / "toolkit" / library_directory
+                library.mkdir()
+
+                def stop_at_compile(command, **options):
+                    self.assertEqual(command[0], str(compiler))
+                    self.assertIn("-L" + str(library), command)
+                    self.assertEqual(command[command.index("--cudart") + 1], "static")
+                    self.assertIn(str(library), options["env"]["LD_LIBRARY_PATH"].split(CUDA_BUILD.os.pathsep))
+                    raise CompileBoundary
+
+                with patch.object(CUDA_BUILD, "_compiler_version", return_value="Cuda compilation tools, release 12.8, V12.8.93"), \
+                        patch.object(CUDA_BUILD.subprocess, "run", side_effect=stop_at_compile):
+                    with self.assertRaises(CompileBoundary):
+                        CUDA_BUILD.build(str(compiler), root / "out", None, required_toolkit="12.8", direct=True)
+                self.assertFalse((root / "out").exists())
+
     def test_windows_arm64_cuda_uses_x64_pe_and_a_spark_compiler_profile(self):
         for machine in (0x8664, 0xAA64):
             with self.subTest(machine=machine), tempfile.TemporaryDirectory() as directory, \

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -4103,8 +4103,8 @@ describe("BrainRepository lifecycle", () => {
     ]));
     const registry = new DatabaseSync(TaskAttachmentStore.databasePath(repository.brainDirectory(imported.id)), { readOnly: true });
     try {
-      expect(String(registry.prepare("SELECT source_json FROM attachments WHERE id=?").get(staged!.id)?.source_json))
-        .toContain(source);
+      const savedSource = JSON.parse(String(registry.prepare("SELECT source_json FROM attachments WHERE id=?").get(staged!.id)?.source_json));
+      expect(savedSource.originalPath).toBe(await realpath(source));
     } finally { registry.close(); }
   }, 20_000);
 

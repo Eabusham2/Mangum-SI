@@ -531,7 +531,9 @@ internal class CompanionAccessControls(private val activity: Activity, private v
 
         private fun showAuthentication(auth: JSONObject) {
             if (!current()) return
-            val provider = auth.getString("provider"), authId = auth.getString("id"), state = auth.getString("state")
+            val provider = auth.getString("provider")
+            val authId = auth.getString("id")
+            val state = auth.getString("state")
             require(provider in listOf("codex-cli", "claude-cli", "google-workspace", "mcp-oauth") && state in listOf("starting", "waiting", "complete", "cancelled", "error"))
             val pending = state in listOf("starting", "waiting")
             val form = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; setPadding(24, 12, 24, 12) }

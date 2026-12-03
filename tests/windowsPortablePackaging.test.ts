@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, rm, realpath, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -185,7 +185,7 @@ describe("portable Windows build receipts (owned inert files only)", () => {
 });
 
 describe("POSIX portable build receipts (inert native headers and archive)", () => {
-  it.each(["linux", "darwin"] as const)("seals %s from actual package bytes and requires the new compiled layout", async platform => {
+  it.each(["linux", "darwin"] as const)("requires native executable permissions and seals %s from actual package bytes", async platform => {
     const root = await fixture(true), mac = platform === "darwin";
     const executable = mac ? "Contents/MacOS/Omni AGI Studio" : "omni-agi-studio";
     const resources = mac ? "Contents/Resources" : "resources";
@@ -210,6 +210,11 @@ describe("POSIX portable build receipts (inert native headers and archive)", () 
       verifyPosixPortableRuntimeReceipt(options: unknown): Promise<unknown>;
     };
     const options = { directory: root, platform, architecture: "arm64", version: "1.1.1", sourceCommit: "a".repeat(40) };
+    if (((await stat(join(root, executable))).mode & 0o111) === 0) {
+      // Windows cannot retain Unix execute bits; refusal must precede sealing.
+      await expect(receipts.writePosixPortableRuntimeReceipt(options)).rejects.toThrow("native launch permissions");
+      return;
+    }
     await expect(receipts.writePosixPortableRuntimeReceipt(options)).rejects.toThrow("stale");
     await archive("portable-posix-native-v1");
     if (mac) {

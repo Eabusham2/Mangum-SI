@@ -3,12 +3,15 @@
 
 import argparse
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
 import runpy
 import subprocess
 import sys
+from time import sleep
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
@@ -16,16 +19,47 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def download(url, destination, algorithm, expected):
-    digest = hashlib.new(algorithm)
-    with urlopen(url, timeout=60) as response, destination.open("xb") as output:
-        if urlparse(response.url).scheme != "https":
-            raise ValueError("Native runtime source downloads require HTTPS.")
-        for chunk in iter(lambda: response.read(1 << 20), b""):
-            digest.update(chunk)
-            output.write(chunk)
-    if digest.hexdigest() != expected:
-        raise ValueError("Native runtime source archive differs from its checked-in digest.")
+def fetch(url, read, *, timeout=60, fallback_urls=()):
+    urls = (url, *fallback_urls)
+    if any(urlparse(candidate).scheme != "https" for candidate in urls):
+        raise ValueError("Native runtime source downloads require HTTPS.")
+    for candidate in urls:
+        for attempt in range(1, 4):
+            print(f"Fetching {candidate} (attempt {attempt}/3)", flush=True)
+            try:
+                with urlopen(candidate, timeout=timeout) as response:
+                    if urlparse(response.url).scheme != "https":
+                        raise ValueError("Native runtime source downloads require HTTPS.")
+                    return read(response)
+            except (URLError, TimeoutError, ConnectionError, IncompleteRead) as error:
+                last_error = error
+                print(f"Source request failed for {candidate} (attempt {attempt}/3): {error}", file=sys.stderr, flush=True)
+                if isinstance(error, HTTPError) and error.code not in (408, 429, 500, 502, 503, 504):
+                    break  # A retired CDN release may still exist in the official archive.
+                if attempt < 3:
+                    sleep(attempt)
+    raise RuntimeError(f"Source request failed for {', '.join(urls)}: {last_error}") from last_error
+
+
+def download(url, destination, algorithm, expected, *, fallback_urls=()):
+    # Open exclusively before the cleanup scope: an existing path is never ours.
+    output = destination.open("xb")
+    try:
+        with output:
+            def read(response):
+                output.seek(0)
+                output.truncate()
+                digest = hashlib.new(algorithm)
+                for chunk in iter(lambda: response.read(1 << 20), b""):
+                    digest.update(chunk)
+                    output.write(chunk)
+                if digest.hexdigest() != expected:
+                    raise ValueError("Native runtime source archive differs from its checked-in digest.")
+
+            fetch(url, read, fallback_urls=fallback_urls)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
 
 
 def main():
@@ -47,11 +81,11 @@ def main():
     wheelhouse = output / "wheels"
     wheelhouse.mkdir()
     arrow = output / (dependency["ARROW_SOURCE"] + ".tar.gz")
-    download(f"https://archive.apache.org/dist/arrow/arrow-{dependency['ARROW_VERSION']}/{arrow.name}",
-             arrow, "sha512", dependency["ARROW_SHA512"])
+    arrow_path = f"arrow/arrow-{dependency['ARROW_VERSION']}/{arrow.name}"
+    download(f"https://dlcdn.apache.org/{arrow_path}", arrow, "sha512", dependency["ARROW_SHA512"],
+             fallback_urls=(f"https://archive.apache.org/dist/{arrow_path}",))
     # PyPI supplies only the location; the source digest remains pinned in Git.
-    with urlopen(f"https://pypi.org/pypi/PyYAML/{dependency['YAML_VERSION']}/json", timeout=30) as response:
-        metadata = json.load(response)
+    metadata = fetch(f"https://pypi.org/pypi/PyYAML/{dependency['YAML_VERSION']}/json", json.load, timeout=30)
     filename = dependency["YAML_SOURCE"] + ".tar.gz"
     archives = [row for row in metadata["urls"] if row.get("filename") == filename and
                 row.get("packagetype") == "sdist" and row.get("digests", {}).get("sha256") == dependency["YAML_SHA256"]]

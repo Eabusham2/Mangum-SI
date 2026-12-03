@@ -879,7 +879,9 @@ class OmniGatewayClient(
         val value = requestJson("/v1/brains/${encodePath(brainId)}/resources/spill-directories?$query", "GET", null, true)
         requireSchema(value)
         require(value.getString("brainId") == brainId) { "The host folder review changed brains." }
-        val selected = value.getString("path"), source = value.getJSONObject("review"), rows = value.getJSONArray("entries")
+        val selected = value.getString("path")
+        val source = value.getJSONObject("review")
+        val rows = value.getJSONArray("entries")
         val sha = source.getString("pathSha256")
         require(sha.matches(Regex("^[a-f0-9]{64}$"))) { "The host folder source review is missing." }
         return MobileHostFolderPage(value.getString("configSha256"), selected,
