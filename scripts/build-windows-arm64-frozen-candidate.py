@@ -220,11 +220,14 @@ def payload_inventory(engine, worker, *, staged, native_cuda=None):
     forbidden = {"mini-cuda-f64-manifest.json", "omni_mini_littlebit_cuda_f64.dll", "omni_mini_littlebit_cuda_f64.so",
                  "cuda-integer-manifest.json", "hip-integer-manifest.json", "omni_cuda_packed_integer.dll",
                  "omni_hip_packed_integer.dll", "torch_cuda.dll"}
-    for tree in inventory.values():
+    for role, tree in inventory.items():
         for name in tree:
             filename = PurePosixPath(name).name.lower()
-            if filename in forbidden or filename.startswith("cudart"):
-                raise ValueError("The native ARM64 candidate cannot contain unqualified CUDA/HIP artifacts.")
+            # CPU Torch includes a cudart.py mock and can carry CUDA headers.
+            # These remain fully hashed; only native/runtime artifacts are banned.
+            inert_source = PurePosixPath(filename).suffix in {".py", ".pyi", ".h", ".hpp"}
+            if filename in forbidden or filename.startswith("cudart") and not inert_source:
+                raise ValueError(f"The native ARM64 candidate cannot contain unqualified CUDA/HIP artifacts: {role}/{name}")
     return inventory
 
 

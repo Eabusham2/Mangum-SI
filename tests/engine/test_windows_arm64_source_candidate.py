@@ -543,6 +543,55 @@ include("''' + logged_build.as_posix() + '''")
             with self.assertRaisesRegex(ValueError, "payload.*differs"):
                 verify(receipt, seal, resources=root / "resources")
 
+    def test_cpu_cudart_mock_and_headers_remain_sealed_package_data(self):
+        verify = self.package_verifier()
+        sources = {
+            "_internal/torch/_inductor/codegen/cuda/cutlass_lib_extensions/cutlass_mock_imports/cuda/cudart.py":
+                b"class cudaError_t:\n    cudaSuccess = True\n",
+            "_internal/torch/include/ATen/cuda/cudart_stub.h": b"// CPU distribution header\n",
+            "_internal/torch/include/cudart.h": b"// runtime declarations, not a runtime binary\n",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            checkout, receipt, _ = package_fixture(root)
+            worker = receipt.parent / "source/engine-dist/omni-engine"
+            row = json.loads(receipt.read_text())
+            inventory = json.loads((receipt.parent / "desktop-payload-inventory.json").read_text())
+            for name, body in sources.items():
+                inventory["engine-runtime"][name] = put(worker, name, body)
+            row["desktopPayloadInventorySha256"] = put_json(receipt.parent, "desktop-payload-inventory.json", inventory)
+            seal = put_json(receipt.parent, receipt.name, row)
+            try:
+                selected = verify(receipt, seal, source_root=checkout)
+            except ValueError as error:
+                self.fail(f"Pinned CPU-only Torch source data was rejected: {error}")
+            resources = root / "resources"
+            for role in ("engine", "engine-runtime"):
+                shutil.copytree(selected[role], resources / role)
+            verify(receipt, seal, resources=resources)
+            for name, body in sources.items():
+                put(resources / "engine-runtime", name, body + b"tampered")
+                with self.assertRaisesRegex(ValueError, "payload.*differs"):
+                    verify(receipt, seal, resources=resources)
+                put(resources / "engine-runtime", name, body)
+
+    def test_unqualified_gpu_artifacts_still_fail_with_the_exact_payload_path(self):
+        inventory = runpy.run_path(str(FREEZE_SCRIPT))["payload_inventory"]
+        names = ("mini-cuda-f64-manifest.json", "omni_mini_littlebit_cuda_f64.dll", "omni_mini_littlebit_cuda_f64.so",
+                 "cuda-integer-manifest.json", "hip-integer-manifest.json", "omni_cuda_packed_integer.dll",
+                 "omni_hip_packed_integer.dll", "torch_cuda.dll", "cudart64_13.dll", "CUDART64_12.DLL",
+                 "cudart.pyd", "cudart.so.12", "cudart.dylib", "cudart_static.lib", "cudart_static.a",
+                 "cudart.obj", "cudart.ptx")
+        for name in names:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                checkout, receipt, _ = package_fixture(Path(directory).resolve())
+                relative = "_internal/unexpected/" + name
+                worker = receipt.parent / "source/engine-dist/omni-engine"
+                put(worker, relative, b"{}" if name.endswith(".json") else pe(0xAA64))
+                with self.assertRaises(ValueError) as rejected:
+                    inventory(receipt.parent / "source/engine", worker, staged=True)
+                self.assertIn(relative, str(rejected.exception))
+
     def test_local_native_cuda_qualification_adds_only_the_verified_detached_sidecar(self):
         from tests.engine.test_engine_schema_lock_contract import CUDA_BUILD, pe_fixture
         verify = self.package_verifier()
@@ -584,6 +633,12 @@ include("''' + logged_build.as_posix() + '''")
                 self.assertTrue(checked["nativeCudaSidecar"]["sourceAndFrozenCopiesVerified"])
                 self.assertFalse(checked["nativeCudaSidecar"]["deviceQualificationPerformed"])
                 self.assertFalse(checked["releaseQualified"])
+                sidecar = resources / "engine-runtime/_internal/omni_core/native" / binary
+                original = sidecar.read_bytes()
+                sidecar.write_bytes(original + b"tampered")
+                with self.assertRaises(ValueError):
+                    verify(receipt, seal, resources=resources, native_cuda_stage=stage)
+                sidecar.write_bytes(original)
                 put(resources / "engine-runtime", "_internal/unexpected/cudart64_13.dll", b"foreign runtime")
                 with self.assertRaisesRegex(ValueError, "cannot contain.*CUDA"):
                     verify(receipt, seal, resources=resources, native_cuda_stage=stage)
