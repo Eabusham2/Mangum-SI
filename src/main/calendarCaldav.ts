@@ -138,7 +138,9 @@ function* scopedIcsLines(lines: string[]): Generator<{ name: string; value: stri
       const component = value.toUpperCase(), parent = components.at(-1);
       components.push(component); yield { name, value, component, parent };
     } else if (name === "END") {
-      if (components.pop() !== value.toUpperCase()) throw new Error("Mismatched calendar components.");
+      const component = components.pop();
+      if (component !== value.toUpperCase()) throw new Error("Mismatched calendar components.");
+      yield { name, value, component, parent: components.at(-1) };
     } else yield { name, value, component: components.at(-1) };
   }
   if (components.length) throw new Error("Unclosed calendar component.");
@@ -146,15 +148,24 @@ function* scopedIcsLines(lines: string[]): Generator<{ name: string; value: stri
 function icsUnescape(value: string): string { return value.replace(/\\([nN,;\\])/g, (_all, character: string) => character.toLowerCase() === "n" ? "\n" : character); }
 function icsEscape(value: string): string { return value.replace(/\\/g, "\\\\").replace(/\r?\n|\r/g, "\\n").replace(/,/g, "\\,").replace(/;/g, "\\;"); }
 export function calendarIcsSummary(source: string): Record<string, unknown> {
-  const lines = unfoldedIcs(source), values = new Map<string, string>();
-  let events = 0;
-  for (const { name, value, component } of scopedIcsLines(lines)) {
-    if (name === "BEGIN" && component === "VEVENT") events++;
-    if (component === "VEVENT" && ["UID", "SUMMARY", "DTSTART", "DTEND", "DESCRIPTION", "LOCATION", "RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"].includes(name)) values.set(name, value);
+  let current: Map<string, string> | undefined, selected: Map<string, string> | undefined;
+  let events = 0, recurring = false;
+  for (const { name, value, component } of scopedIcsLines(unfoldedIcs(source))) {
+    if (component !== "VEVENT") continue;
+    if (name === "BEGIN") { current = new Map(); events++; }
+    else if (name === "END" && current) {
+      // Prefer the series master, or the first detached occurrence if no master was returned.
+      if (!selected || (selected.has("RECURRENCE-ID") && !current.has("RECURRENCE-ID"))) selected = current;
+      current = undefined;
+    } else if (current) {
+      if (["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"].includes(name)) recurring = true;
+      if (["UID", "SUMMARY", "DTSTART", "DTEND", "DESCRIPTION", "LOCATION", "RECURRENCE-ID"].includes(name)) current.set(name, value);
+    }
   }
+  const values = selected ?? new Map<string, string>();
   return { title: icsUnescape(values.get("SUMMARY") ?? ""), uid: values.get("UID"), start: values.get("DTSTART"), end: values.get("DTEND"),
     description: icsUnescape(values.get("DESCRIPTION") ?? ""), location: icsUnescape(values.get("LOCATION") ?? ""),
-    recurring: ["RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"].some(name => values.has(name)), eventCount: events, calendarData: source };
+    recurring, eventCount: events, calendarData: source };
 }
 function foldIcs(line: string): string {
   const output: string[] = []; let piece = "", size = 0;

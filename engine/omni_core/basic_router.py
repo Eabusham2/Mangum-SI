@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 import torch
 
-from .basic_router_layout import validate_router_declaration,router_projection_recipes
+from .basic_router_layout import validate_router_declaration,router_projection_recipes,router_block_recipe
 from .basic_packed_owner import BasicPackedOwner,BasicSourceIntegrityError
 
 
@@ -244,7 +244,6 @@ class BasicSparseTopology:
                 or any(self._modules[name]is not owner for name,owner in self._owners.items())):
             raise BasicSourceIntegrityError("plain sparse registry lost its actual appended-owner closure")
         for key,owner in self._owners.items():
-            from .basic_router_layout import router_block_recipe
             recipe=router_block_recipe(self.declaration,key)
             if type(owner)is not BasicPackedOwner or owner.owner_id!=recipe.qualified_name or owner.layout!=recipe.layout:
                 raise BasicSourceIntegrityError("plain recurrent owner is not its actual canonical tile")

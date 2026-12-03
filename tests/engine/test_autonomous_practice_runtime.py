@@ -498,4 +498,19 @@ class WorkerBoundaryTests(unittest.TestCase):
         self.assertIs(calls[-1][2]["cancel_check"], brain._learning_cancel_check)
 
 
+class UltraPracticeEvaluationBoundaryTests(unittest.TestCase):
+    def test_ultra_practice_proof_receives_the_evaluators_cancellation_parameter(self):
+        # Evaluate only the proof-call operand with the real evaluator signature; no checkpoint restore.
+        path = Path(__file__).resolve().parents[2] / "engine/omni_core/ultra_native_evolution.py"
+        evaluator = next(node for node in ast.parse(path.read_text()).body
+                         if isinstance(node, ast.FunctionDef) and node.name == "evaluate")
+        call, = (node for node in ast.walk(evaluator) if isinstance(node, ast.Call)
+                 and isinstance(node.func, ast.Attribute) and node.func.attr == "_load_practice_training")
+        callback, = (keyword.value for keyword in call.keywords if keyword.arg == "cancel_check")
+        expression = ast.Expression(ast.Lambda(args=evaluator.args, body=callback))
+        resolve = eval(compile(ast.fix_missing_locations(expression), str(path), "eval"), {"__builtins__": {}})
+        def cancel_check(): return True
+        self.assertIs(resolve(None, "candidate", cancel_check=cancel_check), cancel_check)
+
+
 if __name__ == "__main__": unittest.main()

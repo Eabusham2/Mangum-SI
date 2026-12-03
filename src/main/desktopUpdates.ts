@@ -1,11 +1,12 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { constants, createWriteStream, type BigIntStats } from "node:fs";
-import { copyFile, link, lstat, mkdir, mkdtemp, open, opendir, readFile, realpath, rename, rm, rmdir, statfs, unlink, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, open, opendir, readFile, realpath, rename, rm, rmdir, statfs, unlink, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { promisify } from "node:util";
 import type { DesktopUpdateState } from "../shared/desktopUpdates";
+import { publishNewFile } from "./publishNewFile";
 
 const slug = "Eabusham2/Omni-AGI";
 const api = `https://api.github.com/repos/${slug}`;
@@ -18,6 +19,15 @@ const MiB = 1024 ** 2;
 const downloadMarker = ".omni-update-download.json";
 const downloadFormat = "omni-desktop-update-download";
 const publishedAsset = /^Omni\.AGI\.Studio-\d+\.\d+\.\d+-(?:Windows-(?:x64|arm64)\.zip|macOS-(?:x64|arm64)\.(?:zip|dmg)|Linux-(?:x86_64|amd64|arm64|x64)\.(?:AppImage|deb|tar\.gz))$/;
+
+async function quarantinePackage(file: FileHandle): Promise<void> {
+  // Apply to our open inode, even if the destination name has been replaced.
+  const child = spawn("/usr/bin/xattr", ["-w", "com.apple.quarantine",
+    `0081;${Math.floor(Date.now() / 1000).toString(16)};Omni AGI Studio;`, "/dev/fd/3"],
+    { stdio: ["ignore", "ignore", "ignore", file.fd], signal: AbortSignal.timeout(10_000) });
+  const [code] = await once(child, "close");
+  if (code !== 0) throw new Error("Could not quarantine the saved Mac package.");
+}
 
 type PortableWorkspaceUpdateMode = "mac-portable-workspace" | "linux-portable-workspace";
 export type DesktopUpdateMode = "windows-installed" | "windows-portable" | "mac" | "mac-manual" | "linux-appimage" | "linux-managed" | "linux-portable" | PortableWorkspaceUpdateMode;
@@ -438,23 +448,29 @@ export class DesktopUpdateService {
         try {
           await copyFile(downloaded.file, temporary, constants.COPYFILE_EXCL);
           await this.verifyFile(candidate, temporary);
-          if (process.platform === "darwin" && candidate.mode === "mac-portable-workspace") {
-            await promisify(execFile)("/usr/bin/xattr", ["-w", "com.apple.quarantine",
-              `0081;${Math.floor(Date.now() / 1000).toString(16)};Omni AGI Studio;`, temporary], { timeout: 10_000, maxBuffer: 8192 });
+          const quarantine = process.platform === "darwin" && candidate.mode === "mac-portable-workspace" ? quarantinePackage : undefined;
+          if (quarantine) {
+            const file = await open(temporary, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+            try { await quarantine(file); } finally { await file.close(); }
           }
-          this.lifetime.signal.throwIfAborted();
-          const current = await lstat(directory, { bigint: true });
-          if (!current.isDirectory() || current.dev !== parent.dev || current.ino !== parent.ino) throw new Error("The package destination changed while saving.");
-          // Publish only a complete verified file, without replacing any existing destination.
-          await link(temporary, join(directory, candidate.name));
+          const assertCurrent = async () => {
+            this.lifetime.signal.throwIfAborted();
+            const current = await lstat(directory, { bigint: true });
+            if (!current.isDirectory() || current.dev !== parent.dev || current.ino !== parent.ino) throw new Error("The package destination changed while saving.");
+          };
+          await assertCurrent();
+          await publishNewFile(temporary, join(directory, candidate.name), { bytes: candidate.size, sha256: candidate.sha256,
+            assertCurrent, prepareCopy: quarantine, signal: this.lifetime.signal });
         } finally {
           await unlink(temporary).catch(() => undefined);
           await rmdir(scratch).catch(() => undefined);
         }
         this.update({ message: "Verified package saved. This portable workspace was not changed." });
       } catch (error) {
-        this.update({ message: (error as NodeJS.ErrnoException).code === "EEXIST"
+        const code = (error as NodeJS.ErrnoException).code;
+        this.update({ message: code === "EEXIST"
           ? "The package already exists in that folder. Choose another folder; nothing was overwritten."
+          : code === "ENOSPC" ? "There is not enough free disk space to save the verified package. Choose a folder with more space."
           : "Could not save the verified package. Choose another writable local folder." });
       }
     });

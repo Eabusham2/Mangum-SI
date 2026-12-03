@@ -26,7 +26,7 @@ function sourceNames(entry: McpLibraryEntry): string {
 function catalogStatus(page: McpLibraryPage) {
   switch (page.status) {
     case "syncing": return "Indexing public catalogs. More listings will appear as they become available.";
-    case "stale": return "Using cached catalog entries. One or more public catalogs could not refresh.";
+    case "stale": return "Using cached catalog entries. Results may be incomplete or out of date. Refresh to try again.";
     case "unavailable": return "Public catalogs are unavailable. Reviewed and saved entries may still be shown.";
     case "ready": return "Catalog up to date.";
   }

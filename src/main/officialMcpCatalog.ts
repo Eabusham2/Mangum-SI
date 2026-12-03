@@ -14,6 +14,7 @@ const DOCKER_MAX_BYTES = 8 * 1024 * 1024;
 const FRESH_MS = 6 * 60 * 60_000;
 const STALE_MS = 24 * 60 * 60_000;
 const RETRY_MS = 60_000;
+const MAX_STALLED_ATTEMPTS = 3;
 const UI_PAGE_SIZE = 50;
 const INDEX_UPDATE_MS = 500;
 const MAX_ENTRY_ALIASES = 64;
@@ -62,6 +63,7 @@ type Listing = {
   dated: number;
 };
 type FeedData = { listings: Map<string, Listing>; revision: number };
+type OfficialProgress = FeedData & { cursor?: string; seen: Set<string>; bytes: number; stalls: number; startedAt: number };
 type FeedState = { active?: FeedData; cached?: { data: FeedData; at: number }; retryAfter: number; failed: boolean };
 type Choice = { listing: Listing; feed: Feed; rank: number };
 type Group = {
@@ -224,7 +226,10 @@ function preferLatest(previous: Listing, incoming: Listing): Listing {
     packages: [...new Set([...previous.packages, ...incoming.packages])].slice(0, MAX_VARIANTS) };
 }
 
-async function boundedJson(fetcher: typeof fetch, url: string, limit: number, signal: AbortSignal): Promise<{ json: unknown; bytes: number }> {
+class InvalidCatalogResponse extends Error {}
+
+async function boundedJson(fetcher: typeof fetch, url: string, limit: number, signal: AbortSignal,
+  countBytes?: (bytes: number) => void): Promise<unknown> {
   signal.throwIfAborted();
   const response = await fetcher(url, {
     method: "GET", credentials: "omit", redirect: "error", signal,
@@ -232,7 +237,8 @@ async function boundedJson(fetcher: typeof fetch, url: string, limit: number, si
   });
   if (!response.ok || Number(response.headers.get("content-length")) > limit || !response.body) {
     await response.body?.cancel().catch(() => undefined);
-    throw new Error("MCP catalog response is unavailable or oversized.");
+    if ([408, 425, 429].includes(response.status) || response.status >= 500) throw new Error("MCP catalog is temporarily unavailable.");
+    throw new InvalidCatalogResponse("MCP catalog response is unavailable or oversized.");
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -243,36 +249,32 @@ async function boundedJson(fetcher: typeof fetch, url: string, limit: number, si
       const chunk = await reader.read();
       if (chunk.done) break;
       bytes += chunk.value.byteLength;
+      countBytes?.(chunk.value.byteLength);
       if (bytes > limit) {
         await reader.cancel().catch(() => undefined);
-        throw new Error("MCP catalog response exceeds the size bound.");
+        throw new InvalidCatalogResponse("MCP catalog response exceeds the size bound.");
       }
       chunks.push(chunk.value);
     }
   } finally { reader.releaseLock(); }
-  return { json: JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as unknown, bytes };
+  return JSON.parse(Buffer.concat(chunks, bytes).toString("utf8")) as unknown;
 }
 
-async function loadOfficial(fetcher: typeof fetch, data: FeedData): Promise<void> {
-  const deadline = AbortSignal.timeout(120_000);
-  const seen = new Set<string>();
-  let cursor: string | undefined;
-  let bytes = 0;
-  for (let i = 0; i < OFFICIAL_MAX_PAGES; i++) {
+async function loadOfficial(fetcher: typeof fetch, data: OfficialProgress): Promise<void> {
+  // Bound each request; hundreds of healthy pages need not finish in a single network timeout.
+  while (data.revision < OFFICIAL_MAX_PAGES && data.bytes < OFFICIAL_MAX_BYTES) {
     const url = new URL(OFFICIAL_URL);
     url.searchParams.set("version", "latest");
     url.searchParams.set("limit", String(API_LIMIT));
-    if (cursor !== undefined) url.searchParams.set("cursor", cursor);
-    const result = await boundedJson(fetcher, url.href, Math.min(PAGE_MAX_BYTES, OFFICIAL_MAX_BYTES - bytes),
-      AbortSignal.any([deadline, AbortSignal.timeout(10_000)]));
-    bytes += result.bytes;
-    const envelope = record(result.json);
+    if (data.cursor !== undefined) url.searchParams.set("cursor", data.cursor);
+    const envelope = record(await boundedJson(fetcher, url.href, Math.min(PAGE_MAX_BYTES, OFFICIAL_MAX_BYTES - data.bytes),
+      AbortSignal.timeout(10_000), bytes => { data.bytes += bytes; }));
     const servers = envelope?.servers;
     const next = record(envelope?.metadata)?.nextCursor;
     if (!Array.isArray(servers) || servers.length > API_LIMIT ||
       (envelope?.metadata != null && !record(envelope.metadata)) ||
-      (next != null && (typeof next !== "string" || next.length > 4096 || seen.has(next)))) {
-      throw new Error("MCP registry returned malformed pagination.");
+      (next != null && (typeof next !== "string" || next.length > 4096 || data.seen.has(next)))) {
+      throw new InvalidCatalogResponse("MCP registry returned malformed pagination.");
     }
     for (const server of servers) {
       const listing = officialListing(server);
@@ -281,16 +283,17 @@ async function loadOfficial(fetcher: typeof fetch, data: FeedData): Promise<void
       data.listings.set(listing.name, previous ? preferLatest(previous, listing) : listing);
     }
     data.revision++;
+    data.stalls = 0;
     if (typeof next !== "string" || !next) return;
-    seen.add(next);
-    cursor = next;
+    data.seen.add(next);
+    data.cursor = next;
   }
-  throw new Error("MCP registry census exceeded the page bound.");
+  throw new InvalidCatalogResponse("MCP registry census exceeded its page or byte bound.");
 }
 
 async function loadDocker(fetcher: typeof fetch, data: FeedData): Promise<void> {
   const result = await boundedJson(fetcher, DOCKER_URL, DOCKER_MAX_BYTES, AbortSignal.timeout(15_000));
-  const registry = record(record(result.json)?.registry);
+  const registry = record(record(result)?.registry);
   if (!registry) throw new Error("Docker MCP catalog did not return a registry.");
   const rows = Object.entries(registry);
   if (rows.length > 3_000) throw new Error("Docker MCP catalog exceeded the row bound.");
@@ -487,6 +490,7 @@ export class OfficialMcpCatalog {
   private readonly feeds: Record<Feed, FeedState> = {
     official: { retryAfter: 0, failed: false }, docker: { retryAfter: 0, failed: false }
   };
+  private officialProgress?: OfficialProgress;
   private indexed?: {
     official?: FeedData; officialRevision?: number; officialIncremental: boolean;
     docker?: FeedData; dockerRevision?: number; dockerIncremental: boolean;
@@ -562,35 +566,50 @@ export class OfficialMcpCatalog {
   private sync(force = false): void {
     const now = Date.now();
     if (this.feeds.official.active || this.feeds.docker.active) force = false;
+    if (!this.feeds.official.active && this.officialProgress && now - this.officialProgress.startedAt >= STALE_MS) {
+      this.officialProgress = undefined;
+      this.feeds.official.retryAfter = 0;
+    }
     for (const feed of ["official", "docker"] as const) {
       const state = this.feeds[feed];
       if (state.cached && now - state.cached.at >= STALE_MS) state.cached = undefined;
       if (state.active || (!force && (now < state.retryAfter ||
         (!state.failed && state.cached && now - state.cached.at < FRESH_MS)))) continue;
-      const data: FeedData = { listings: new Map(), revision: 0 };
+      const progress = feed === "official" ? (this.officialProgress ??= {
+        listings: new Map(), revision: 0, seen: new Set(), bytes: 0, stalls: 0, startedAt: now
+      }) : undefined;
+      const data: FeedData = progress ?? { listings: new Map(), revision: 0 };
       state.active = data;
-      const load = feed === "official" ? loadOfficial : loadDocker;
-      void load(this.fetcher, data).then(() => {
-        state.cached = { data, at: Date.now() };
+      const load = progress ? loadOfficial(this.fetcher, progress) : loadDocker(this.fetcher, data);
+      void load.then(() => {
+        state.cached = { data: { listings: data.listings, revision: data.revision }, at: Date.now() };
+        if (progress) this.officialProgress = undefined;
         state.active = undefined;
         state.retryAfter = 0;
         state.failed = false;
-      }, () => {
+      }, error => {
         state.active = undefined;
-        state.retryAfter = Date.now() + RETRY_MS;
         state.failed = true;
+        const invalid = progress && (error instanceof InvalidCatalogResponse || error instanceof SyntaxError);
+        if (invalid) this.officialProgress = undefined;
+        // Invalid/capped generations require a fresh explicit refresh. Repeated network failures
+        // pause automatic retries, but a manual refresh can still resume a valid checkpoint.
+        state.retryAfter = invalid || (progress && ++progress.stalls >= MAX_STALLED_ATTEMPTS)
+          ? Infinity : Date.now() + RETRY_MS;
       });
     }
   }
 
   private status(feed: Feed): Status {
     const state = this.feeds[feed];
-    return state.active ? "syncing" : !state.cached ? "unavailable" :
+    const progress = feed === "official" ? this.officialProgress : undefined;
+    if (state.active || (progress && Number.isFinite(state.retryAfter))) return "syncing";
+    return !state.cached ? (progress?.revision ? "stale" : "unavailable") :
       state.failed || Date.now() - state.cached.at >= FRESH_MS ? "stale" : "ready";
   }
 
   private catalog(): Catalog {
-    const official = this.feeds.official.cached?.data ?? this.feeds.official.active;
+    const official = this.feeds.official.cached?.data ?? this.officialProgress;
     const docker = this.feeds.docker.cached?.data ?? this.feeds.docker.active;
     const officialIncremental = !!official && official === this.feeds.official.active;
     const dockerIncremental = !!docker && docker === this.feeds.docker.active;

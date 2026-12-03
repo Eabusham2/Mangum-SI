@@ -676,7 +676,7 @@ def evaluate(manager, candidate_id, *, cancel_check=None):
         if practice_candidate:
             practice_training = manager._load_practice_training(candidate_id, record, baseline,
                 state_checksum=record["candidateStateChecksum"], metadata_sha256=source.source.metadata_sha256,
-                candidate=candidate, signature=geometry, cancel_check=cancelled)
+                candidate=candidate, signature=geometry, cancel_check=cancel_check)
         from .ultra_native_runtime import ultra_native_runtime_audit
         audit = ultra_native_runtime_audit(actual_native_host(candidate).result.module)
         readings = candidate.resource_policy.status()

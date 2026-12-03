@@ -1,11 +1,12 @@
 import { constants, watch, type FSWatcher, type BigIntStats } from "node:fs";
-import { chmod, link as linkFile, lstat, mkdir, open, opendir, realpath, rename, rm, statfs } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, opendir, realpath, rename, rm, statfs } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, sep, win32 } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { TextDecoder } from "node:util";
 import type { BrainDocument } from "../shared/types";
 import { profileRecord, profileRevision, type LinkedObsidianVaultStatus } from "../shared/userProfile";
 import type { UserProfileResourceAdmission } from "./userProfileService";
+import { publishNewFile } from "./publishNewFile";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -58,6 +59,9 @@ export class LinkedObsidianVaultService {
   private error?: string;
   private disposed = false;
   private hashes = new Map<string, { key: string; sha256: string }>();
+  // Writes are serialized. Only a no-hardlink copy exposes a name before it
+  // is complete; withhold that one inode from direct and watcher-driven reads.
+  private pendingCreate?: { path: string; info?: BigIntStats };
   constructor(private readonly options: LinkedObsidianVaultServiceOptions) {}
   private async resourceWork<T>(work: () => Promise<T>): Promise<T> {
     await this.ensure();
@@ -201,6 +205,15 @@ export class LinkedObsidianVaultService {
     await assertCurrent?.();
     if (access.token !== this.token(access.brainId) || !this.state.root) throw denied();
   }
+  private async isPendingCreate(path: string, info: BigIntStats): Promise<boolean> {
+    const pending = this.pendingCreate;
+    if (!pending) return false;
+    if (path === pending.path) return true;
+    // Resolve aliases even in the interval between exclusive open and fstat.
+    const held = pending.info ?? await lstat(pending.path, { bigint: true }).catch(error => { if (!absent(error)) throw error; });
+    if (held && held.ino !== 0n) return held.dev === info.dev && held.ino === info.ino;
+    return path.normalize().toLowerCase() === pending.path.normalize().toLowerCase();
+  }
   private async scan(root: Root): Promise<{ notes: Note[]; directories: string[]; fingerprint: string }> {
     await this.verifyRoot(root);
     const stack = [root.path], notes: Note[] = [], directories: string[] = []; let retained = 0;
@@ -214,7 +227,7 @@ export class LinkedObsidianVaultService {
           const entry = await entries.read(); if (!entry) break;
           if (entry.name.startsWith(".") || OMIT.has(entry.name)) continue;
           const absolute = join(directory, entry.name), info = await lstat(absolute, { bigint: true });
-          if (info.isSymbolicLink()) continue;
+          if (info.isSymbolicLink() || this.pendingCreate && await this.isPendingCreate(absolute, info)) continue;
           const path = relative(root.path, absolute).split(sep).join("/");
           if (info.isDirectory()) { retained += directory.length * 2 + entry.name.length * 2 + 256; await this.memory(retained + CHUNK, "retain linked-vault directory metadata", retained - directory.length * 2 - entry.name.length * 2 - 256); stack.push(absolute); }
           else if (info.isFile() && info.nlink === 1n && TEXT.has(extname(entry.name).toLowerCase())) {
@@ -233,7 +246,7 @@ export class LinkedObsidianVaultService {
   }
   private async file(root: Root, path: string, text: boolean) {
     await this.parents(root, path); const absolute = join(root.path, path), info = await lstat(absolute, { bigint: true });
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n) throw changed();
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1n || this.pendingCreate && await this.isPendingCreate(absolute, info)) throw changed();
     const size = exact(Number(info.size)); await this.memory((text ? size * 4 : Math.min(size, CHUNK)) + CHUNK, "read linked-vault note");
     const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
@@ -335,18 +348,19 @@ export class LinkedObsidianVaultService {
         this.hashes.set(path, { key: fileKey(note.info), sha256: note.sha256 });
         return { vaultName: access.root.name, sourceId: this.sourceId(access.root), revision: this.state.revision, path, text: note.text!, sha256: note.sha256 };
       }
-      const frame = await this.scan(access.root), notes: LinkedObsidianVaultManifest["notes"] = [];
+      const frame = await this.scan(access.root), notes: LinkedObsidianVaultManifest["notes"] = [], present = new Set<string>();
       for (const note of frame.notes) {
         const key = fileKey(note.info), cached = this.hashes.get(note.path);
         const actual = cached?.key === key ? undefined : await this.file(access.root, note.path, false);
         if (actual && !same(actual.info, note.info)) throw changed();
         const hash = actual?.sha256 ?? cached!.sha256;
-        await this.memory(notes.length * 256 + 1024, "return linked-vault content-hash manifest", notes.length * 256);
+        await this.memory(notes.length * 320 + 1024, "return linked-vault content-hash manifest", notes.length * 320);
+        present.add(note.path);
         this.hashes.set(note.path, { key, sha256: hash }); notes.push({ path: note.path, bytes: note.bytes, sha256: hash });
       }
       for (const note of frame.notes) if (!same(note.info, await lstat(note.absolute, { bigint: true }))) throw changed();
       await this.current(access, assertCurrent); await this.refresh(access.root, frame); await this.current(access, assertCurrent);
-      for (const key of this.hashes.keys()) if (!frame.notes.some(note => note.path === key)) this.hashes.delete(key);
+      for (const key of this.hashes.keys()) if (!present.has(key)) this.hashes.delete(key);
       return { vaultName: access.root.name, sourceId: this.sourceId(access.root), revision: this.state.revision, notes };
     });
   }
@@ -362,6 +376,7 @@ export class LinkedObsidianVaultService {
       const observed = initial ? await this.file(access.root, path, false) : undefined;
       if (observed && observed.sha256 !== expectedHash) throw conflict();
       const bytes = Buffer.byteLength(text, "utf8"); await this.memory(text.length * 2 + bytes + CHUNK, "stage linked-vault note write", text.length * 2);
+      const sha256 = sha(text);
       await this.options.resources?.checkWrite?.(bytes);
       const disk = await statfs(dirname(target), { bigint: true }); if (disk.bavail * disk.bsize < BigInt(bytes)) throw resources();
       const temporary = join(dirname(target), `.omni-vault-${randomUUID()}.tmp`); let created = false;
@@ -381,7 +396,19 @@ export class LinkedObsidianVaultService {
         if (observed ? !final || !same(final, observed.info) || final.isSymbolicLink() : Boolean(final)) throw conflict();
         if (access.token !== this.token(brainId) || !this.state.root) throw denied();
         if (observed) await rename(temporary, target);
-        else { try { await linkFile(temporary, target); } catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw conflict(); throw error; } }
+        else {
+          try {
+            const pending: { path: string; info?: BigIntStats } = { path: target };
+            await publishNewFile(temporary, target, { bytes, sha256, beforeCopy: async () => {
+              await this.options.resources?.checkWrite?.(bytes); this.pendingCreate = pending;
+            }, prepareCopy: async file => { pending.info = await file.stat({ bigint: true }); }, assertCurrent: async () => {
+              await this.parents(access.root, path); await this.current(access, assertCurrent);
+            } });
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException).code;
+            if (code === "EEXIST") throw conflict(); if (code === "ESTALE") throw changed(); throw error;
+          } finally { this.pendingCreate = undefined; }
+        }
       } finally { if (created) await rm(temporary, { force: true }); }
       this.hashes.delete(path);
       let warning: string | undefined;
@@ -390,7 +417,7 @@ export class LinkedObsidianVaultService {
         warning = "The note was saved. Live-vault status could not refresh yet; it will retry on the next update.";
         this.error = warning; this.schedule();
       }
-      return { path, sha256: sha(text), revision: this.state.revision, ...(warning ? { warning } : {}) };
+      return { path, sha256, revision: this.state.revision, ...(warning ? { warning } : {}) };
     }));
     this.writeTail = operation; return operation;
   }

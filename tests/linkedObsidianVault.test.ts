@@ -1,6 +1,6 @@
 /** Real local note files/watchers with metadata-only fake brains. No neural runs. */
 import { createHash } from "node:crypto";
-import { link, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,11 @@ import { LinkedObsidianVaultService, type LinkedObsidianVaultManifest, type Link
 import type { BrainDocument } from "../src/shared/types";
 import type { UserProfileResourceAdmission } from "../src/main/userProfileService";
 
+vi.mock("node:fs/promises", async original => {
+  const actual = await original<typeof import("node:fs/promises")>();
+  return { ...actual, link: vi.fn(actual.link), open: vi.fn(actual.open) };
+});
+const noHardlinks = () => Object.assign(new Error("Hardlinks unsupported"), { code: "EPERM" });
 const roots: string[] = [], services: LinkedObsidianVaultService[] = [];
 afterEach(async () => { for (const service of services.splice(0)) service.dispose(); for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true }); });
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -110,6 +115,28 @@ describe("private linked Obsidian note scope", () => {
     await f.service.unlink(); expect(await f.service.status("personal")).toMatchObject({ linked: false, enabled: false });
     await expect(f.service.read("personal")).rejects.toThrow(/Enable vault access/);
   });
+  it("looks up each current path a bounded number of times when pruning the manifest hash cache", async () => {
+    const f = await fixture(), count = 48;
+    await Promise.all(Array.from({ length: count }, (_, i) => writeFile(join(f.directory, `note-${i}.md`), String(i))));
+    await f.service.link(f.directory); await f.service.setEnabled("personal", true);
+    await f.service.read("personal");
+    await rm(join(f.directory, "note-0.md"));
+    // Count actual metadata accesses, not elapsed time, so this complexity bound is machine-independent.
+    const scanner = f.service as unknown as { scan(root: unknown): Promise<{ notes: Array<{ path: string }> }> };
+    const scan = scanner.scan.bind(scanner); let pathReads = 0;
+    vi.spyOn(scanner, "scan").mockImplementation(async root => {
+      const frame = await scan(root);
+      for (const note of frame.notes) {
+        const path = note.path;
+        Object.defineProperty(note, "path", { get: () => { pathReads++; return path; } });
+      }
+      return frame;
+    });
+    const manifest = await f.service.read("personal") as LinkedObsidianVaultManifest;
+    expect(manifest.notes).toHaveLength(count - 1);
+    expect(manifest.notes.map(note => note.path)).not.toContain("note-0.md");
+    expect(pathReads).toBeLessThan(count * 10);
+  });
   it("requires optimistic hashes, creates without overwrite, and preserves an existing note's permissions", async () => {
     const f = await fixture(); await writeFile(join(f.directory, "note.md"), "Original", { mode: 0o640 });
     await f.service.link(f.directory); await f.service.setEnabled("personal", true);
@@ -130,6 +157,75 @@ describe("private linked Obsidian note scope", () => {
     expect(await readFile(join(f.directory, "note.md"), "utf8")).toBe("Original"); expect(await readdir(f.directory)).toEqual(["note.md"]);
     // The permission callback can inspect its own current scope without a lock cycle.
     await expect(f.service.read("personal", "note.md", async () => { await f.service.accessRevision("personal"); })).resolves.toMatchObject({ text: "Original" });
+  });
+  it("creates private Unicode notes without hardlinks and refuses a racing note", async () => {
+    const f = await fixture(), path = join(f.directory, "new.md"), text = "\ufeff🌊\r\n[[Note]]";
+    await f.service.link(f.directory); await f.service.setEnabled("personal", true);
+    vi.mocked(link).mockRejectedValueOnce(noHardlinks());
+    await expect(f.service.write("personal", { path: "new.md", text, expectedHash: null })).resolves.toMatchObject({ sha256: hash(text) });
+    expect(await readFile(path, "utf8")).toBe(text);
+    if (process.platform !== "win32") expect((await stat(path)).mode & 0o777).toBe(0o600);
+    vi.mocked(link).mockImplementationOnce(async (_source, target) => {
+      await writeFile(target, "racing human note", { flag: "wx" }); throw noHardlinks();
+    });
+    await expect(f.service.write("personal", { path: "race.md", text: "AI note", expectedHash: null })).rejects.toMatchObject({ code: "conflict" });
+    expect(await readFile(join(f.directory, "race.md"), "utf8")).toBe("racing human note");
+    expect((await readdir(f.directory)).sort()).toEqual(["new.md", "race.md"]);
+  });
+  it("leaves a replacement note intact when permission is revoked during a fallback copy", async () => {
+    const f = await fixture(), path = join(f.directory, "new.md");
+    await f.service.link(f.directory); await f.service.setEnabled("personal", true);
+    vi.mocked(link).mockRejectedValueOnce(noHardlinks());
+    const guard = async () => {
+      if (await stat(path).then(() => true, () => false)) {
+        await rename(path, join(f.directory, "displaced.md"));
+        await writeFile(path, "human replacement", { flag: "wx" });
+        throw new Error("permission revoked");
+      }
+    };
+    await expect(f.service.write("personal", { path: "new.md", text: "AI note", expectedHash: null }, guard)).rejects.toThrow("permission revoked");
+    expect(await readFile(path, "utf8")).toBe("human replacement");
+    expect((await readdir(f.directory)).sort()).toEqual(["displaced.md", "new.md"]);
+  });
+  it("keeps a partial fallback copy out of sync manifests and direct reads without blocking unrelated notes", async () => {
+    const f = await fixture(), path = join(await realpath(f.directory), "new.md"), text = "complete\n".repeat(65536);
+    await writeFile(join(f.directory, "other.md"), "unchanged");
+    await f.service.link(f.directory); await f.service.setEnabled("personal", true);
+    vi.mocked(link).mockRejectedValueOnce(noHardlinks());
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let pause!: () => void, resume!: () => void;
+    const paused = new Promise<void>(resolve => { pause = resolve; }), resumed = new Promise<void>(resolve => { resume = resolve; });
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const file = await actual.open(...args);
+      if (String(args[0]) === path && args[1] === "wx+") {
+        const write = file.writeFile.bind(file);
+        file.writeFile = async (...data) => {
+          const first = Buffer.from("part"); await file.write(first, 0, first.length, 0);
+          pause(); await resumed; return write(...data);
+        };
+      }
+      return file;
+    });
+    const saving = f.service.write("personal", { path: "new.md", text, expectedHash: null });
+    try {
+      await Promise.race([paused, saving.then(() => { throw new Error("Did not pause during the copy"); })]);
+      expect(await readFile(path, "utf8")).toBe("part");
+      const manifest = await f.service.read("personal") as LinkedObsidianVaultManifest;
+      expect(manifest.notes.map(note => note.path)).toEqual(["other.md"]);
+      await expect(f.service.read("personal", "new.md")).rejects.toMatchObject({ code: "changed" });
+      await expect(f.service.read("personal", "other.md")).resolves.toMatchObject({ text: "unchanged" });
+    } finally { resume(); await saving; vi.mocked(open).mockReset(); }
+    expect(await f.service.read("personal", "new.md")).toMatchObject({ text, sha256: hash(text) });
+  });
+  it("rechecks storage admission for the fallback copy in addition to note staging", async () => {
+    const text = "a".repeat(6789); let admissions = 0;
+    const f = await fixture({ checkWrite: async bytes => {
+      if (bytes === text.length && ++admissions === 2) throw Object.assign(new Error("disk quota exceeded"), { code: "ENOSPC" });
+    } });
+    await f.service.link(f.directory); await f.service.setEnabled("personal", true);
+    vi.mocked(link).mockRejectedValueOnce(noHardlinks());
+    await expect(f.service.write("personal", { path: "new.md", text, expectedHash: null })).rejects.toMatchObject({ code: "resources" });
+    expect(await readdir(f.directory)).toEqual([]);
   });
   it.skipIf(process.platform === "win32")("rejects traversal, hidden/config, symlink and hardlinked note access", async () => {
     const f = await fixture(); await f.service.link(f.directory); await f.service.setEnabled("personal", true);

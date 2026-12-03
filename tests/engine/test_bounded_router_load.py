@@ -52,6 +52,16 @@ class BoundedRouterLoadFixtures(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
 
+    def test_restored_basic_block_receipt_binds_the_saved_tile(self):
+        from omni_core import basic_router as router
+        from omni_core.basic_router_layout import BasicRouterDeclaration
+
+        topology = SimpleNamespace(declaration=BasicRouterDeclaration("decoder.router", 8, 65))
+        owner, source = torch.nn.Module(), torch.nn.Module()
+        receipt = router.BasicRestoredRouterBlock(router._KEY, self, topology, "r1_c0", owner, source)
+        self.assertIs(router.require_restored_router_block(receipt, topology).owner, owner)
+        self.assertEqual(receipt.recipe.qualified_name, "decoder.router.synapses.blocks.r1_c0")
+
     def state(self, owner):
         values = {"router." + name: value.clone() for name, value in owner.state_dict().items()}
         for name, value in values.items():

@@ -1,12 +1,19 @@
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, statfs, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DesktopUpdateService, desktopUpdateAssetName, type DesktopUpdateMode } from "../src/main/desktopUpdates";
 import { assertDesktopUpdateKeepsSavedData, desktopUpdateMode, prepareDesktopUpdateInstall, registerDesktopUpdatesIpc } from "../src/main/desktopUpdateIntegration";
 import { IPC } from "../src/shared/ipc";
 
+vi.mock("node:fs/promises", async original => {
+  const actual = await original<typeof import("node:fs/promises")>();
+  return { ...actual, link: vi.fn(actual.link), statfs: vi.fn(actual.statfs) };
+});
+const noHardlinks = () => Object.assign(new Error("Hardlinks unsupported"), { code: "ENOTSUP" });
 const repository = "https://github.com/Eabusham2/Omni-AGI/releases/download/v2.1.0/";
 const archiveName = "Omni.AGI.Studio-2.1.0-Windows-arm64.zip";
 const archive = "verified portable update payload";
@@ -231,6 +238,56 @@ describe("desktop stable release updates", () => {
     expect(await f.service.savePackage()).toMatchObject({ phase: "error" });
     expect(await readdir(f.output)).toEqual([]);
     expect(f.requestQuit).not.toHaveBeenCalled();
+  });
+
+  it("saves complete private package bytes without hardlinks, retaining Mac quarantine", async () => {
+    const f = await fixture({ mode: "mac-portable-workspace", portablePackage: true });
+    await f.service.check(); await f.service.download();
+    vi.mocked(link).mockRejectedValueOnce(noHardlinks());
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/package saved/i) });
+    const path = join(f.output, f.name);
+    expect(await readdir(f.output)).toEqual([f.name]);
+    expect(await readFile(path, "utf8")).toBe(archive);
+    if (process.platform !== "win32") expect((await stat(path)).mode & 0o777).toBe(0o600);
+    if (process.platform === "darwin") {
+      const { stdout } = await promisify(execFile)("/usr/bin/xattr", ["-p", "com.apple.quarantine", path]);
+      expect(stdout.trim()).toMatch(/^0081;[0-9a-f]+;Omni AGI Studio;$/);
+    }
+  });
+
+  it("does not overwrite a racing package on a destination without hardlinks", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true });
+    await f.service.check(); await f.service.download();
+    vi.mocked(link).mockImplementationOnce(async (_source, target) => {
+      await writeFile(target, "racing local file", { flag: "wx" });
+      throw noHardlinks();
+    });
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/already exists/i) });
+    expect(await readdir(f.output)).toEqual([f.name]);
+    expect(await readFile(join(f.output, f.name), "utf8")).toBe("racing local file");
+  });
+
+  it("never leaves changed package bytes under the published name when hardlinks are unavailable", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true });
+    await f.service.check(); await f.service.download();
+    vi.mocked(link).mockImplementationOnce(async (source) => {
+      await writeFile(source, "x".repeat(archive.length)); throw noHardlinks();
+    });
+    expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/could not save/i) });
+    expect(await readdir(f.output)).toEqual([]);
+  });
+
+  it("requires space for the fallback copy after staging the package on the destination", async () => {
+    const f = await fixture({ mode: "linux-portable-workspace", portablePackage: true });
+    await f.service.check(); await f.service.download();
+    vi.mocked(link).mockRejectedValueOnce(noHardlinks());
+    const actual = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const disk = await actual.statfs(f.output, { bigint: true });
+    vi.mocked(statfs).mockResolvedValueOnce(Object.assign(disk, { bavail: 0n }));
+    try {
+      expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/could not save|disk space/i) });
+      expect(await readdir(f.output)).toEqual([]);
+    } finally { vi.mocked(statfs).mockReset(); }
   });
 
   it("leases the exact verified portable download for extraction and never hands off an in-place installer", async () => {

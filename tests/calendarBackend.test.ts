@@ -8,6 +8,7 @@ import { CalendarService, type CalendarServiceOptions } from "../src/main/calend
 import { SecureSecretStore } from "../src/main/secureSecretStore";
 import { calendarOAuthScopes, type CalendarAuthorizationRequest, type CalendarAuthorizationResult } from "../src/main/calendarOAuth";
 import { calendarStableId } from "../src/main/calendarProvider";
+import { calendarIcsSummary } from "../src/main/calendarCaldav";
 
 const roots: string[] = [], services: CalendarService[] = [];
 afterEach(async () => { for (const service of services.splice(0)) await service.shutdown(); for (const root of roots.splice(0)) await rm(root, { force: true, recursive: true }); });
@@ -64,6 +65,20 @@ async function fixture(provider: "google" | "outlook" = "google", readOnly = tru
 }
 
 describe("Calendar account service (fake OAuth/provider only; no real accounts or brains)", () => {
+  it("summarizes one CalDAV event without borrowing fields from recurrence overrides", () => {
+    const master = ["BEGIN:VEVENT", "UID:team", "SUMMARY:Weekly sync", "DTSTART:20261201T090000Z",
+      "DTEND:20261201T093000Z", "RRULE:FREQ=WEEKLY", "END:VEVENT"];
+    const override = ["BEGIN:VEVENT", "UID:team", "RECURRENCE-ID:20261208T090000Z", "SUMMARY:Rescheduled",
+      "LOCATION:Annex", "DTSTART:20261208T150000Z", "END:VEVENT"];
+    const calendar = (...events: string[][]) => ["BEGIN:VCALENDAR", "VERSION:2.0", ...events.flat(), "END:VCALENDAR"].join("\r\n");
+    for (const source of [calendar(master, override), calendar(override, master)]) {
+      expect(calendarIcsSummary(source)).toMatchObject({ title: "Weekly sync", start: "20261201T090000Z",
+        end: "20261201T093000Z", location: "", eventCount: 2, recurring: true, calendarData: source });
+    }
+    const cancelled = ["BEGIN:VEVENT", "UID:team", "RECURRENCE-ID:20261215T090000Z", "STATUS:CANCELLED", "END:VEVENT"];
+    expect(calendarIcsSummary(calendar(override, cancelled))).toMatchObject({ title: "Rescheduled", start: "20261208T150000Z",
+      end: undefined, location: "Annex", eventCount: 2, recurring: true });
+  });
   it("saves trusted client settings without connecting, and defaults are explicit read-only", async () => {
     const f = await fixture(); expect(await f.service.list()).toEqual([]);
     const saved = await f.service.save(settings()); expect(saved).toMatchObject({ connected: false, readOnly: true, revision: 1, credentialPersistence: "session" });
