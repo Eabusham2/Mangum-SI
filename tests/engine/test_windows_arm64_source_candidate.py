@@ -274,7 +274,7 @@ class WindowsArm64SourceCandidateTests(unittest.TestCase):
                 script["adapt_arrow_bzip2"](source)
             self.assertEqual(path.read_text(), changed)
 
-    @unittest.skipUnless(shutil.which("cmake"), "CMake is needed for the no-compiler command boundary fixture")
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "CMake/Ninja are needed for the no-compiler command fixture")
     def test_bzip2_uses_native_nmake_msvc_library_and_keeps_source_hash(self):
         script = self.candidate()
         self.assertIn("adapt_arrow_bzip2", script)
@@ -288,41 +288,56 @@ class WindowsArm64SourceCandidateTests(unittest.TestCase):
             native = source / "native tools"
             put(native, "nmake.exe", b"not executed by this fixture")
             (native / "nmake.exe").chmod(0o755)
-            driver = source / "fixture.cmake"
+            build = source / "build"
+            driver = source / "CMakeLists.txt"
             driver.write_text('''
+cmake_minimum_required(VERSION 3.25)
+project(bzip2_command_fixture LANGUAGES NONE)
+include(ExternalProject)
+set(CMAKE_BUILD_TYPE Release)
+set(EP_COMMON_OPTIONS LOG_BUILD 1 LOG_INSTALL 1 LOG_DOWNLOAD 1 LOG_OUTPUT_ON_FAILURE 1)
 set(CMAKE_C_COMPILER "''' + (native / "cl.exe").as_posix() + '''")
 set(EP_C_FLAGS "/DWIN32 /D_WINDOWS")
 set(EP_C_FLAGS_RELEASE "/O2 /MD /DNDEBUG")
+set(CMAKE_STATIC_LIBRARY_PREFIX "")
 set(CMAKE_STATIC_LIBRARY_SUFFIX ".lib")
 set(ARROW_BZIP2_SOURCE_URL "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz")
 set(ARROW_BZIP2_BUILD_SHA256_CHECKSUM "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269")
-function(externalproject_add)
-  cmake_parse_arguments(EP "" "CONFIGURE_COMMAND;BUILD_IN_SOURCE;INSTALL_DIR;URL_HASH"
-    "BUILD_COMMAND;INSTALL_COMMAND;URL;BUILD_BYPRODUCTS" ${ARGN})
-  foreach(field BUILD_COMMAND INSTALL_COMMAND URL URL_HASH BUILD_BYPRODUCTS)
-    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${field}.txt" "${EP_${field}}")
-  endforeach()
-endfunction()
-foreach(operation add_library set_target_properties target_include_directories add_dependencies)
-  cmake_language(EVAL CODE "function(${operation})\nendfunction()")
-endforeach()
-function(target_compile_definitions)
-  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/definitions.txt" "${ARGN}")
-endfunction()
 include("''' + path.as_posix() + '''")
 build_bzip2()
+foreach(field INSTALL_COMMAND URL URL_HASH BUILD_BYPRODUCTS)
+  get_target_property(value bzip2_ep "_EP_${field}")
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${field}.txt" "${value}")
+endforeach()
+get_target_property(value BZip2::BZip2 INTERFACE_COMPILE_DEFINITIONS)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/definitions.txt" "${value}")
 ''', encoding="utf-8")
-            subprocess.run([shutil.which("cmake"), "-P", driver], cwd=source, check=True, capture_output=True, text=True, timeout=15)
-            command = (source / "BUILD_COMMAND.txt").read_text().split(";")
+            subprocess.run([shutil.which("cmake"), "-G", "Ninja", "-S", source, "-B", build,
+                            "-DCMAKE_MAKE_PROGRAM=" + shutil.which("ninja")],
+                           check=True, capture_output=True, text=True, timeout=15)
+            logged_build = next(build.rglob("bzip2_ep-build-Release.cmake"))
+            # Execute the real LOG_BUILD wrapper, stopping only at process launch.
+            # This catches an embedded quote being reparsed by generated CMake.
+            capture = source / "capture.cmake"
+            capture.write_text('''
+function(execute_process)
+  cmake_parse_arguments(PROCESS "" "RESULT_VARIABLE;OUTPUT_FILE;ERROR_FILE;WORKING_DIRECTORY" "COMMAND" ${ARGN})
+  file(WRITE "''' + (build / "BUILD_COMMAND.txt").as_posix() + '''" "${PROCESS_COMMAND}")
+  set(${PROCESS_RESULT_VARIABLE} 0 PARENT_SCOPE)
+endfunction()
+include("''' + logged_build.as_posix() + '''")
+''', encoding="utf-8")
+            result = subprocess.run([shutil.which("cmake"), "-P", capture], check=True, capture_output=True, text=True, timeout=15)
+            command = (build / "BUILD_COMMAND.txt").read_text().split(";")
             self.assertEqual(command, [(native / "nmake.exe").as_posix(), "/nologo", "/f", "makefile.msc", "lib",
-                                       'CC="' + (native / "cl.exe").as_posix() + '"',
                                        "CFLAGS=/DWIN32 /D_WINDOWS /O2 /MD /DNDEBUG -DBZ_EXPORT -D_FILE_OFFSET_BITS=64"])
-            install = (source / "INSTALL_COMMAND.txt").read_text().split(";")
+            self.assertEqual(result.stderr, "")
+            install = (build / "INSTALL_COMMAND.txt").read_text().split(";")
             self.assertIn("<SOURCE_DIR>/libbz2.lib", install)
-            self.assertIn((source / "bzip2_ep-install/lib/bz2.lib").as_posix(), install)
+            self.assertIn((build / "bzip2_ep-install/lib/bz2.lib").as_posix(), install)
             self.assertIn("<SOURCE_DIR>/bzlib.h", install)
-            self.assertEqual((source / "URL_HASH.txt").read_text(), "SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269")
-            self.assertEqual((source / "definitions.txt").read_text(), "BZip2::BZip2;INTERFACE;BZ_EXPORT")
+            self.assertEqual((build / "URL_HASH.txt").read_text(), "SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269")
+            self.assertEqual((build / "definitions.txt").read_text(), "BZ_EXPORT")
 
     def test_official_runtime_candidates_keep_the_same_package_closure(self):
         script = self.candidate()

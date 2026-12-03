@@ -153,6 +153,8 @@ def adapt_arrow_bzip2(source):
     end = macro.index('\n\n  file(MAKE_DIRECTORY', start)
     # bzip2 1.0.8's native makefile.msc builds libbz2.lib, not libbz2.a.
     # Keep Arrow's source URLs/hash, release CRT flags and expected bz2.lib path.
+    # Its default CC=cl uses the validated native tools PATH; embedded CC quotes
+    # would be reparsed incorrectly by ExternalProject's LOG_BUILD wrapper.
     recipe = r'''  get_filename_component(BZIP2_MSVC_BIN "${CMAKE_C_COMPILER}" DIRECTORY)
   find_program(BZIP2_NMAKE NAMES nmake.exe PATHS "${BZIP2_MSVC_BIN}"
                NO_DEFAULT_PATH REQUIRED)
@@ -161,7 +163,6 @@ def adapt_arrow_bzip2(source):
                       CONFIGURE_COMMAND ""
                       BUILD_IN_SOURCE 1
                       BUILD_COMMAND "${BZIP2_NMAKE}" /nologo /f makefile.msc lib
-                                    "CC=\"${CMAKE_C_COMPILER}\""
                                     "CFLAGS=${EP_C_FLAGS} ${EP_C_FLAGS_RELEASE} -DBZ_EXPORT -D_FILE_OFFSET_BITS=64"
                       INSTALL_COMMAND "${CMAKE_COMMAND}" -E make_directory
                                       "${BZIP2_PREFIX}/lib" "${BZIP2_PREFIX}/include"

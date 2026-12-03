@@ -14,10 +14,16 @@ import { snapshotLearningWorkspace } from "../src/main/learningWorkspacePortabil
 import { validateApiTeacherMediaArchiveSources } from "../src/main/apiTeacherMediaArchive";
 import { BrainService } from "../src/main/brainService";
 import type { ApiTeacherMediaLesson, ApiTeacherMediaKind, ApiTeacherMediaCoverage } from "../src/shared/apiTeacherMedia";
-import type { RuntimeJobEvent } from "../src/shared/types";
+import type { ApiTeacherDurableJobDetails, RuntimeJob, RuntimeJobEvent } from "../src/shared/types";
 
 const roots: string[] = [];
-afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
+const services: ApiTeacherTrainingService[] = [];
+afterEach(async () => {
+  // Assertions and waits can fail while a job or its activity-log writer still
+  // owns SQLite handles. Drain both before removing their workspace on Windows.
+  await Promise.all(services.splice(0).map(service => service.close()));
+  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
+});
 async function temporary() { const root = await mkdtemp(join(tmpdir(), "omni-teacher-media-")); roots.push(root); return root; }
 const bytes = {
   image: Buffer.from([137,80,78,71,13,10,26,10,0,0,0,0]),
@@ -53,13 +59,28 @@ async function fixture() {
     learnStructuredExperience: text, learnTeacherMediaExperience: learn } as never,
   { get: async (id: string) => id === "teacher:gemini" ? input.credential : undefined, persistence: () => "encrypted" } as never,
   { brainRoot: async () => root, admitWrite: async () => undefined, admitMetadata }, fetcher as never);
+  services.push(service);
   const request = { brainId: "brain-a", requestId: "stable-media-submit", provider: "gemini" as const, model: input.model,
     prompts: [input.prompt], responseModalities: ["text", "image", "audio", "video"] as Array<"text"|ApiTeacherMediaKind> };
   return { root, fetcher, learn, text, service, request, admitMetadata };
 }
-async function waitState(f: Awaited<ReturnType<typeof fixture>>, state: string) {
-  await vi.waitFor(async () => expect((await f.service.details("brain-a", (await f.service.list("brain-a"))[0]!.id)).state).toBe(state), { timeout: 3000 });
-  return f.service.details("brain-a", (await f.service.list("brain-a"))[0]!.id);
+async function waitState(service: ApiTeacherTrainingService, state: ApiTeacherDurableJobDetails["state"], run: () => Promise<RuntimeJob>) {
+  // Subscribe before start/resume so immediate completion is retained. The
+  // owner publishes terminal events only after committing its durable state;
+  // the test deadline bounds this wait without a shorter SQLite polling race.
+  const jobEvents = on(service, "event");
+  try {
+    const job = await run();
+    for await (const [received] of jobEvents) {
+      const current = (received as RuntimeJobEvent).job;
+      if (current.brainId !== job.brainId || current.id !== job.id) continue;
+      if (!["complete", "failed", "cancelled"].includes(current.state)) continue;
+      const details = await service.details(job.brainId, job.id);
+      expect(details.state, `Media fixture ended ${details.state}: ${details.error ?? current.label}`).toBe(state);
+      return { job, details };
+    }
+    throw new Error(`Media fixture ended before publishing ${state}.`);
+  } finally { await jobEvents.return?.(); }
 }
 
 describe("typed API-teacher media custody", () => {
@@ -94,7 +115,7 @@ describe("typed API-teacher media custody", () => {
     expect(await readApiTeacherResponseEnvelope(root, envelope, {})).toEqual(body());
   });
   it("drives the existing teacher job into the real media consumer seam and records actual coverage, not text labels", async () => {
-    const f = await fixture(); const job = await f.service.start(f.request), details = await waitState(f, "complete");
+    const f = await fixture(), { job, details } = await waitState(f.service, "complete", () => f.service.start(f.request));
     expect(f.fetcher).toHaveBeenCalledOnce(); expect(f.learn).toHaveBeenCalledOnce(); expect(f.text).not.toHaveBeenCalled();
     expect(details.items[0]).toMatchObject({ state: "complete", responseEnvelope: { sha256: expect.any(String) },
       mediaLesson: { parts: [{ type: "text" }, { type: "image" }, { type: "audio" }, { type: "video" }] },
@@ -106,17 +127,18 @@ describe("typed API-teacher media custody", () => {
   it("pauses at selected parsing RAM after response custody and resumes without another billed request", async () => {
     const f = await fixture(); let deny = true;
     f.admitMetadata.mockImplementation(async (_id, _bytes, purpose) => { if (deny && purpose.includes("JSON/inline")) throw new Error("selected family RAM denied"); });
-    const job = await f.service.start(f.request), paused = await waitState(f, "paused");
+    const { job, details: paused } = await waitState(f.service, "paused", () => f.service.start(f.request));
     expect(paused.items[0]?.state).toBe("response-staged"); expect(f.learn).not.toHaveBeenCalled();
-    deny = false; await f.service.resume("brain-a", job.id); await waitState(f, "complete");
+    deny = false; await waitState(f.service, "complete", () => f.service.resume("brain-a", job.id));
     expect(f.fetcher).toHaveBeenCalledOnce(); expect(f.learn).toHaveBeenCalledOnce(); await f.service.close();
   });
   it("requires explicit review of caption-only output and retry reparses custody without re-billing", async () => {
     const f = await fixture(); f.fetcher.mockResolvedValue(new Response(JSON.stringify({ status: "completed", steps: [{ type: "model_output", content: [{ type: "text", text: "This is a video" }] }] })));
-    const job = await f.service.start(f.request), held = await waitState(f, "review-required");
+    const { job, details: held } = await waitState(f.service, "review-required", () => f.service.start(f.request));
     expect(held.items[0]?.state).toBe("response-review"); expect(f.learn).not.toHaveBeenCalled();
     await expect(f.service.resume("brain-a", job.id)).rejects.toThrow(/uncertain/);
-    await f.service.resolveUncertain("brain-a", job.id, 0, "retry"); await f.service.resume("brain-a", job.id); await waitState(f, "review-required");
+    await f.service.resolveUncertain("brain-a", job.id, 0, "retry");
+    await waitState(f.service, "review-required", () => f.service.resume("brain-a", job.id));
     expect(f.fetcher).toHaveBeenCalledOnce(); expect(f.learn).not.toHaveBeenCalled(); await f.service.close();
   });
   it("retains a genuine media-learning ACK when Stop arrives before host receipt publication", async () => {
@@ -131,14 +153,15 @@ describe("typed API-teacher media custody", () => {
   });
   it("never treats a lost native media ACK as proof or silently repeats provider/learning work", async () => {
     const f = await fixture(); f.learn.mockRejectedValueOnce(new Error("ACK lost after possible neural commit"));
-    const job = await f.service.start(f.request), held = await waitState(f, "review-required");
+    const { job, details: held } = await waitState(f.service, "review-required", () => f.service.start(f.request));
     expect(held.items[0]?.state).toBe("learning-uncertain-review");
     await expect(f.service.resume("brain-a", job.id)).rejects.toThrow(/uncertain/);
-    await f.service.resolveUncertain("brain-a", job.id, 0, "retry"); await f.service.resume("brain-a", job.id); await waitState(f, "complete");
+    await f.service.resolveUncertain("brain-a", job.id, 0, "retry");
+    await waitState(f.service, "complete", () => f.service.resume("brain-a", job.id));
     expect(f.fetcher).toHaveBeenCalledOnce(); expect(f.learn.mock.calls[1]![1]).toEqual(f.learn.mock.calls[0]![1]); await f.service.close();
   });
   it("captures, copies, rekeys and merges complete media custody dormant without rewriting source IDs or bytes", async () => {
-    const f = await fixture(), job = await f.service.start(f.request); const original = await waitState(f, "complete"); await f.service.close();
+    const f = await fixture(), { job, details: original } = await waitState(f.service, "complete", () => f.service.start(f.request)); await f.service.close();
     const copied = await temporary(); await captureApiTeacherWorkspace(f.root, copied, "brain-a");
     await rekeyApiTeacherWorkspace(copied, "brain-a", "brain-b"); await validateApiTeacherWorkspace(copied, "brain-b");
     const store = await ApiTeacherStore.open(copied, "brain-b", async () => undefined, { create: false });
@@ -149,25 +172,10 @@ describe("typed API-teacher media custody", () => {
     for (const part of original.items[0]!.mediaLesson!.parts) if (part.type !== "text") expect(await readFile(join(merged, part.relativePath))).toEqual(bytes[part.type]);
   });
   it("validates exact portable inventory media closure before adoption and refuses a missing declared asset", async () => {
-    const f = await fixture(), jobEvents = on(f.service, "event");
-    try {
-      // Subscribe before start so even immediate completion is retained. The
-      // owner publishes this event only after committing its terminal state;
-      // repeated SQLite reads and a second, shorter I/O deadline are unnecessary.
-      const job = await f.service.start(f.request);
-      for await (const [received] of jobEvents) {
-        const current = (received as RuntimeJobEvent).job;
-        if (current.brainId !== f.request.brainId || current.id !== job.id) continue;
-        if (current.state === "complete") break;
-        // Paused/review/stopped durable states project to runtime cancelled.
-        if (current.state === "failed" || current.state === "cancelled")
-          throw new Error(`Media fixture ended ${current.state}: ${current.error ?? current.label}`);
-      }
-      const committed = await f.service.details(f.request.brainId, job.id);
-      expect(committed).toMatchObject({ brainId: f.request.brainId, jobId: job.id,
-        state: "complete", learned: 1, failed: 0, items: [{ state: "complete" }] });
-      expect(f.fetcher).toHaveBeenCalledOnce(); expect(f.learn).toHaveBeenCalledOnce();
-    } finally { await jobEvents.return?.(); await f.service.close(); }
+    const f = await fixture(), { job, details: committed } = await waitState(f.service, "complete", () => f.service.start(f.request));
+    expect(committed).toMatchObject({ brainId: f.request.brainId, jobId: job.id,
+      state: "complete", learned: 1, failed: 0, items: [{ state: "complete" }] });
+    expect(f.fetcher).toHaveBeenCalledOnce(); expect(f.learn).toHaveBeenCalledOnce(); await f.service.close();
     const stage = await temporary(), workspace = await snapshotLearningWorkspace(f.root, join(stage, "workspace"), "brain-a");
     expect(workspace).toBeDefined();
     const entries = new Map([...workspace!.files].map(([name, path]) => [`learning-workspace/${name}`, { name, sourcePath: path }]));
@@ -197,12 +205,12 @@ describe("typed API-teacher media custody", () => {
   it("finishes a received media lesson after restart without the removed provider key or another request", async () => {
     const f = await fixture(); let deny = true;
     f.admitMetadata.mockImplementation(async (_id, _bytes, purpose) => { if (deny && purpose.includes("JSON/inline")) throw new Error("parse RAM"); });
-    const job = await f.service.start(f.request); await waitState(f, "paused"); await f.service.close(); deny = false;
+    const { job } = await waitState(f.service, "paused", () => f.service.start(f.request)); await f.service.close(); deny = false;
     const resumed = new ApiTeacherTrainingService({ preflightStart: async () => undefined, learnTeacherMediaExperience: f.learn,
       learnStructuredExperience: f.text } as never, { get: async () => undefined, persistence: () => "none" } as never,
     { brainRoot: async () => f.root, admitWrite: async () => undefined }, f.fetcher as never);
-    await resumed.resume("brain-a", job.id);
-    await vi.waitFor(async () => expect((await resumed.details("brain-a", job.id)).state).toBe("complete"));
+    services.push(resumed);
+    await waitState(resumed, "complete", () => resumed.resume("brain-a", job.id));
     expect(f.fetcher).toHaveBeenCalledOnce(); expect(f.learn).toHaveBeenCalledOnce(); await resumed.close();
   });
   it("refuses a linked publication root before creating anything outside its owned tree", async () => {
