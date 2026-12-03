@@ -356,6 +356,18 @@ class NativeEffectProof(unittest.TestCase):
     def test_v4_spawn_outbox_binds_deferred_marker_and_retires_on_settlement(self):
         self.assert_v4_fork_outbox("spawn", {"objective": "Fixture"})
 
+    def test_v4_selected_candidate_receipt_cannot_change_neural_recipe(self):
+        for recipe, other in (("practice", "nap"), ("nap", "practice")):
+            with self.subTest(recipe=recipe):
+                args = {"objective": "Fixture", "candidateKind": "neural", recipe: True}
+                proof, manifest, original, action = self.fixture({"kind": "evolve", "toolId": "source.self-modify",
+                    "action": "propose", "bestWorkInlineResult": True, "arguments": args})
+                proof.update(version=4, imaginationChoices=[], imaginationIntents=[])
+                V.validate_alias_receipts(proof, manifest, original, executing=True)
+                action["arguments"] = {"objective": "Fixture", "candidateKind": "neural", other: True}
+                with self.assertRaisesRegex(ValueError, "selected candidate recipe"):
+                    V.validate_alias_receipts(proof, manifest, original, executing=True)
+
     def test_v4_start_outbox_binds_exact_batch_operands(self):
         self.assert_v4_fork_outbox("start", {"objective": "Fixture", "workers": 2, "bestWorkEnabled": False})
 

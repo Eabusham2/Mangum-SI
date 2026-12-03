@@ -1,8 +1,10 @@
 import { readFile } from "node:fs/promises";
+import Ajv from "ajv";
 import { describe, expect, it, vi } from "vitest";
 import { validateAutonomousPracticeRequest, requireAutonomousPracticeCompletionEvidence,
   AUTONOMOUS_PRACTICE_REQUIRED_CHECKS } from "../src/shared/autonomousPractice";
 import { nativeCandidateToolRequest, nativeCandidateArgumentsJson, type NativeCandidateToolJob } from "../src/shared/nativeCandidateTool";
+import { catalogActionInputs } from "../src/main/catalogActionInputs";
 import { ChatActionController } from "../src/main/chatActionController";
 import { ToolExecutor } from "../src/main/toolExecutor";
 import { isProtectedEvolutionPath } from "../src/main/evolutionPolicy";
@@ -70,11 +72,21 @@ describe("autonomous whole-task practice protocol without an engine", () => {
     expect(AUTONOMOUS_PRACTICE_REQUIRED_CHECKS).toContain("practiceStrictImprovement");
   });
   it("exposes the typed capability and baked action without enabling public host execution", async () => {
-    const service = await readFile(new URL("../src/main/brainService.ts", import.meta.url), "utf8");
+    const propose = catalogActionInputs().get("source.self-modify")?.propose;
     const curriculum = await readFile(new URL("../engine/omni_core/native_curriculum.py", import.meta.url), "utf8");
     const catalog = JSON.parse(await readFile(new URL("../tools/catalog.json", import.meta.url), "utf8"));
-    expect(service).toContain("properties.practice =");
-    expect(service).toContain("not host shell commands, arbitrary code, network, or user files");
+    expect(propose).toMatchObject({
+      properties: { practice: {
+        type: "boolean",
+        description: expect.stringContaining("not host shell commands, arbitrary code, network, or user files")
+      } }
+    });
+    expect(propose?.required).not.toContain("practice");
+    const accepts = new Ajv().compile(propose!);
+    const operands = { objective: "Practice a private task", candidateKind: "neural" };
+    expect(accepts(operands)).toBe(true);
+    expect(accepts({ ...operands, practice: true })).toBe(true);
+    expect(accepts({ ...operands, practice: "true" })).toBe(false);
     expect(curriculum).toContain("'practice': True");
     expect(JSON.stringify(catalog)).toContain('"practice":"boolean?"');
     for (const path of ["src/shared/autonomousPractice.ts", "engine/omni_core/autonomous_practice.py",
@@ -83,8 +95,8 @@ describe("autonomous whole-task practice protocol without an engine", () => {
   });
 });
 
-describe("model-chosen practice keeps the existing detached native service", () => {
-  it("routes an organic evolve action to permissioned native tools, not a nested direct writer", async () => {
+describe("model-chosen learning operations keep the existing detached native service", () => {
+  it.each(["practice", "nap"] as const)("routes organic %s to permissioned native tools, not a nested direct writer", async flag => {
     const execute = vi.fn(async (invocation: ToolInvocation) => ({ id: "tool-result", state: "complete", invocation,
       output: { format: "omni-native-candidate-tool-job", state: "queued" } }) as unknown as ToolExecutionResult);
     const direct = vi.fn(async () => { throw new Error("Nested synchronous evolution is forbidden"); });
@@ -93,13 +105,14 @@ describe("model-chosen practice keeps the existing detached native service", () 
     const privateController = controller as unknown as { actionChatTurns: WeakMap<ActionEvent, string>;
       executeAction(event: ActionEvent, update: (event: ActionEvent) => void, requestId?: string): Promise<unknown> };
     const event = { id: "event", brainId: base.brainId, neuralActionId: "native-action", state: "queued",
-      action: { kind: "evolve", source: "organic", arguments: { objective: base.objective, candidateKind: "neural", practice: true, assemblyIds: [1] } } } as unknown as ActionEvent;
+      action: { kind: "evolve", source: "organic", toolId: "source.self-modify", action: "propose",
+        arguments: { objective: base.objective, candidateKind: "neural", [flag]: true, assemblyIds: [1] } } } as unknown as ActionEvent;
     privateController.actionChatTurns.set(event, "exact-turn");
     const result = await privateController.executeAction(event, () => undefined, "request");
     expect(result).toMatchObject({ state: "queued" });
     expect(direct).not.toHaveBeenCalled();
     expect(execute.mock.calls[0]?.[0]).toMatchObject({ toolId: "source.self-modify", action: "propose",
-      arguments: { practice: true, candidateKind: "neural", provenance: { source: "same-native-cortex-action", chatTurnId: "exact-turn" } } });
+      arguments: { [flag]: true, candidateKind: "neural", provenance: { source: "same-native-cortex-action", chatTurnId: "exact-turn" } } });
     expect(execute.mock.calls[0]?.[0].arguments).not.toHaveProperty("assemblyIds");
   });
   it("rejects missing or source candidate kinds before the public source tool can enter Git", async () => {

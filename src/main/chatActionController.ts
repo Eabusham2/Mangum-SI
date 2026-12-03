@@ -1116,28 +1116,32 @@ export class ChatActionController extends EventEmitter {
       event.updatedAt = new Date().toISOString();
       return { internal: true, kind: action.kind };
     }
-    let practiceArguments: Record<string, unknown> | undefined;
-    if (action.kind === "evolve" && action.arguments.practice !== undefined) {
-      if (typeof action.arguments.practice !== "boolean") throw new Error("practice must be boolean.");
-      if (action.arguments.practice) {
-        practiceArguments = { ...action.arguments };
+    let nativeLearningArguments: Record<string, unknown> | undefined;
+    if (action.kind === "evolve") {
+      const { practice, nap } = action.arguments;
+      if (practice !== undefined && typeof practice !== "boolean") throw new Error("practice must be boolean.");
+      if (nap !== undefined && typeof nap !== "boolean") throw new Error("nap must be boolean.");
+      if (practice || nap) {
+        if ((action.toolId && action.toolId !== "source.self-modify") || (action.action && action.action !== "propose"))
+          throw new Error("Nap and practice require a native evolution proposal.");
+        const args = { ...action.arguments };
         for (const key of ["assemblyIds", "assemblyIdPage", "assemblyIdView", "conceptIds", "conceptIdView", "sourceTurnId", "organic",
           "localPackEnabled", "trainedPackAvailable", "neuralRoute", "neuralActionId", "chatTurnId"])
-          delete practiceArguments[key];
-        if (event.neuralActionId) practiceArguments.provenance = {
+          delete args[key];
+        if (event.neuralActionId) args.provenance = {
           source: "same-native-cortex-action", neuralActionId: event.neuralActionId, actionEventId: event.id,
           ...(this.actionChatTurns.get(event) ? { chatTurnId: this.actionChatTurns.get(event) } : {}),
-          ...(practiceArguments.provenance === undefined ? {} : { declared: practiceArguments.provenance })
+          ...(args.provenance === undefined ? {} : { declared: args.provenance })
         };
-        const { brainId: _owner, ...operands } = nativeCandidateToolRequest(event.brainId, practiceArguments);
-        practiceArguments = operands;
-        // A model-chosen action must leave the active reply's writer before
-        // practicing. The existing detached native service owns that boundary.
+        const { brainId: _owner, ...operands } = nativeCandidateToolRequest(event.brainId, args);
+        nativeLearningArguments = operands;
+        // Queue native learning through the permissioned tool rather than
+        // entering the writer already owned by the active reply.
         action.toolId = "source.self-modify";
         action.action = "propose";
       }
     }
-    if (action.kind === "evolve" && action.toolId !== "brain.weights" && !practiceArguments) {
+    if (action.kind === "evolve" && action.toolId !== "brain.weights" && !nativeLearningArguments) {
       const objective =
         typeof action.arguments.objective === "string"
           ? action.arguments.objective.trim()
@@ -1265,7 +1269,7 @@ export class ChatActionController extends EventEmitter {
         imagination && event.neuralActionId
           ? { ...action.arguments, neuralActionId: event.neuralActionId,
               ...(this.actionChatTurns.get(event) ? { chatTurnId: this.actionChatTurns.get(event) } : {}) }
-          : deferredAgentArguments ?? practiceArguments ?? weightArguments ?? action.arguments,
+          : deferredAgentArguments ?? nativeLearningArguments ?? weightArguments ?? action.arguments,
       ...(approvalToken ? { approvalToken } : {})
     };
     const retainBeforeAudit = async (actual: ToolExecutionResult): Promise<void> => {

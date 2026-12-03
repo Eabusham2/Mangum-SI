@@ -93,7 +93,8 @@ describe("native connected resume provenance", () => {
   });
   it.each([
     ["brain.weights", { objective: "Evaluate a candidate", weightPatch: { format: "fixture" } }, { weightPatch: [] }],
-    ["source.self-modify", { objective: "Evaluate a candidate", candidateKind: "neural", practice: true }, { sourceEdits: [] }]
+    ["source.self-modify", { objective: "Evaluate a candidate", candidateKind: "neural", practice: true }, { sourceEdits: [] }],
+    ["source.self-modify", { objective: "Evaluate a candidate", candidateKind: "neural", nap: true }, { sourceEdits: [] }]
   ])("recognizes only the saved %s queue proposal receipt", (toolId, args, forged) => {
     const f = fixture();
     const action = { actionId: f.sourceActionId, kind: "evolve", toolId, action: "propose", arguments: args, bestWorkInlineResult: true };
@@ -106,6 +107,11 @@ describe("native connected resume provenance", () => {
     expect(() => checkedUltraAliasReceipts(proof, selected, f.original)).not.toThrow();
     expect(() => checkedUltraAliasReceipts(proof, { ...selected, worker: { ...selected.worker,
       actions: [{ ...action, arguments: { ...args, ...forged } }] } }, f.original)).toThrow(/encoded inherited Best Work return route/);
+    if (toolId === "source.self-modify") {
+      const swapped = { objective: args.objective, candidateKind: "neural", ["nap" in args ? "practice" : "nap"]: true };
+      expect(() => checkedUltraAliasReceipts(proof, { ...selected, worker: { ...selected.worker,
+        actions: [{ ...action, arguments: swapped }] } }, f.original)).toThrow(/selected candidate recipe/);
+    }
     const observed = { ...selected, worker: { ...selected.worker, inbox: { ...inbox, awaiting: [], receipts: { actual: { neuralActionId: action.actionId } } } } };
     expect(() => checkedUltraAliasReceipts({ ...proof, effectOutbox: [] }, observed, f.original)).not.toThrow();
   });

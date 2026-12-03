@@ -1,5 +1,12 @@
 type DeferredAgentForkProtocol = readonly ["agent.fork", "spawn" | "start"];
 
+/** Both recipes share a tool route, but a selected receipt belongs to exactly one. */
+export function bestWorkQueuedNeuralRecipe(args: Record<string, unknown>): "practice" | "nap" | undefined {
+  if (args.candidateKind !== "neural" || Object.hasOwn(args, "sourceEdits")) return;
+  if (args.practice === true && (args.nap === undefined || args.nap === false)) return "practice";
+  if (args.nap === true && (args.practice === undefined || args.practice === false)) return "nap";
+}
+
 // Internal neural readout copied into the original proposal; not batch tool
 // operands. Main strips this provenance before dispatching the real request.
 const startArguments = new Set([

@@ -15865,7 +15865,11 @@ class AdaptiveBrain:
         if schema is None:
             evidence["materialization"] = "route-not-enabled"
             return None
-        learned = self._materialize_internal_action(
+        # Once a job control is selected, an explicit JSON target (even a
+        # malformed one) must never be replaced with a different decoded job.
+        explicit_job_target = (selected["toolId"] == "source.self-modify" and
+                               selected["action"] in {"native-status", "native-stop"} and "{" in input_text)
+        learned = None if explicit_job_target else self._materialize_internal_action(
             schemas=schemas, neural_state=neural_state,
             tool_id=selected["toolId"], action=selected["action"],
         )
@@ -16003,6 +16007,7 @@ class AdaptiveBrain:
             return None
         required_content = (
             "query" if tool_id == "web.search"
+            else "jobId" if tool_id == "source.self-modify" and action in {"native-status", "native-stop"}
             else "objective" if tool_id == "source.self-modify" or tool_id == "agent.fork" and action in {"start", "spawn"}
             else None
         )
@@ -16088,6 +16093,10 @@ class AdaptiveBrain:
             try:
                 value = json.loads(json_match.group(0))
                 if isinstance(value, dict):
+                    if tool_id == "source.self-modify" and action in {"native-status", "native-stop"}:
+                        # A job control accepts one exact operand. Do not silently
+                        # sanitize a mixed request into a different, executable one.
+                        return value
                     arguments = {key: item for key, item in value.items() if key in properties}
             except (ValueError, TypeError):
                 pass
@@ -16327,6 +16336,11 @@ class AdaptiveBrain:
             return False
         if not set(str(value) for value in required).issubset(arguments):
             return False
+        if tool_id == "source.self-modify" and action in {"native-status", "native-stop"}:
+            job_id = arguments.get("jobId")
+            if (set(arguments) != {"jobId"} or not isinstance(job_id, str)
+                    or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", job_id) is None):
+                return False
         if tool_id == "browser.automation" and "steps" in arguments:
             if not AdaptiveBrain._valid_explicit_browser_steps(arguments["steps"]):
                 return False
@@ -16398,10 +16412,11 @@ class AdaptiveBrain:
                 return False
             if candidate.get("toolId") == "agent.fork" and candidate.get("action") in {"start", "spawn"}:
                 return False
-            return str(candidate.get("toolId", "")) not in {
-                "modality.imagine",
-                "source.self-modify",
-            }
+            if candidate.get("toolId") == "source.self-modify":
+                # Proposals stay dedicated evolve actions; no Git follow-up is
+                # an ordinary chat tool. Only an existing native job is in scope.
+                return candidate.get("action") in {"native-status", "native-stop"} and self.config.recursive_improvement
+            return candidate.get("toolId") != "modality.imagine"
 
         if kind == "talk" and supporting_action_logits:
             support_candidates = list(supporting_action_logits)
@@ -16537,7 +16552,7 @@ class AdaptiveBrain:
                         ("task.attachments", "inspect"), ("web.fetch", "inspect-image")))
                 tool_arguments = (
                     dict(selected_tool["arguments"])
-                    if exact_mini_media or selected_tool["toolId"].startswith("mcp.") or selected_tool["toolId"] == "brain.weights"
+                    if exact_mini_media or selected_tool["toolId"].startswith("mcp.") or selected_tool["toolId"] in {"brain.weights", "source.self-modify"}
                     else {**base_arguments, **selected_tool["arguments"]}
                 )
                 actions.append(
@@ -16808,7 +16823,8 @@ class AdaptiveBrain:
                         "arguments": {
                             **base_arguments,
                             **selected_evolution,
-                            "recursive": True,
+                            "recursive": (selected_evolution.get("recursive", False)
+                                          if candidate_kind == "neural" and selected_evolution.get("nap") is True else True),
                         },
                         "confidence": confidence,
                         **(

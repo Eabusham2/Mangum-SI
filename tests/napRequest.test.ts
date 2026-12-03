@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { declaredContinuedWorkCapabilityPack } from "../src/main/continuedWorkCapabilityPack";
 import { nativeCandidateToolRequest, nativeCandidateArgumentsJson } from "../src/shared/nativeCandidateTool";
 import { requireNapCompletionEvidence, validateNapRequest } from "../src/shared/nap";
 import type { EvolutionStartRequest } from "../src/shared/types";
@@ -11,6 +12,13 @@ const timescales = { completed: true, scope: "nap-only", mechanism: "accumulated
   groups: [{ groupId: "fast", period: 1, targetIndices: [2] }, { groupId: "slow", period: 4, targetIndices: [0, 1] }] };
 
 describe("Nap operation protocol (no engine)", () => {
+  it("teaches Nap as evolution and follows only native job receipts in chat", () => {
+    const rows = declaredContinuedWorkCapabilityPack().records.filter(r => r.toolId === "source.self-modify");
+    const nap = rows.find(r => r.arguments.nap === true);
+    expect(nap).toMatchObject({ kind: "evolve", action: "propose", arguments: { candidateKind: "neural" } });
+    expect(nativeCandidateToolRequest("example", nap!.arguments).nap).toBe(true);
+    expect(rows.filter(r => r.kind === "tool").map(r => r.action).sort()).toEqual(["native-status", "native-stop"]);
+  });
   it("retains the explicit same-brain operation for GUI and RSI requests", () => {
     const { brainId, ...operands } = base;
     validateNapRequest(base);

@@ -53,6 +53,15 @@ def executable_action(action):
         kind == "learn" and action.get("arguments", {}).get("inputs") is not None)
 
 
+def best_work_queued_neural_recipe(arguments):
+    if arguments.get("candidateKind") == "neural" and "sourceEdits" not in arguments:
+        if arguments.get("practice") is True and arguments.get("nap", False) is False:
+            return "practice"
+        if arguments.get("nap") is True and arguments.get("practice", False) is False:
+            return "nap"
+    return None
+
+
 def best_work_inline_protocol(action):
     """Only routes that can return without reentering the active parent writer."""
     kind = action.get("kind")
@@ -70,8 +79,7 @@ def best_work_inline_protocol(action):
             return None
         if action.get("toolId") == "brain.weights" and isinstance(arguments.get("weightPatch"), dict):
             return "brain.weights", "propose"
-        if (action.get("toolId") == "source.self-modify" and arguments.get("candidateKind") == "neural"
-                and arguments.get("practice") is True and "sourceEdits" not in arguments):
+        if action.get("toolId") == "source.self-modify" and best_work_queued_neural_recipe(arguments) is not None:
             return "source.self-modify", "propose"
     return None
 

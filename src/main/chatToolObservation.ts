@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ActionEvent } from "../shared/types";
 import { actualTerminalToolOutcome } from "./completedActionEvidence";
 import { isBestWorkDeferredAgent } from "./bestWorkDeferredEffect";
+import { bestWorkQueuedNeuralRecipe } from "./bestWorkDeferredProtocol";
 import { checkedUltraToolTiming, ultraToolTimingCanonical, type UltraToolTiming } from "../shared/ultraToolTiming";
 import { nativeImaginationObservationPointer } from "./nativeImaginationReceive";
 
@@ -49,7 +50,7 @@ export function isSelectedQueuedEvolution(action: ActionEvent["action"]): boolea
     action.kind === "evolve" && action.action === "propose" && typeof args.objective === "string" &&
     !!args.objective.trim() && !args.objective.includes("\0") && (
     action.toolId === "brain.weights" && !!args.weightPatch && typeof args.weightPatch === "object" && !Array.isArray(args.weightPatch) ||
-    action.toolId === "source.self-modify" && args.candidateKind === "neural" && args.practice === true && !Object.hasOwn(args, "sourceEdits"));
+    action.toolId === "source.self-modify" && bestWorkQueuedNeuralRecipe(args) !== undefined);
 }
 
 /** Route eligibility only, never effect permission or a consumption receipt.

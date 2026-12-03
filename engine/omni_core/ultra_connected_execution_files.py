@@ -79,9 +79,12 @@ def _encoded_map(value):
     return result
 
 
-def _native_start_operands(marked, protocol, arguments):
+def _selected_operands(marked, protocol, arguments):
     if marked == "deferred" and protocol == ("agent.fork", "start"):
         return tuple(arguments.get(key) for key in ("objective", "workers", "bestWorkEnabled"))
+    if marked == "inline" and protocol == ("source.self-modify", "propose"):
+        from .best_work_boundary import best_work_queued_neural_recipe
+        return best_work_queued_neural_recipe(arguments)
     return None
 
 
@@ -113,7 +116,7 @@ def capsule_action_receipts(manifest, *, inline_protocols=None):
                             arguments = _encoded_map(action.get("arguments")) or {}
                             protocol = live_observation_protocol({**action, "arguments": arguments})
                             marked = "deferred" if action.get("bestWorkDeferredResult") is True else "inline"
-                            row = (marked, protocol, _native_start_operands(marked, protocol, arguments))
+                            row = (marked, protocol, _selected_operands(marked, protocol, arguments))
                             if (protocol is None or (marked == "deferred" and action.get("bestWorkInlineResult") is True)
                                     or inline_protocols.setdefault(expected, row) != row):
                                 raise ValueError("invalid encoded inherited Best Work return route")
@@ -149,8 +152,9 @@ def validate_alias_receipts(proof, manifest, original_manifest, *, executing=Fal
             raise ValueError("native current worker action changed its original encoded Best Work return route")
         if identifier in inline_protocols:
             saved_marker, protocol, operands = inline_protocols[identifier]
-            if _native_start_operands(saved_marker, protocol, action.get("arguments", {})) != operands:
-                raise ValueError("native current worker action changed its selected Start operands")
+            if _selected_operands(saved_marker, protocol, action.get("arguments", {})) != operands:
+                detail = "selected candidate recipe" if protocol == ("source.self-modify", "propose") else "selected Start operands"
+                raise ValueError("native current worker action changed its " + detail)
         known[identifier] = action
     original = {action.get("actionId", action.get("id")) for action in original_manifest["worker"]["actions"]}
     aliases = {row["sourceActionId"]: row for row in proof["actionAliases"]}

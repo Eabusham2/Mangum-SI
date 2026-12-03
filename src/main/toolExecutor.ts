@@ -91,7 +91,7 @@ import type { LearningCoordinator } from "./learningCoordinator";
 import type { SpecificLearnRequest, FactCheckRequest, FactCheckReviewRequest, LearningTaskSteerRequest } from "../shared/learning";
 import type { AwaitNativeCandidateReplyCommit, LearningExecutionContext, ToolExecutionContext } from "./learningExecutionContext";
 import { requireBestWorkDeferredEffect, type BestWorkDeferredEffect } from "./bestWorkDeferredEffect";
-import { bestWorkDeferredAgentProtocol } from "./bestWorkDeferredProtocol";
+import { bestWorkDeferredAgentProtocol, bestWorkQueuedNeuralRecipe } from "./bestWorkDeferredProtocol";
 import { decideWebSource, normalizeLearningUrl, publicationFromHtml, webUrlWithinScope } from "./webLearningPolicy";
 import type {
   PluginApprovalReview,
@@ -2152,7 +2152,7 @@ export class ToolExecutor {
         if (["native-status", "native-stop"].includes(invocation.action) ||
             invocation.action === "propose" && isNativeCandidateKind(invocation.arguments.candidateKind)) {
           if (!this.nativeCandidateToolService) throw new Error("The native candidate tool service is unavailable; this request cannot fall back to Git source edits.");
-          const commitGate = invocation.action === "propose" && invocation.arguments.practice === true ? awaitNativeCandidateReplyCommit : undefined;
+          const commitGate = invocation.action === "propose" && bestWorkQueuedNeuralRecipe(invocation.arguments) ? awaitNativeCandidateReplyCommit : undefined;
           return this.nativeCandidateToolService.execute(invocation.brainId, invocation.action,
             invocation.arguments, commitGate ? policyDecisionId ?? requestId : requestId, signal, detachedAuthority,
             ...(commitGate ? [commitGate] as const : []));

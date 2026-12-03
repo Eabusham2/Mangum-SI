@@ -68,6 +68,82 @@ def argument_method_fixture(payload, tool="mcp.fixture", action="call", trained=
 
 
 class NativeActionProtocolFixtures(unittest.TestCase):
+    def select_source_fixture(self, action, payload, *, kind="tool", grounded=False,
+                              grant="ask", recursive=True, supporting_tool=False, input_text=None):
+        """Select using real worker methods; no brain construction, training or host work."""
+        tool = "source.self-modify"
+        brain = AdaptiveBrain.__new__(AdaptiveBrain)
+        brain.device = torch.device("cpu")
+        brain.config = SimpleNamespace(max_seq_len=1024, working_memory_slots=8, recursive_improvement=recursive)
+        argument_head = argument_method_fixture(payload, tool, action) if grounded else None
+        if grounded:
+            argument_head.grounded_route_updates.fill_(1)
+            argument_head.grounded_steps.fill_(1)
+        brain.decoder = SimpleNamespace(action_argument_head=argument_head, tool_route_head=SimpleNamespace(
+            select_internal=lambda *_: {"selected": {"toolId": tool, "action": action}}))
+        input_schema = (observed_argument_schema({"jobId": "fixture"}) if action in ("native-status", "native-stop")
+                        else observed_argument_schema(payload))
+        schemas = brain._normalize_tool_schemas([{"id": tool, "actions": [action], "grant": grant,
+                                                  "actionInputSchemas": {action: input_schema}}])
+        def logits(winner):
+            values = torch.full((1, len(ACTION_KINDS)), -30.0)
+            values[0, ACTION_KINDS.index(winner)] = 30.0
+            return values
+        if input_text is None:
+            input_text = "" if grounded else json.dumps(payload)
+        return brain._select_structured_actions(logits(kind), schemas=schemas, neural_state=torch.zeros(1, 4),
+            input_text=input_text, assembly_ids=["fixture-assembly"], organic_state={},
+            supporting_action_logits=(logits("tool"),) if supporting_tool else ())[1]
+
+    def test_neural_nap_preserves_explicit_and_grounded_operands_only_through_evolve(self):
+        operands = {"objective": "Rehearse retained material", "candidateKind": "neural", "nap": True}
+        for grounded in (False, True):
+            for override in ({}, {"recursive": False}, {"recursive": True}):
+                with self.subTest(grounded=grounded, override=override):
+                    payload = {**operands, **override}
+                    action, = self.select_source_fixture("propose", payload, kind="evolve", grounded=grounded)
+                    self.assertEqual((action["kind"], action["toolId"], action["action"]), ("evolve", "source.self-modify", "propose"))
+                    self.assertEqual({key: action["arguments"][key] for key in operands}, operands)
+                    self.assertIs(action["arguments"]["recursive"], override.get("recursive", False))
+            with self.subTest(grounded=grounded):
+                self.assertEqual(self.select_source_fixture("propose", operands, grounded=grounded), [])
+                self.assertEqual(self.select_source_fixture("propose", operands, kind="evolve", grounded=grounded, recursive=False), [])
+
+    def test_native_status_and_stop_emit_only_the_exact_job_id(self):
+        payload = {"jobId": "native-candidate-0123"}
+        for operation in ("native-status", "native-stop"):
+            for grounded, supporting in ((False, False), (True, False), (False, True)):
+                with self.subTest(operation=operation, grounded=grounded, supporting=supporting):
+                    actions = self.select_source_fixture(operation, payload, kind="talk" if supporting else "tool",
+                                                         grounded=grounded, supporting_tool=supporting)
+                    self.assertEqual([(a["kind"], a["toolId"], a["action"], a["arguments"]) for a in actions],
+                                     [("tool", "source.self-modify", operation, payload)])
+
+    def test_native_job_controls_fail_closed_without_access_or_an_exact_target(self):
+        for operation in ("native-status", "native-stop"):
+            for payload, options in (({"jobId": "selected-job"}, {"grant": "off"}),
+                                     ({"jobId": "selected-job"}, {"recursive": False}),
+                                     ({}, {}), ({"jobId": ""}, {}), ({"jobId": 123}, {}),
+                                     ({"jobId": "../other"}, {}), ({"jobId": "selected-job", "worktree": "/other"}, {})):
+                with self.subTest(operation=operation, payload=payload, options=options):
+                    self.assertEqual(self.select_source_fixture(operation, payload, **options), [])
+
+    def test_native_job_controls_do_not_replace_explicit_targets_with_decoded_ones(self):
+        for operation in ("native-status", "native-stop"):
+            for explicit, expected in (({"jobId": "selected-job"}, [{"jobId": "selected-job"}]),
+                                       ({"jobId": "selected-job", "worktree": "/unrelated"}, [])):
+                with self.subTest(operation=operation, explicit=explicit):
+                    actions = self.select_source_fixture(operation, {"jobId": "other-job"}, grounded=True,
+                                                         input_text=json.dumps(explicit))
+                    self.assertEqual([a["arguments"] for a in actions], expected)
+
+    def test_git_candidate_followups_are_not_ordinary_worker_tools(self):
+        for operation, operands in (("diff", {"worktree": "/tracked"}), ("test", {"worktree": "/tracked", "tests": ["unit"]}),
+                                    ("promote", {"worktree": "/tracked", "expectedDiffSha256": "a" * 64}),
+                                    ("rollback", {"expectedCommit": "a" * 40, "parentCommit": "b" * 40})):
+            with self.subTest(operation=operation):
+                self.assertEqual(self.select_source_fixture(operation, operands), [])
+
     def test_recursive_schema_discards_prose_not_nested_structure(self):
         schema = structural_schema({
             "type": "object", "description": "not a model instruction", "required": ["steps"],

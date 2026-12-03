@@ -105,7 +105,8 @@ describe("native candidate strict operands and source routing (no model)", () =>
 
 describe("detached native candidate jobs (fake controller/FIFO only)", () => {
   it.each([
-    ["weights", "commits"], ["practice", "commits"], ["weights", "fails"], ["practice", "cancels"], ["weights", "steers"]
+    ["weights", "commits"], ["practice", "commits"], ["nap", "commits"], ["weights", "fails"],
+    ["practice", "cancels"], ["nap", "cancels"], ["weights", "steers"]
   ] as const)("returns a selected %s queue receipt without entering evolution before its parent reply %s", async (kind, outcome) => {
     const f = tracked(), release = deferred<void>(), released = deferred<void>(), finish = deferred<void>();
     const observed = deferred<NativeCandidateToolJob>(), steered = deferred<void>(), abort = new AbortController();
@@ -119,7 +120,7 @@ describe("detached native candidate jobs (fake controller/FIFO only)", () => {
     const action: StructuredAction = { kind: "evolve", source: "brain", toolId, action: "propose", bestWorkInlineResult: true,
       arguments: kind === "weights" ? { objective: "Check one logical edit", weightPatch: { format: "omni-weight-patch", version: 1,
         brainId, baseParameterChecksum: "a".repeat(64), edits: [{ target: "layer", component: "weight", offset: 0, values: [{ sign: 1 }] }] } }
-        : { objective: "Practice the isolated task", candidateKind: "neural", practice: true, assemblyIdPage: { viewTruncated: true },
+        : { objective: "Evaluate the selected neural operation", candidateKind: "neural", [kind]: true, assemblyIdPage: { viewTruncated: true },
             assemblyIdView: { owned: "neural metadata" }, sourceTurnId: "turn", assemblyIds: ["internal"] } };
     const actionId = "a".repeat(32), now = "2026-11-25T00:00:00.000Z";
     const execute = vi.fn(async (invocation: ToolInvocation, _progress: unknown, requestId: string | undefined,
@@ -170,6 +171,7 @@ describe("detached native candidate jobs (fake controller/FIFO only)", () => {
     try {
       const job = await observed.promise;
       expect(job).toMatchObject({ state: "queued", candidateKind: kind === "weights" ? "weights" : "neural" });
+      if (kind !== "weights") expect(job.request).toMatchObject({ [kind]: true });
       expect(f.controller.startAuthorized).not.toHaveBeenCalled();
       release.resolve(); await released.promise;
       // An unrelated FIFO user enters immediately. The queued candidate isn't

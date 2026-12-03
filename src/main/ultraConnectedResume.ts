@@ -1,6 +1,6 @@
 /** Closed native inherited-effect provenance. Parsing never grants execution. */
 import { createHash } from "node:crypto";
-import { bestWorkDeferredAgentProtocol } from "./bestWorkDeferredProtocol";
+import { bestWorkDeferredAgentProtocol, bestWorkQueuedNeuralRecipe } from "./bestWorkDeferredProtocol";
 import { ultraPointer } from "./executionCheckpointPortability";
 import { checkedImaginationChoicePointer, checkedImaginationIntentPointer } from "./ultraInheritedImagination";
 
@@ -107,7 +107,7 @@ function bestWorkProtocol(action: Row, args: Row, encoded = false): string[] | u
       const weightPatch = encoded ? encodedMap(args.weightPatch) : args.weightPatch;
       if (action.toolId === "brain.weights" && weightPatch && typeof weightPatch === "object" && !Array.isArray(weightPatch))
         return ["brain.weights", "propose"];
-      if (action.toolId === "source.self-modify" && args.candidateKind === "neural" && args.practice === true && !Object.hasOwn(args, "sourceEdits"))
+      if (action.toolId === "source.self-modify" && bestWorkQueuedNeuralRecipe(args))
         return ["source.self-modify", "propose"];
     }
   }
@@ -120,17 +120,20 @@ function regularObservationProtocol(raw: unknown[] | undefined, imagination: boo
   return [raw[1] === "windows.files" ? "system.files" : raw[1] === "windows.powershell" ? "system.shell" : raw[1], raw[2]];
 }
 
-function nativeStartOperands(action: Row, args: Row, protocol?: string[]): string | undefined {
+function selectedOperands(action: Row, args: Row, protocol?: string[]): string | undefined {
   if (action.bestWorkDeferredResult === true && protocol?.[0] === "agent.fork" && protocol[1] === "start") {
     return JSON.stringify([args.objective, args.workers, args.bestWorkEnabled]);
   }
+  if (action.bestWorkInlineResult === true && protocol?.[0] === "source.self-modify") return bestWorkQueuedNeuralRecipe(args);
 }
+const changedOperands = (protocol?: string[]) => new Error("Native inherited effect changed its " +
+  (protocol?.[0] === "source.self-modify" ? "selected candidate recipe." : "selected Start operands."));
 
 export function checkedUltraAliasReceipts(proof: unknown, selected: Row, original: Row): void {
   const value = checkedUltraNativeResume(proof, selected.brainId);
   if (value.version === 1) return; // archival schema; unresolved new tools require v3 in the worker
   const turn = selected.frontier.turnId, receipts = new Map<string, unknown[]>(), bestWorkProtocols = new Map<string, string[]>();
-  const startOperands = new Map<string, string>();
+  const boundOperands = new Map<string, string>();
   let nodes = 0;
   const visit = (raw: unknown, depth = 0): void => {
     if (depth > 128 || ++nodes > 1_000_000) throw new Error("Native inherited action metadata exceeds its bounded nesting contract.");
@@ -147,13 +150,13 @@ export function checkedUltraAliasReceipts(proof: unknown, selected: Row, origina
           const previous = receipts.get(expected), current = route(action);
           if (previous && JSON.stringify(previous) !== JSON.stringify(current)) throw new Error("Native inherited effect has conflicting source routes.");
           const args = encodedMap(action.arguments) ?? {}, protocol = bestWorkProtocol(action, args, true);
-          const operands = nativeStartOperands(action, args, protocol);
+          const operands = selectedOperands(action, args, protocol);
           if (previous && JSON.stringify(bestWorkProtocols.get(expected)) !== JSON.stringify(protocol)) {
             throw new Error("Native inherited effect has conflicting Best Work return routes.");
           }
-          if (previous && startOperands.get(expected) !== operands) throw new Error("Native inherited effect changed its selected Start operands.");
+          if (previous && boundOperands.get(expected) !== operands) throw changedOperands(protocol);
           if (protocol) bestWorkProtocols.set(expected, protocol);
-          if (operands !== undefined) startOperands.set(expected, operands);
+          if (operands !== undefined) boundOperands.set(expected, operands);
           receipts.set(expected, current);
         }
       }
@@ -175,8 +178,8 @@ export function checkedUltraAliasReceipts(proof: unknown, selected: Row, origina
     if (JSON.stringify(protocol) !== JSON.stringify(bestWorkProtocols.get(id))) {
       throw new Error("Native current worker action changed its original encoded Best Work return route.");
     }
-    if (nativeStartOperands(action, args, protocol) !== startOperands.get(id)) {
-      throw new Error("Native current worker action changed its selected Start operands.");
+    if (selectedOperands(action, args, protocol) !== boundOperands.get(id)) {
+      throw changedOperands(protocol);
     }
     if (action.bestWorkDeferredResult === true) deferredBestWork.add(id);
     known.add(id);

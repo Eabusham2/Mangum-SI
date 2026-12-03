@@ -479,6 +479,9 @@ class ChatToolObservationTests(unittest.TestCase):
                    ("brain.weights", "propose")),
                   ({"kind": "evolve", "toolId": "source.self-modify", "action": "propose", "arguments": {
                       "objective": "Fixture practice", "candidateKind": "neural", "practice": True}},
+                   ("source.self-modify", "propose")),
+                  ({"kind": "evolve", "toolId": "source.self-modify", "action": "propose", "arguments": {
+                      "objective": "Fixture Nap", "candidateKind": "neural", "nap": True}},
                    ("source.self-modify", "propose"))]
         for proposal, protocol in routes:
             with self.subTest(protocol=protocol):
@@ -508,7 +511,10 @@ class ChatToolObservationTests(unittest.TestCase):
             ("brain.weights", "propose", {"objective": "Missing typed patch"}),
             ("source.self-modify", "propose", {"objective": "Regular synchronous evaluation", "candidateKind": "neural"}),
             ("source.self-modify", "propose", {"objective": "Source host edits", "candidateKind": "source", "practice": True}),
-            ("source.self-modify", "propose", {"objective": "Mixed host edits", "candidateKind": "neural", "practice": True, "sourceEdits": []})]
+            ("source.self-modify", "propose", {"objective": "Mixed host edits", "candidateKind": "neural", "practice": True, "sourceEdits": []}),
+            ("source.self-modify", "propose", {"objective": "Source Nap", "candidateKind": "source", "nap": True}),
+            ("source.self-modify", "propose", {"objective": "Mixed host edits", "candidateKind": "neural", "nap": True, "sourceEdits": []}),
+            ("source.self-modify", "propose", {"objective": "Mixed recipes", "candidateKind": "neural", "practice": True, "nap": True})]
         for tool_id, action, arguments in actions:
             with self.subTest(tool_id=tool_id, action=action, arguments=arguments):
                 proposal = NativeActionEmissionLedger("turn").register({"kind": "evolve", "toolId": tool_id,
