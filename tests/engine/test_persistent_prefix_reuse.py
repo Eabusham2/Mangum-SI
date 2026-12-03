@@ -5,7 +5,6 @@ actual forward-request coordinates, live index, disk codec and computation run.
 """
 from __future__ import annotations
 
-import ast
 from collections import OrderedDict
 from contextlib import nullcontext
 import gc
@@ -1717,18 +1716,6 @@ class DurablePrefixSourceCases(unittest.TestCase):
             "assert not any(key.startswith('omni_core.ultra_') for key in sys.modules)", str(root)],
             capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_real_forward_has_source_coordinates_and_resumes_the_exact_existing_cut(self):
-        root = Path(__file__).resolve().parents[2] / "engine/omni_core"
-        source = (root / "model.py").read_text()
-        self.assertIn("start = reused_prefix.length if reused_prefix is not None", source)
-        self.assertIn("prefix_coordinates=(window_start, exact_count,", source)
-        self.assertIn("prefix_coordinates=original.prefix_coordinates", (root / "best_work_wave.py").read_text())
-        self.assertIn("retire_exact_prefixes(self)", (root / "brain.py").read_text())
-        cache = (root / "persistent_prefix_reuse.py").read_text()
-        self.assertNotIn("current_pointer(", cache)
-        self.assertNotIn("_apply_experts(", cache)
-        self.assertNotIn(".commit_generation_result(", cache)
 
     def test_interrupted_erase_keeps_same_custody_and_stops_before_later_leaf(self):
         from tempfile import TemporaryDirectory

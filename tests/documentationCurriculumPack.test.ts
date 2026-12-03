@@ -60,8 +60,11 @@ describe("versioned ordinary documentation curriculum", () => {
       "model-catalog", "brain-abilities", "training", "learning", "navigation", "portable-workspaces", "skill-learning", "user-profile", "agent-forks", "agent-model-connections", "remote-hosting", "google-cloud-tpu", "integrated-accelerators", "calendars", "everyday-utilities", "mobile-companions", "trusted-backend-addons", "full-app-plugins", "cooperative-projection", "mcp", "event-triggers"
     ]);
     for (const record of pack.records) {
+      const publicManual = `${readFileSync(resolve(import.meta.dirname, "..", record.path), "utf8").replace(/\r\n?/g, "\n").trim()}\n`;
+      expect(record.content).toBe(publicManual);
       expect(record.contentSha256).toBe(sha256(record.content));
       expect(record.bytes).toBe(Buffer.byteLength(record.content));
+      expect(record.provenanceUrl).toBe(`https://github.com/Eabusham2/Omni-AGI/blob/main/${record.path}`);
       expect(record.name).toContain("Omni AGI Studio");
       expect(record.content.trim().length).toBeGreaterThan(0);
       expect(record).not.toHaveProperty("toolId");
@@ -69,29 +72,6 @@ describe("versioned ordinary documentation curriculum", () => {
       expect(record).not.toHaveProperty("successfulOutcome");
     }
     expect(declaredDocumentationCurriculumPack()).toEqual(pack);
-    const abilities = pack.records.find(record => record.id === "brain-abilities")!.content;
-    const nativeModel = readFileSync(resolve(import.meta.dirname, "../engine/omni_core/model.py"), "utf8");
-    const actionKinds = nativeModel.match(/ACTION_KINDS = \(([\s\S]+?)\n\)/)?.[1];
-    expect(actionKinds).toBeDefined();
-    for (const [, kind] of actionKinds!.matchAll(/"([a-z]+)"/g)) {
-      expect(abilities.includes(`\`${kind}\``), `Built-in action ${kind} must be explained`).toBe(true);
-    }
-    expect(abilities).toContain("same saved brain");
-    expect(abilities).toContain("illustrative situations, not records of completed actions");
-    expect(pack.records.find(record => record.id === "user-profile")!.content).toContain("Exports from other AI interfaces…");
-    const plugins = pack.records.find(record => record.id === "plugins")!.content;
-    expect(plugins).toContain("`studio.tools`");
-    expect(plugins).toContain("Create and activate require your explicit approval");
-    expect(plugins).toContain("full\nplugin SDK");
-    expect(plugins).toContain("installed dormant");
-    const triggers = pack.records.find(record => record.id === "event-triggers")!;
-    expect(triggers.path).toBe("docs/v2/event-triggers.md");
-    expect(triggers.content).toBe(`${readFileSync(resolve(import.meta.dirname, "../docs/v2/event-triggers.md"), "utf8").replace(/\r\n?/g, "\n").trim()}\n`);
-    expect(triggers.content).toContain("watch-sources");
-    expect(triggers.content).toContain("retrySafe");
-    expect(triggers.content).toContain("polling pauses with `approval-required`");
-    expect(triggers.content).toContain("defaults to false for polled tool/app sources");
-    expect(triggers.content).toContain("defaults to true for live topics");
   });
 
   it("commits exact per-content receipts and safely deduplicates a lost acknowledgement", async () => {

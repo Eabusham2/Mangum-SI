@@ -149,56 +149,12 @@ observation; executable extensions still require their actual admitted runtime,
 while explicitly authorized saved-copy transfers and independent compiled host
 routines retain their separate no-implicit-Load resource paths.
 
-## Evidence
+## Evidence boundary
 
-Historical local evidence: 55 distinct inert tests, comprising 20 retired
-multibrain RAM-scope cases, `test_managed_ram_ceiling.py` (12),
-`test_shared_resource_ledger.py` (10), `test_worker_stdio_policy.py` (3), and
-`test_device_resources.py` (10). The new tests include a real two-process SQLite
-reservation race; the payload is quota bookkeeping, not neural work. Injected
-process tables/readings and AST-extracted transport methods cover the remaining
-paths. One initial device-test launch lacked its import root and ran no tests;
-the corrected invocation from `engine/` passed all ten.
-
-The historical combined-host follow-up added 17 pure stdlib/SQLite inventory
-cases and a sampler-to-policy cap regression. Those covered common-frame birth/RSS,
-exact native actor union, per-owner helper charging, closed versus reused PIDs,
-empty prepared/cold-start ownership, missing workers, ownership/cache races and
-the read-only session-bound metadata consumer. Three additional
-`ownerProcessInventoryPublication.test.ts` cases publish real temporary Node
-SQLite rows and read them with the actual stdlib Python consumer; that handoff
-confirms no Torch import and no implicit RAM grant. Current registry (22),
-launcher (2) and pool (8) regressions and Node typechecking passed. These overlap
-prior evidence and are not a new summed end-to-end runtime claim.
-
-The scoped main-process contracts have 42 passing non-neural tests:
-`engineSupervisorPool.test.ts` (8), `managedWorkerMemory.test.ts` (2),
-`sharedResourceRegistry.test.ts` (22), `independentBrainOwnership.test.ts` (8),
-and the host-event checks now in `buildProgressPresentation.test.ts` (2). They use deferred in-memory supervisors,
-injected byte/PID observations, temporary quota databases and UI correlation
-projections. They do not construct or load a neural brain. A Node typecheck also
-passed. Renderer tab/split integration and any later host-helper checks have
-their own evidence; these 42 tests do not by themselves establish those paths.
-
-The numeric-custody follow-up passed 45 focused main tests across
-`managedMemoryInventory.test.ts` (4), `ownedHostProcesses.test.ts` (2),
-`runtimeResidencyCollector.test.ts` (11), `managedWorkerMemory.test.ts` (2),
-the retired plugin resource fixture (4), and `sharedResourceRegistry.test.ts` (22).
-These overlap the earlier scope and must not be added as distinct totals.
-Twenty-three affected plugin/clipboard/process-memory/mock-spawn regressions
-also passed, with overlap separately identified in the test files. Node
-typechecking passed after composition. Two AST-only entrypoint checks verify
-the packaged helper branch exits before Torch imports and the numeric helper
-imports only its declared standard-library dependencies.
-
-One explicitly approved real macOS census queried only its own short-lived
-test-runner family: two numeric process rows, valid birth and RSS shapes, 268ms
-for the observation test. It was not repeated. This proves that development
-adapter's numeric OS observation, not a neural runtime, actual DMA access,
-Windows/Linux execution, a packaged binary, learned capability or UI behavior.
-
-No brain creation, loading, training, quiz, hosted CI, release, package build,
-push, provider request or account action was performed. This is not a live
-multi-brain memory benchmark. Samples, reservations and pressure handling are
-cooperative, so they are not advertised as hard RSS limits, physical page
-pinning or protection against arbitrary noncooperating native allocations.
+Quota, custody and transport fixtures use injected process readings, temporary
+SQLite databases and non-neural supervisors. A scoped macOS numeric census
+exercises OS observation only. Neither is a live multi-brain memory benchmark
+or qualification of Windows/Linux, packaged binaries, DMA access, learned
+capability or integrated UI behavior. Samples, reservations and pressure
+handling are cooperative, not hard RSS limits, physical page pinning or
+protection against arbitrary noncooperating native allocations.

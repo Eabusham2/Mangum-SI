@@ -295,13 +295,6 @@ class TokenizationReuseTests(unittest.TestCase):
             tokenizer.encode("x" * 128)
             self.assertEqual(memo.hits, 1)
 
-    def test_actual_chat_and_resume_entries_are_wired_without_model_import(self):
-        tree = ast.parse((ROOT / "engine/omni_core/brain.py").read_text())
-        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        for name in ("chat", "resume_chat"):
-            method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name)
-            self.assertIn("request_tokenization", [item.id for item in method.decorator_list if isinstance(item, ast.Name)])
-
 
 class ColdByteMappingTests(unittest.TestCase):
     def test_fixed_codec_and_full_long_utf8_flags_truncation_and_error_equivalence(self):

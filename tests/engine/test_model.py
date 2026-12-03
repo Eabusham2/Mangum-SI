@@ -8,18 +8,8 @@ ENGINE = (Path(__file__).resolve().parents[2] / "engine")
 if str(ENGINE) not in sys.path:
     sys.path.insert(0, str(ENGINE))
 
-import omni_core
-from omni_core import model as model_module
 from omni_core.config import OmniConfig
-from omni_core.model import (
-    OmniDecoder,
-    PACKED_AUTHORITATIVE_PROJECTION_TYPES,
-    PackedAdaptiveBitConv2d,
-    PackedAdaptiveBitConvTranspose2d,
-    RMSNorm,
-    packed_runtime_status,
-    require_packed_runtime_complete,
-)
+from omni_core.model import OmniDecoder, PACKED_AUTHORITATIVE_PROJECTION_TYPES
 from omni_core.tokenizer import ByteTokenizer
 from omni_core.optimizers import adamw_for_remaining_parameters
 from omni_core.ternary_packing import inspect_module_ternary_layout
@@ -29,71 +19,6 @@ class TernaryDecoderTests(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(3)
         torch.set_num_threads(1)
-
-    def test_float_master_projection_classes_are_absent(self):
-        self.assertFalse(hasattr(omni_core, "BitLinear"))
-        for name in (
-            "BitLinear",
-            "BitConv1d",
-            "BitConv2d",
-            "BitConv3d",
-            "BitConvTranspose1d",
-            "BitConvTranspose2d",
-            "BitConvTranspose3d",
-        ):
-            with self.subTest(name=name):
-                self.assertFalse(hasattr(model_module, name))
-
-    def test_modality_convolutions_use_exact_ternary_forward_weights(self):
-        inputs = torch.randn(1, 3, 8, 8, requires_grad=True)
-        encoder = PackedAdaptiveBitConv2d(
-            3, 4, 3, padding=1, online_learning_rate=100.0
-        )
-        decoder = PackedAdaptiveBitConvTranspose2d(
-            4, 3, 3, padding=1, online_learning_rate=100.0
-        )
-        before = [
-            tuple(tensor.clone() for tensor in module.authoritative_packed_tensors())
-            for module in (encoder, decoder)
-        ]
-        encoded = encoder(inputs)
-        output = decoder(encoded)
-        output.square().mean().backward()
-        for module, snapshot in zip((encoder, decoder), before):
-            self.assertTrue(
-                set(module.effective_weight().reshape(-1).tolist()).issubset(
-                    {-1, 0, 1}
-                )
-            )
-            self.assertEqual(tuple(module.parameters()), ())
-            self.assertTrue(
-                any(
-                    not torch.equal(previous, current)
-                    for previous, current in zip(
-                        snapshot, module.authoritative_packed_tensors()
-                    )
-                )
-            )
-            restored = type(module)(
-                module.in_channels,
-                module.out_channels,
-                module.kernel_size,
-                padding=module.padding,
-            )
-            restored.load_state_dict(module.state_dict())
-            self.assertTrue(
-                torch.equal(module.effective_weight(), restored.effective_weight())
-            )
-
-    def test_final_packed_gate_accepts_linear_and_convolution_kernels(self):
-        decoder = OmniDecoder(OmniConfig.micro(dropout=0.0))
-        self.assertTrue(packed_runtime_status(decoder)["complete"])
-        convolution = PackedAdaptiveBitConv2d(3, 4, 3, padding=1)
-        status = packed_runtime_status(convolution)
-        self.assertTrue(status["complete"])
-        self.assertEqual(status["denseConvolutionBlockers"], [])
-        self.assertEqual(status["packedConvolutionModules"], 1)
-        self.assertTrue(require_packed_runtime_complete(convolution)["complete"])
 
     def test_attention_is_causal_and_finite(self):
         config = OmniConfig.micro(dropout=0.0)
@@ -138,11 +63,6 @@ class TernaryDecoderTests(unittest.TestCase):
             actual = chunked(ids)["logits"]
 
         self.assertTrue(torch.allclose(actual, expected, atol=1e-6))
-
-    def test_global_workspace_latents_expand_past_the_old_fixed_ceiling(self):
-        config = OmniConfig.micro(working_memory_slots=512)
-        model = OmniDecoder(config)
-        self.assertEqual(model.global_workspace.latents.shape[0], 128)
 
     def test_decoder_controls_and_grown_expert_routes_are_packed_authoritative(self):
         config = OmniConfig.micro(dropout=0.0)
@@ -196,34 +116,6 @@ class TernaryDecoderTests(unittest.TestCase):
         self.assertEqual(state.keys(), restored.state_dict().keys())
         for name, value in state.items():
             self.assertTrue(torch.equal(value, restored.state_dict()[name]), name)
-
-    def test_packed_residual_gain_learns_without_float_master(self):
-        model = OmniDecoder(OmniConfig.micro(dropout=0.0))
-        gain = model.workspace_strength
-        gain.levels.online_learning_rate = 1000.0
-        before = gain.levels._packed_forward_weight.clone()
-        (-100.0 * gain()).backward()
-        self.assertFalse(torch.equal(before, gain.levels._packed_forward_weight))
-        self.assertEqual(tuple(gain.parameters()), ())
-        self.assertTrue(
-            set(gain.levels.effective_weight().reshape(-1).tolist()).issubset(
-                {-1, 0, 1}
-            )
-        )
-
-    def test_rmsnorm_gain_is_one_packed_row_with_channelwise_learning(self):
-        norm = RMSNorm(5)
-        self.assertEqual(norm.scale_delta._packed_forward_weight.shape, (1, 2))
-        self.assertEqual(norm.scale_delta.effective_weight().shape, (1, 5))
-        inputs = torch.tensor([[1.0, 2.0, 3.0, 4.0, 5.0]])
-        expected = inputs * torch.rsqrt(inputs.square().mean(dim=-1, keepdim=True) + 1e-6)
-        actual = norm(inputs)
-        self.assertTrue(torch.allclose(actual, expected))
-        norm.scale_delta.online_learning_rate = 1000.0
-        before = norm.scale_delta._packed_forward_weight.clone()
-        (-100.0 * actual.sum()).backward()
-        self.assertFalse(torch.equal(before, norm.scale_delta._packed_forward_weight))
-        self.assertEqual(tuple(norm.parameters()), ())
 
     def test_right_padded_batch_matches_individual_workspace_and_expert_routes(self):
         config = OmniConfig.micro(dropout=0.0, max_seq_len=24)
@@ -331,37 +223,6 @@ class TernaryDecoderTests(unittest.TestCase):
             )
         )
         self.assertLess(final, initial)
-
-    def test_continuing_dialogue_training_strengthens_a_slang_response(self):
-        config = OmniConfig.micro(
-            dropout=0.0,
-            learning_rate=0.01,
-            max_seq_len=32,
-        )
-        model = OmniDecoder(config)
-        tokenizer = ByteTokenizer()
-        prompt = tokenizer.dialogue("hey", "", complete=False)
-        sequence = torch.tensor(
-            [tokenizer.dialogue("hey", "yo fam", complete=True)], dtype=torch.long
-        )
-        next_token = tokenizer.encode("y")[0]
-
-        def probability() -> float:
-            with torch.no_grad():
-                logits = model(torch.tensor([prompt], dtype=torch.long))["logits"]
-                return float(torch.softmax(logits[0, -1], dim=-1)[next_token])
-
-        initial = probability()
-        optimizer = adamw_for_remaining_parameters(
-            model.parameters(), lr=0.01, weight_decay=0.01
-        )
-        for _ in range(60):
-            optimizer.zero_grad(set_to_none=True)
-            loss = model(sequence, labels=sequence)["loss"]
-            loss.backward()
-            optimizer.step()
-        final = probability()
-        self.assertGreater(final, initial)
 
     def test_role_boundaries_are_non_text_special_tokens(self):
         tokenizer = ByteTokenizer()

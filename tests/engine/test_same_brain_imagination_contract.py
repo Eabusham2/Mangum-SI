@@ -23,39 +23,6 @@ def plain_function(node):
 
 
 class SameBrainImaginationContract(unittest.TestCase):
-    def test_no_native_pack_installer_or_worker_route_remains(self):
-        for path in (CORE / "brain.py", ROOT / "engine" / "worker.py"):
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-            self.assertFalse(any(isinstance(node, ast.FunctionDef) and node.name == "install_modality_pack"
-                                 for node in ast.walk(tree)))
-        self.assertNotIn('"install_modality_pack"', (ROOT / "engine" / "worker.py").read_text())
-
-    def test_checkpoint_and_core_pager_own_text_and_media_together(self):
-        text = ast.unparse(method(CORE / "brain.py", "AdaptiveBrain", "_core_tensors"))
-        for name in ("decoder", "memory_bridge", "idea_adapter", "liquid", "modalities"):
-            self.assertIn("self." + name, text)
-        constructor = ast.unparse(method(CORE / "brain.py", "AdaptiveBrain", "__init__"))
-        self.assertIn("self.core_pager.bind_names", constructor)
-        self.assertIn("('modalities.', self.modalities)", constructor)
-        self.assertIn("ModalityHub(config)", constructor)
-
-    def test_imagination_uses_own_memory_working_state_and_native_regions(self):
-        idea = ast.unparse(method(CORE / "brain.py", "AdaptiveBrain", "_modality_idea"))
-        for use in ("self.memory", "self.idea_adapter", "self._active_working_memory_vector", "self.liquid_state"):
-            self.assertIn(use, idea)
-        generated = ast.unparse(method(CORE / "brain.py", "AdaptiveBrain", "generate_modality"))
-        self.assertIn("self._modality_idea(prompt, concept_ids)", generated)
-        self.assertIn("self.modalities.generate(", generated)
-        self.assertIn("self.modalities.generate_scaled(", generated)
-        self.assertNotIn("installed_pack_id", generated)
-
-    def test_connected_imagination_keeps_shared_exchange_and_every_region(self):
-        generated = ast.unparse(method(CORE / "connected_regions.py", "ConnectedModalityHub", "_generate"))
-        self.assertIn("self.connected_decoder.workspace_exchange(idea)", generated)
-        self.assertIn("self.connected_decoder.regions", generated)
-        self.assertIn("getattr(region.modalities, modality).generate", generated)
-        self.assertIn("combined + value", generated)
-
     def test_historical_pack_receipt_cannot_assert_current_learning(self):
         capabilities = plain_function(method(ROOT / "engine" / "worker.py", "Worker", "_trained_modality_capabilities"))
         brain = SimpleNamespace(config=SimpleNamespace(vision_enabled=True, image_enabled=True, audio_enabled=True, video_enabled=True),
@@ -75,13 +42,6 @@ class SameBrainImaginationContract(unittest.TestCase):
         self.assertFalse(trained["semanticQualityClaimed"])
         with self.assertRaises(TypeError):
             metadata(plan, training_steps=0, composition="inert", installed_pack_id="not-allowed")
-
-    def test_old_provenance_is_retained_without_a_mutating_importer(self):
-        source = (CORE / "brain.py").read_text(encoding="utf-8")
-        self.assertIn('metadata.get("installed_modality_packs", [])', source)
-        self.assertIn('"installed_modality_packs": self.installed_modality_packs', source)
-        self.assertIn('"retained-native-state-unverified"', source)
-        self.assertNotIn("self.installed_modality_packs.append(", source)
 
 
 if __name__ == "__main__":

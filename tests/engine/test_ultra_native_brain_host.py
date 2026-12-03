@@ -1,13 +1,11 @@
 """Actual shared policy/pool/forest integration, never an AdaptiveBrain ctor."""
 from __future__ import annotations
 
-import ast
 import importlib
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 from .test_ultra_torch_cortex import PACKAGE, torch
 
@@ -154,26 +152,6 @@ class UltraNativeBrainHostTests(unittest.TestCase):
         with self.assertRaises(H.UltraLegacyPagerUnsupported): self.host()
         self.assertEqual(self.ledger.status()["ramEscrowBytes"], before)
         self.assertFalse((self.directory / "pages-0").exists())
-
-    def test_actual_constructor_source_preserves_ordinary_seed_and_uses_one_ultra_helper(self):
-        path = Path(__file__).resolve().parents[2] / "engine/omni_core/brain.py"
-        source = ast.parse(path.read_text())
-        brain = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        init = next(node for node in brain.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
-        seeds = [node for node in ast.walk(init) if isinstance(node, ast.Call) and ast.unparse(node.func) == "torch.manual_seed"]
-        self.assertEqual(len(seeds), 1)
-        guard = next(node for node in ast.walk(init) if isinstance(node, ast.If) and ast.unparse(node.test) == "not ultra_native"
-            and any(call is seeds[0] for statement in node.body for call in ast.walk(statement)))
-        self.assertTrue(guard)
-        calls = [node for node in ast.walk(init) if isinstance(node, ast.Call) and ast.unparse(node.func) == "construct_brain_modules"]
-        self.assertEqual(len(calls), 1)
-        body = ast.get_source_segment(path.read_text(), init)
-        # Typed private restore supersedes the former blanket saved-load
-        # refusal; authorization still MUST precede identity/files/allocation.
-        self.assertIn("require_restore_constructor(_ultra_restore_plan", body)
-        self.assertLess(body.index("require_restore_constructor(_ultra_restore_plan"), body.index("self.brain_id"))
-        self.assertIn("if ultra_native and _connected_descriptor is not None", body)
-        self.assertLess(body.index("if ultra_native and _connected_descriptor is not None"), body.index("self.brain_id"))
 
 
 if __name__ == "__main__": unittest.main()

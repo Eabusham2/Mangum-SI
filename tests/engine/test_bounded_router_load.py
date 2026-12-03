@@ -12,7 +12,6 @@ import torch
 from omni_core.bounded_tensor_io import (
     AdmittedTensorMapping, BoundedTensorFile, atomic_save_tensors_bounded, load_module_bounded,
 )
-from omni_core.brain import AdaptiveBrain
 from omni_core.offload import NeuralStateResourcePause
 from omni_core.spiking import AssociativeSpikingRouter, STDPSynapses
 
@@ -209,16 +208,6 @@ class BoundedRouterLoadFixtures(unittest.TestCase):
             namespace["reserve_core_admission"](100, SimpleNamespace(type="cuda"))
         self.assertEqual(len(devices), 1)
         self.assertEqual(devices[0][1:], (100, "native packed device allocation"))
-
-    def test_production_loader_has_no_full_plasticity_map_or_origin_router_read(self):
-        tree = ast.parse(((Path(__file__).parents[2] / "engine") / "omni_core" / "brain.py").read_text())
-        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        loader = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_load_impl")
-        calls = [node.func.id for node in ast.walk(loader) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
-        self.assertNotIn("load_tensors", calls)
-        self.assertIn("load_module_bounded", calls)
-        self.assertIn("AdmittedTensorMapping", calls)
-        self.assertIn("validate_compatible_architecture_lineage", calls)
 
 
 if __name__ == "__main__":

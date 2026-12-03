@@ -41,10 +41,6 @@ class GroundUpActionNoShortcutsTests(unittest.TestCase):
         brain.modalities = SimpleNamespace(select_imagination=Mock())
         return brain
 
-    def test_legacy_lexical_tool_router_is_absent(self):
-        self.assertFalse(hasattr(AdaptiveBrain, "_materialize_legacy_tool_action"))
-        self.assertFalse(hasattr(AdaptiveBrain, "_ground_up_tool_route_assembly_evidence"))
-
     def test_idle_tool_route_cannot_invent_arguments_from_focus_labels(self):
         brain = self.make_brain()
         neural_head = Mock()

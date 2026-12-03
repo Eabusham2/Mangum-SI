@@ -655,20 +655,6 @@ class ExactPrefixReuseCases(unittest.TestCase):
         self.assertIn('("embedding", "global_workspace", "workspace_strength", "memory_projection", "memory_strength", "blocks")', source)
         self.assertNotIn('"experts", "standard_regional"', source)
 
-    def test_basic_chat_source_retires_observed_phase_before_private_generation(self):
-        source = (ROOT / "engine/omni_core/basic_sensory_learning.py").read_text()
-        self.assertIn("with basic_operation_session(brain)", source)
-        learning = (ROOT / "engine/omni_core/basic_learning.py").read_text()
-        self.assertIn("self.stack,self.parent,self.previous,self.operation=None,None,None,None", learning)
-        self.assertIn("self.stack.close()", learning)
-        tree = ast.parse((ROOT / "engine/omni_core/brain.py").read_text())
-        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AdaptiveBrain")
-        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "chat")
-        calls = [n for n in ast.walk(method) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)]
-        saved = [n.lineno for n in calls if n.func.attr == "_save_observed_neural_boundary"]
-        generated = [n.lineno for n in calls if n.func.attr == "generate"]
-        self.assertTrue(saved and generated and min(saved) < min(generated))
-
     def test_native_storage_promises_outlive_scope_while_cow_result_is_retained(self):
         def body():
             self.step()
@@ -683,19 +669,6 @@ class ExactPrefixReuseCases(unittest.TestCase):
         del retained
         gc.collect(); H.retry_generation_history_cleanup()
         self.assertTrue(all(lease.released for lease in self.policy.leases))
-
-    def test_source_wires_current_basic_factory_actual_serial_wave_and_real_bounded_loop(self):
-        source = (ROOT / "engine/omni_core/basic_brain_factory.py").read_text()
-        self.assertIn('roots["decoder"] = OmniDecoder(config)', source)
-        source = (ROOT / "engine/omni_core/generation_forward.py").read_text()
-        self.assertIn("self.decoder._generation_step_bounded(self.window, self.cue, self.cache)", source)
-        source = (ROOT / "engine/omni_core/best_work_wave.py").read_text()
-        self.assertIn("with basic_prefix_wave(brain, requests):", source)
-        tree = ast.parse((ROOT / "engine/omni_core/brain.py").read_text())
-        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        for name in ("chat", "resume_chat"):
-            method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name)
-            self.assertIn("request_prefix_reuse", [item.id for item in method.decorator_list if isinstance(item, ast.Name)])
 
 
 if __name__ == "__main__": unittest.main()

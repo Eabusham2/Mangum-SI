@@ -43,6 +43,14 @@ afterEach(() => {
 });
 
 describe("immutable release tag gate", () => {
+  it("accepts stable versions and rejects ambiguous or unmappable mobile build numbers", async () => {
+    const { stableReleaseVersion } = await import(pathToFileURL(resolve("scripts/release-version-policy.mjs")).href);
+    expect(stableReleaseVersion("2.0.0")).toEqual({ major: 2, minor: 0, patch: 0, tag: "v2.0.0", androidVersionCode: 20_000 });
+    expect(stableReleaseVersion("1.1.1").androidVersionCode).toBe(10_101);
+    for (const version of ["0.9.0", "2.0.0-beta", "02.0.0", "2.01.0", "2.0", "2.100.0", "210001.0.0"])
+      expect(() => stableReleaseVersion(version)).toThrow();
+  });
+
   it("allows an unbound/current tag and rejects one bound to another commit", async () => {
     const directory = mkdtempSync(join(tmpdir(), "omni-release-tag-"));
     temporaryDirectories.push(directory);

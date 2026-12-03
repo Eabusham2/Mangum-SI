@@ -6,7 +6,7 @@ import { chromium, expect, test } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { createServer } from "vite";
 import type { IdleSpeechStreamEvent } from "../../src/shared/idleSpeechStream";
-import type { WholeAppCompositionControl } from "./whole-app-audit-contract";
+import type { WholeAppCompositionControl } from "./whole-app-fixture-contract";
 
 declare global {
   interface Window {

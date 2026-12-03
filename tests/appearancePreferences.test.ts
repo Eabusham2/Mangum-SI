@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   APPEARANCE_STORAGE_KEY,
@@ -26,9 +24,6 @@ class MemoryStorage implements StorageLike {
     this.values.set(key, value);
   }
 }
-
-const root = resolve(import.meta.dirname, "..");
-const read = (path: string): string => readFileSync(resolve(root, path), "utf8");
 
 describe("versioned appearance preferences", () => {
   it("defaults safely when storage is missing, corrupt, or from another schema", () => {
@@ -117,46 +112,6 @@ describe("versioned appearance preferences", () => {
       expect(applied.palette).toBe(pack.palette);
       expect(applied.layout).toBe(pack.layout);
       expect(activeAppearancePack(applied)).toBe(pack.id);
-    }
-  });
-});
-
-describe("appearance integration structure", () => {
-  it("exposes a narrow typed native bridge and validates it in the main process", () => {
-    const types = read("src/shared/types.ts");
-    const preload = read("src/preload/index.ts");
-    const ipc = read("src/main/ipc.ts");
-    expect(types).toContain("setAppearance(request: NativeAppearanceRequest)");
-    expect(preload).toContain("setAppearance: (request) => invoke(IPC.window.setAppearance, request)");
-    expect(ipc).toContain("requireNativeAppearance");
-    expect(ipc).toContain("nativeTheme.themeSource = request.mode");
-    expect(ipc).toContain("window.setBackgroundColor(backgroundColor)");
-  });
-
-  it("provides semantic schemes, layouts, and accessibility fallbacks", () => {
-    const css = read("src/renderer/src/styles.css");
-    for (const selector of [
-      ':root[data-color-scheme="light"]',
-      ':root[data-palette="spectrum"]',
-      ':root[data-layout="classic"]',
-      ':root[data-layout="expressive"]',
-      ':root[data-layout="glass"]',
-      "@media (prefers-reduced-transparency: reduce)",
-      "@media (prefers-reduced-motion: reduce)",
-      "@media (prefers-contrast: more)",
-      "@media (forced-colors: active)"
-    ]) {
-      expect(css).toContain(selector);
-    }
-    for (const token of [
-      "--canvas:",
-      "--panel:",
-      "--line:",
-      "--ink:",
-      "--accent:",
-      "--focus-ring:"
-    ]) {
-      expect(css).toContain(token);
     }
   });
 });

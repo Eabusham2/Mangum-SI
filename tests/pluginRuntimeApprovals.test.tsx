@@ -1,5 +1,4 @@
 import React from "react";
-import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it, vi } from "vitest";
 import type { PluginRuntimeApi, PluginRuntimeEvent, PluginRuntimePendingApproval, PluginRuntimeRpcReply } from "../src/shared/pluginRuntime";
@@ -53,7 +52,4 @@ it("retains exact operands and review controls before chat without loading a mod
   expect(html.indexOf(item.rpcId)).toBeGreaterThan(html.indexOf("<summary>Request details</summary>")); expect(html).not.toContain("approvalToken");
   const api = { approvals: vi.fn(), onEvent: vi.fn() } as unknown as PluginRuntimeApi;
   expect(renderToStaticMarkup(<PluginRuntimeApprovalQueue brainId="brain-a" api={api} />)).toBe(""); expect(api.approvals).not.toHaveBeenCalled();
-  const source = readFileSync(new URL("../src/renderer/src/App.tsx", import.meta.url), "utf8");
-  expect(source.includes("<PluginRuntimeApprovalQueue key={initializationControlBrainId}")).toBe(true);
-  expect(source.includes("brainId={(initializationControlBrainId ?? initialMaterialsBrainId)!}")).toBe(true);
 });

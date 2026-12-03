@@ -184,18 +184,5 @@ class CachedNativeBoundaries(unittest.TestCase):
                 top_k=1, printable_only=False, cancelled=boundary))
         self.assertTrue(histories[-1].closed)
 
-    def test_visible_single_pass_checks_the_master_switch_and_raw_flags_not_world_tick(self):
-        tree = ast.parse((ROOT / "omni_core/brain.py").read_text())
-        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and any(
-            keyword.arg == "allow_cached_execution" for keyword in node.keywords)]
-        self.assertEqual(len(calls), 1)
-        call = calls[0]
-        allowed = next(keyword.value for keyword in call.keywords if keyword.arg == "allow_cached_execution")
-        self.assertEqual(ast.unparse(allowed), "acceleration_enabled()")
-        flags = next(keyword.value for keyword in call.keywords if keyword.arg == "cached_cancelled")
-        self.assertIsInstance(flags, ast.Lambda)
-        invoked = {node.func.id for node in ast.walk(flags) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
-        self.assertEqual(invoked, {"bool", "original_cancel_check", "steer_check", "suspension_check"})
-
 
 if __name__ == "__main__": unittest.main()

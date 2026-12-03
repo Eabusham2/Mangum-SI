@@ -1264,6 +1264,7 @@ describe("BrainRepository lifecycle", () => {
     const legacyInput = {
       ...DEFAULT_CONFIG,
       name: "Unconfigured mind",
+      recursiveImprovement: false,
       curiosityDrive: 1,
       noveltyDrive: 0,
       noise: 0.99,
@@ -1274,6 +1275,7 @@ describe("BrainRepository lifecycle", () => {
       ternaryWeights: false
     } as typeof DEFAULT_CONFIG & Record<string, unknown>;
     const brain = await repository.create(legacyInput);
+    expect(brain.config.recursiveImprovement).toBe(true);
     const stored = JSON.parse(
       await readFile(join(repository.brainDirectory(brain.id), "brain.json"), "utf8")
     ) as { config: Record<string, unknown> };

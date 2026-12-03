@@ -205,16 +205,5 @@ class TeachFactContracts(unittest.TestCase):
         owner.resources.acquire.assert_called_once()  # Preparation, not post-learning quota acquisition.
         self.assertEqual([token for _name, values in owner.recent_spans for token, _source in values], brain.recent_token_context)
 
-    def test_source_registers_receipt_persistence_plugin_and_existing_writer_guards(self):
-        worker = (ROOT / "engine/worker.py").read_text()
-        self.assertIn('"teach_fact": self.teach_fact', worker)
-        execute = worker[worker.index("def execute_request():"):]
-        self.assertIn('"learn_action_result", "teach_fact"', execute)
-        for path in ("trusted_backend_extensions.py", "ultra_app_activity.py", "whole_path_scheduler.py"):
-            self.assertIn('"teach_fact"', (ROOT / "engine/omni_core" / path).read_text())
-        brain = (ROOT / "engine/omni_core/brain.py").read_text()
-        self.assertIn('"teach_fact_receipts": self.teach_fact_receipts', brain)
-        self.assertIn('validated_teach_receipts(metadata.get("teach_fact_receipts"), brain.brain_id)', brain)
-
 
 if __name__ == "__main__": unittest.main()

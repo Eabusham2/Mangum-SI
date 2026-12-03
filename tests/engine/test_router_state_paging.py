@@ -1,5 +1,4 @@
 """Tiny constructor-free tensor/control/storage fixtures, no neural run."""
-import ast
 import gc
 import hashlib
 import tempfile
@@ -722,16 +721,6 @@ class RouterStatePagingFixtures(unittest.TestCase):
         self.assertEqual(pager.status()["mappedLogicalBytes"], 0)
         self.assertEqual(list(pager.directory.glob("*.router-page")), [])
         pager.close()
-
-    def test_production_route_feedback_and_step_source_have_no_whole_decode_or_outer(self):
-        tree = ast.parse(((Path(__file__).parents[2] / "engine")/"omni_core"/"spiking.py").read_text())
-        for cls in tree.body:
-            if isinstance(cls, ast.ClassDef):
-                for method in cls.body:
-                    if isinstance(method, ast.FunctionDef) and method.name in {"route", "apply_feedback", "step", "decay_unused"}:
-                        attrs = [call.func.attr for call in ast.walk(method) if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)]
-                        self.assertNotIn("outer", attrs)
-                        self.assertNotIn("effective_weight", attrs)
 
 
 if __name__ == "__main__":

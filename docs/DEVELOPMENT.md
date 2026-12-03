@@ -175,7 +175,7 @@ trains a brain; the app's production disk-reserve policy is unchanged.
 
 ## Implementation contracts
 
-- Build and recall: [ground-up native Build](development/GROUND_UP_OMNICORTEX.md), [native text and Ponder](development/NATIVE_TEXT_CONDITIONING_BOUNDARY.md), and [native memory acceptance](development/MULTISTAGE_MEMORY_ACCEPTANCE.md).
-- Storage and integrity: [disk-space admission](development/DISK_SPACE_CONTRACT.md), [resource planning](RESOURCE_MEMORY_PLANNER.md), [substrate persistence](development/SUBSTRATE_PERSISTENCE.md), and [paged dirty journal and checkpoint recovery](development/PAGED_DIRTY_JOURNAL_SEAM.md).
-- Isolation and rollback: [inline media and slow snapshots](development/INLINE_SLOW_SNAPSHOT_BOUNDARY.md) and [parameter diagnostics](development/PARAMETER_DIAGNOSTIC_BOUNDARY.md).
-- Media: [first-use codec gateway](development/CODEC_GATEWAY_BOUNDARY.md), [video runtime provisioning](development/VIDEO_RUNTIME_PROVISIONING.md), and [same-brain voice](development/SAME_BRAIN_VOICE.md).
+- Build and recall: [ground-up native Build](development/GROUND_UP_OMNICORTEX.md), [native text and Ponder](ARCHITECTURE.md#text-cortex), and [learning evidence](ARCHITECTURE.md#per-turn-data-flow).
+- Storage and integrity: [disk-space admission](development/DISK_SPACE_CONTRACT.md), [resource planning](RESOURCE_MEMORY_PLANNER.md), and [substrate persistence and incremental checkpoints](development/SUBSTRATE_PERSISTENCE.md).
+- Isolation and rollback: [media isolation, integrity snapshots, and parameter diagnostics](ARCHITECTURE.md#isolation-diagnostics-and-rollback).
+- Media: [video runtime provisioning and first-use setup](development/VIDEO_RUNTIME_PROVISIONING.md) and [same-brain voice](development/SAME_BRAIN_VOICE.md).

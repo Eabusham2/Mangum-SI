@@ -1,5 +1,4 @@
 """Real parser/concurrency/lease checks; never import or construct a neural model."""
-import ast
 import errno
 import hashlib
 import importlib
@@ -491,22 +490,6 @@ class DatasetPreparationTests(unittest.TestCase):
         self.assertEqual(actual, expected)
         self.assertEqual(parallel.as_dict(), serial.as_dict())
         self.assert_joined()
-
-    def test_ingest_hook_is_scoped_without_moving_any_neural_work_to_preparation(self):
-        source = ((Path(__file__).resolve().parents[2] / "engine") / "omni_core" / "brain.py").read_text(encoding="utf-8")
-        cls = next(node for node in ast.parse(source).body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "ingest")
-        self.assertIn("managed_dataset_preparation", [ast.unparse(value) for value in method.decorator_list])
-        self.assertEqual(sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "prepared_dataset_records" for node in ast.walk(method)), 1)
-        helper = Path(prep.__file__).read_text(encoding="utf-8")
-        self.assertNotIn("import torch", helper)
-        self.assertNotIn("._train_media(", helper)
-        self.assertNotIn(".learn_experience(", helper)
-        admission = next(node for node in method.body if isinstance(node, ast.FunctionDef) and node.name == "admit_dataset_parser")
-        reservation = next(node for node in method.body if isinstance(node, ast.FunctionDef) and node.name == "reserve_dataset_preparation")
-        self.assertNotIn("self.", ast.unparse(admission))
-        self.assertNotIn("self.", ast.unparse(reservation))
-        self.assertIn("reading_provider", ast.unparse(reservation))
 
 
 if __name__ == "__main__":

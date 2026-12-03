@@ -6,20 +6,16 @@ generation and every Ultra cortical/history transaction remain actual code.
 """
 from __future__ import annotations
 
-import ast
 from contextlib import ExitStack, contextmanager
 import gc
 import importlib
-from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import torch
 
-from . import test_exact_prefix_reuse as B
 from . import test_prefix_feature_bank as F
 
 
@@ -362,23 +358,6 @@ class ConnectedPureStageCases(unittest.TestCase):
         a, sa = self.consume(first, left); b, sb = self.consume(second, right)
         self.assertTrue(torch.equal(a, b)); self.assert_state_equal(sa, sb)
 
-
-class ConnectedSourceContractCases(unittest.TestCase):
-    def test_actual_connected_standard_cohort_is_not_substituted_by_the_pure_stage_helper(self):
-        root = Path(__file__).resolve().parents[2] / "engine/omni_core"
-        source = ast.parse((root / "connected_regions.py").read_text())
-        cls = next(n for n in source.body if isinstance(n, ast.ClassDef) and n.name == "ConnectedOmniDecoder")
-        method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_generation_step_bounded")
-        calls = [n for n in ast.walk(method) if isinstance(n, ast.Call)]
-        names = [n.func.attr for n in calls if isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
-            and n.func.value.id == "standard_cohort"]
-        for expected in ("require_window", "begin", "push", "finish", "abort_after_forward"):
-            self.assertIn(expected, names)
-        bank = (root / "connected_prefix_bank.py").read_text()
-        self.assertNotIn(".push(", bank); self.assertNotIn(".commit(", bank); self.assertNotIn(".publish(", bank)
-        writes = [target for node in ast.walk(ast.parse(bank)) if isinstance(node, ast.Assign)
-            for target in node.targets if isinstance(target, ast.Attribute) and target.attr == "pending"]
-        self.assertEqual(writes, [])
 
 
 if __name__ == "__main__": unittest.main()

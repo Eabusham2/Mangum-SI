@@ -7,7 +7,7 @@ import { createPresetConfig, type ActionEvent, type ActionReplyAnchor, type Brai
   type ChatTurnMetadata, type ConversationLedgerEntry, type OmniApi, type RuntimeJobEvent, type DatasetPreviewProgress,
   type ThoughtTrace, type LiveObservationEvent } from "../../src/shared/types";
 import type { PonderSelfReport, PonderSelfReportDelta } from "../../src/shared/ponderSelfReport";
-import type { WholeAppCompositionControl } from "./whole-app-audit-contract";
+import type { WholeAppCompositionControl } from "./whole-app-fixture-contract";
 import type { PluginEvent, PluginsApi } from "../../src/shared/plugins";
 import type { McpCapabilityEvent } from "../../src/shared/mcpCapabilities";
 import "../../src/renderer/src/styles.css";

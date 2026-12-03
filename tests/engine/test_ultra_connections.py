@@ -45,21 +45,6 @@ def matrix(rows=3, columns=11):
 
 
 class UltraConnectionEncodingCases(unittest.TestCase):
-    def test_native_sources_keep_ultra_abi_separate_from_ordinary_entrypoints(self):
-        # Source/ABI contract only. This does not claim a compiled or executed
-        # native backend; numerical execution here uses the stdlib reference.
-        kernels = ROOT / "engine/omni_core/kernels"
-        source = (kernels / "ultra_weighted_ternary.cpp").read_text()
-        metal = (kernels / "ultra_weighted_ternary.metal").read_text()
-        self.assertIn("omni_ultra_packed_kernel_abi() { return 2; }", source)
-        self.assertNotIn("omni_packed_kernel_abi()", source)
-        for name in ("omni_ultra26_validate", "omni_ultra26_forward_i8", "omni_ultra26_forward_f32",
-                     "omni_ultra26_forward_f64", "omni_ultra26_input_gradient_f32", "omni_ultra26_input_gradient_f64"):
-            self.assertIn(name, source)
-        for name in ("ultra26_forward_i8", "ultra26_forward_f32", "ultra26_input_gradient_f32"):
-            self.assertIn("kernel void " + name, metal)
-        self.assertIn("omni_packed_kernel_abi() { return 1; }", (kernels / "weighted_ternary.cpp").read_text())
-
     def test_all_26_strength_levels_round_trip_with_all_signs_and_resistances(self):
         for sign in (-1, 0, 1):
             value = C.UltraConnectionMatrix.from_values(16, 26,

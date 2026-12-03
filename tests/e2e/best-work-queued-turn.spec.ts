@@ -5,7 +5,7 @@ import { chromium, expect, test } from "@playwright/test";
 import react from "@vitejs/plugin-react";
 import { createServer } from "vite";
 import type { CognitionProgress } from "../../src/shared/cognition";
-import type {} from "./whole-app-audit-contract";
+import type {} from "./whole-app-fixture-contract";
 
 /** Production App with an inert chat bridge, no worker or model. */
 test("automatically sends a Best Work follow-up only after the full reply is saved", async () => {

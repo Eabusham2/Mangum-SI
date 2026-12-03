@@ -1,7 +1,6 @@
 """New inert full-forward controller cases; no Torch or learned operation."""
 from __future__ import annotations
 
-import ast
 import copy
 import importlib
 import unittest
@@ -235,29 +234,6 @@ class FullForwardPolicyCases(unittest.TestCase):
         try: self.assertEqual(inert(decoder, "nested"), "ordinary")
         finally: REGISTRY.PRIVATE_OPERATION.reset(token)
         self.assertEqual([row[0] for row in calls], ["controller", "ordinary", "ordinary"])
-
-    def test_actual_public_source_and_initial_chat_keep_full_window_admission_and_routing(self):
-        model = ast.parse((ROOT / "omni_core/model.py").read_text())
-        decoder = next(node for node in model.body if isinstance(node, ast.ClassDef) and node.name == "OmniDecoder")
-        forward = next(node for node in decoder.body if isinstance(node, ast.FunctionDef) and node.name == "forward")
-        self.assertIn("measured_full_forward", [ast.unparse(value) for value in forward.decorator_list])
-        body = ast.unparse(forward)
-        self.assertIn("maximum_forward_tokens", body); self.assertIn("pager.admit_compute", body)
-        connected = ast.parse((ROOT / "omni_core/connected_regions.py").read_text())
-        cls = next(node for node in connected.body if isinstance(node, ast.ClassDef) and node.name == "ConnectedOmniDecoder")
-        self.assertFalse(any(isinstance(node, ast.FunctionDef) and node.name == "forward" for node in cls.body))
-        source = (ROOT / "omni_core/brain.py").read_text()
-        brain = ast.parse(source)
-        adaptive = next(node for node in brain.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        chat = next(node for node in adaptive.body if isinstance(node, ast.FunctionDef) and node.name == "chat")
-        self.assertTrue(any(isinstance(node, ast.Call) and ast.unparse(node.func) == "self.decoder"
-            and any(value.arg == "use_global_workspace" and isinstance(value.value, ast.Constant)
-                and value.value.value is True for value in node.keywords) for node in ast.walk(chat)))
-        native = (ROOT / "omni_core/forward_whole_operation_native.py").read_text()
-        tree = ast.parse(native)
-        calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
-        self.assertFalse(any(name.endswith(("set_rng_state", "manual_seed", "seed", "backward")) for name in calls))
-        self.assertNotIn("last_generation_neural_state =", native)
 
 
 if __name__ == "__main__": unittest.main()

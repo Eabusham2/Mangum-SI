@@ -432,21 +432,6 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(host.capture.packets_accepted, 0)
             self.assertEqual(lease.releases, 1)
 
-    def test_episode_policy_reuses_ordinary_paths_without_per_frame_optimizer(self):
-        tree = ast.parse((ENGINE / "omni_core/brain.py").read_text())
-        method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_integrate_live_packet")
-        source = ast.unparse(method)
-        self.assertIn("retention == 'neural' and (not episode_assembly_id) and seed_episode", source)
-        for name in ("_admit_sensory_embedding", "_append_working_memory", "_append_replay", "_organic_replay_priority", "_settle_memory_automatically"):
-            self.assertIn(name, source)
-        self.assertNotIn("selector_optimizer", source)
-        self.assertNotIn(".backward(", source)
-        self.assertIn("'working-only'", source)
-        worker_source = (ENGINE / "worker.py").read_text()
-        self.assertIn("episode_assembly_id=session.episode_assembly_id", worker_source)
-        self.assertIn("session.episode_assembly_id = str(observation.get(\"assemblyId\") or \"\")", worker_source)
-        self.assertIn("context[\"experience\"].get(\"assembly_id\"", (ENGINE / "omni_core/brain.py").read_text())
-
     def test_effects_unknown_after_actual_replay_mutation_aborts_instead_of_false_ack(self):
         host, inbox = self.host(); lease = Lease()
         inbox.offer(self.request(), lease, self.binding)

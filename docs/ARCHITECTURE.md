@@ -166,6 +166,14 @@ results are not current product mechanisms and cannot establish fluency,
 held-out recall, or cortical learning after Fresh Attention. Those outcomes
 remain unproven until a native ground-up trained brain passes them.
 
+Chat-learning acceptance requires a worker restart after clearing attention,
+with zero prior recent-dialogue tokens, foundation-history messages, prompt
+expansion or retrieved source text. Evidence must show accepted source coverage,
+fast synaptic mutation and a completed cortical weight update that survives
+reload, followed by a correct, nonverbatim model-generated answer to a held-out
+question that does not contain the answer. Exact sequence reconstruction,
+parameter-change fixtures and historical receipts do not pass that gate.
+
 ## Text cortex
 
 The current engine uses a deliberately small decoder-only transformer so CPU fixtures can perform real optimization:
@@ -189,6 +197,29 @@ now use packed ternary weights too. Normalization arithmetic, activations,
 liquid activity, plastic traces, bounded update scratch, and fixed structural
 constants still use higher precision, so the entire process is not 1.58-bit.
 The packed shards must cover every eligible projection and dynamic synapse.
+
+The byte-token text channel permits natural EOS before the first visible token
+and valid UTF-8 scalar encodings; it does not force ASCII, a language, persona
+or answer preference. NUL is excluded by the saved-message transport. Partial
+scalar bytes are not streamed, and Stop/Steer retains the exact emitted valid
+prefix. Natural EOS uses the typed no-reply receipt, not invented assistant text
+or a human-cancellation marker.
+
+Voluntary mid-generation Ponder returns a same-cortex cue to subsequent tokens.
+Old attention/KV and workspace statistics close before the exact retained prefix
+is recomputed under that cue, on both cached and full-prefix routes. An already
+sampled token is not retroactively rewritten. Later genuine prefixes may select
+Ponder again; decision replay remains idempotent and repeated external effects
+remain suppressed.
+
+Zero-visible warm Steer carries the actual predecessor HUMAN token segments in
+a private main-owned payload bound to brain, original turn/hash, successor and
+native attention epoch. It manufactures no assistant reply or ledger-history
+prompt, does not learn or save a completed predecessor turn, and does not
+duplicate saved partial turns. A Fresh epoch mismatch discards it. Carry plus
+current input must fit the selected context and admitted RAM or pause; oversized
+new input blocks Send rather than being cropped or silently enlarging context.
+Syntax, cache and ownership fixtures do not establish learned language quality.
 
 ## Best Work middle layer refinement
 
@@ -253,6 +284,49 @@ updates resist moving the more important weights away from those references;
 they are not frozen. Rejected work restores the same transaction's supported
 neural, protection, RNG and host state; this is not
 a guarantee of non-forgetting or proof that every recovery/device path passed.
+
+## Isolation, diagnostics and rollback
+
+Inline media clones the selected architecture into a constructor-free CPU
+skeleton, not a second initialized brain. Copies use admitted chunks from the
+same shared CPU allocation; packed owners spill to private mapped pages only
+under pressure. Nonweight/control state, activity, ideas, liquid state and later
+codec activations retain real resident minima. Unregistered tensor-bearing
+control objects are refused. Exact isolation still copies the full selected
+region, so insufficient RAM requires storage; it is not zero-copy isolation.
+Preparation errors retain the exact owned failed future and typed resource
+pause/error rather than dropping or regenerating an unowned artifact. Decoder
+state closes after actual completion or cancellation cleanup.
+
+Slow snapshots retain module/tensor references until bounded, admitted
+serialization of control state. Authoritative packed learned weights use a
+first-original changed-byte copy-on-write rollback journal, not an upfront
+whole-core copy. Resistance, counters, optimizer structure, mutable context,
+recent tokens and other controls still require an exact admitted baseline;
+uint8 dtype is not an exemption. Restore resolves live registered targets after
+topology restoration. Guards retain snapshots through real restore/commit and
+every logical-batch retry, then close them before final maintenance or failure.
+CPU-copy refusal can use the designated private disk fallback only when its
+transfer/header RAM and disk reserve are admitted.
+
+Core parameter diagnostics likewise journal first-original changed packed bytes
+under before-write hooks, including canonical/replica installs and rollback.
+Final actual codes determine signed-ternary-level net L2; repeated flips,
+reversals and interrupted or rolled-back writes are not cumulative net change.
+Stable owner/schema metadata survives paging; new experts contribute actual
+new codes. Replacement/removal of an existing topology is refused within this
+per-chat/idle scope; isolated evolution is a separate operation. Journals close
+on normal return, early Steer/EOS and exceptions. Cost scales with bytes touched
+plus sparse-index overhead, so full-change transactions can still be expensive.
+
+The core delta covers decoder, memory bridge, idea adapter and liquid
+weights/controls, not VSA vectors or sparse-edge net changes: those remain
+explicitly unmeasured/null, not zero. STDP is activity, not an all-substrate net
+weight metric. A zero core delta does not prove no learning. Exact SHA-256 still
+hashes shape, dtype and historical logical C-order bytes in bounded chunks,
+including GPU/strided inputs. It removes whole-owner clones, not O(P) reads.
+Constructor-free storage/tensor/control checks do not qualify large-model I/O,
+accelerator allocator behavior, trained quality or whole-brain recovery.
 
 ## Memory recipes
 

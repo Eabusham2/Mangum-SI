@@ -117,10 +117,8 @@ The shared `BrainConfig` and desktop defaults now preserve these settings.
 Repository normalization rejects invalid enabled values and budgets, while
 older native configurations receive the disabled default. Device & runtime
 has an optional Best Work checkbox and a collapsed search-budget control;
-saves use the existing preflighted worker/config transaction. Two focused
-desktop cases passed for save/reload, invalid-input rejection, worker delivery
-and unchanged architecture. Both TypeScript projects passed. Screenshot and
-full interaction acceptance remain open.
+saves use the existing preflighted worker/config transaction. Screenshot and
+full interaction acceptance remain separate gates.
 
 The worker forwards `cognition-progress` as `chat-cognition`, in the normal
 notification order. It is not a reply-completion event. Measured progress
@@ -134,30 +132,11 @@ implemented separately in `src/shared/cognition.ts`, `brainService.ts`,
 `chatActionController.ts`, and `App.tsx`. Their focused checks do not replace
 the requested all-theme screenshot audit.
 
-## Focused verification record
-
-Completed runs recorded for this implementation slice:
-
-| Evidence | Verified contract |
-| --- | --- |
-| 20 scheduler, private-generation, and Ponder cases passed in 0.499 s | Eight scheduler cases, six private-generation cases, six adaptive Ponder cases; resource refusal, disagreement expansion, ordinary fallback, interruption, scoped state, real paged-cache cleanup, and failure cleanup. |
-| Three configuration cases passed in 0.001 s | Default off; saved/external round trips; strict budget typing; enabled ceiling without silent ordinary-temperature changes. |
-| Three tiny native chat cases passed within the earlier 18-case run in 17.065 s | Ordinary streaming occurs during the one decode; Steer preserves already streamed text; private search publishes one selected replay and truthful progress. This overlaps the earlier scheduler/Ponder coverage and is not an additional 18 distinct cases. |
-| Selected-Ponder chat and exception-cache cases passed in 6.393 s | Selecting latent Ponder still produces one ordinary answer decode; an exception releases pages and restores generation metadata. |
-
-Retained fixture files include `test_best_work.py` and `test_chat_single_pass.py` under
-`tests/engine/`. The historical Ponder continuation fixture
-used a real packed sign head and exceeded the superseded pass/time limits with
-a controlled clock. The chat fixtures run a tiny native decoder; selected
-entry actions are controlled so the test isolates execution rather than
-pretending to prove learned conversational competence.
-
-A seventh private-generation fixture subsequently passed in 0.025 seconds.
-It verifies that registered child-region generation metadata is restored after
-each private advance and retained inside its branch. This narrow helper fixture
-does not establish a trained connected brain's search quality.
-
 ## Remaining acceptance boundaries
+
+Scheduler, private-generation, cache and configuration fixtures isolate
+execution with controlled entry actions; they do not prove learned conversation
+or a trained connected brain's search quality.
 
 - Finish the affected visible UI interactions and screenshot acceptance,
   including real progress termination while ordinary output continues.

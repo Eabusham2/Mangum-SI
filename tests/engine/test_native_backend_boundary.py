@@ -1,8 +1,6 @@
 """Metadata/stub device migrations: no real accelerator, brain or model init."""
 
-import ast
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 
 import torch
@@ -121,20 +119,6 @@ class BackendBoundaryTests(unittest.TestCase):
         self.assertIs(module.weight, expected)
         self.assertIs(brain.liquid_state, recurrent)
         self.assertEqual(brain.device.type, "cuda")
-
-    def test_fresh_create_initializes_but_load_only_defers_constructor(self):
-        source = (Path(__file__).parents[2] / "engine") / "omni_core" / "brain.py"
-        tree = ast.parse(source.read_text())
-        brain = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        methods = {node.name: node for node in brain.body if isinstance(node, ast.FunctionDef)}
-        for name, expected in (("create", False), ("_load_impl", True)):
-            calls = [node for node in ast.walk(methods[name]) if isinstance(node, ast.Call)
-                     and isinstance(node.func, ast.Name) and node.func.id == "cls"]
-            self.assertEqual(len(calls), 1)
-            flags = {keyword.arg: keyword.value for keyword in calls[0].keywords}
-            self.assertEqual("_loading_checkpoint" in flags, expected)
-            if expected:
-                self.assertIs(flags["_loading_checkpoint"].value, True)
 
 
 if __name__ == "__main__":

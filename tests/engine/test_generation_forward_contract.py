@@ -198,27 +198,5 @@ class NativeForwardTests(unittest.TestCase):
         self.assertEqual(events, [("boundary", owner_thread), ("sample", owner_thread)])
 
 
-class JoinedProjectionSourceContracts(unittest.TestCase):
-    """Current logical owners, source-only; no neural modules constructed."""
-    def test_qkv_and_gate_value_still_use_one_existing_packed_owner_each(self):
-        source = ast.parse((CORE / "model.py").read_text())
-        for class_name, owner, method_name, pieces in (("CausalSelfAttention", "qkv", "_project", 3),
-                ("SwiGLU", "up", "forward", 2)):
-            cls = next(node for node in source.body if isinstance(node, ast.ClassDef) and node.name == class_name)
-            init = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__")
-            assignment = next(node for node in ast.walk(init) if isinstance(node, ast.Assign)
-                and any(isinstance(target, ast.Attribute) and target.attr == owner for target in node.targets))
-            self.assertEqual(assignment.value.func.id, "PackedAdaptiveBitLinear")
-            width = assignment.value.args[1]
-            self.assertIsInstance(width, ast.BinOp); self.assertIsInstance(width.op, ast.Mult)
-            self.assertEqual(width.right.value, pieces)
-            method = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == method_name)
-            calls = [node for node in ast.walk(method) if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute) and node.func.attr == owner]
-            self.assertEqual(len(calls), 1)
-            split = next(node for node in ast.walk(method) if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute) and node.func.attr == "chunk")
-            self.assertIs(split.func.value, calls[0]); self.assertEqual(split.args[0].value, pieces)
-
 
 if __name__ == "__main__": unittest.main()

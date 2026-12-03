@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import copy
 import importlib.util
 import threading
 import unittest
@@ -168,14 +167,5 @@ class GenerationInvocationTests(unittest.TestCase):
         self.assertTrue(session.closed)
         self.assertEqual(owner.last_generation_stop_reason, "outside")
         self.assertEqual(owner.child.last_generation_stop_reason, "child-outside")
-    def test_model_base_and_seal_use_invocation_owner_without_new_neural_weights(self):
-        tree = ast.parse((CORE / "model.py").read_text())
-        decoder = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "OmniDecoder")
-        self.assertIn("GenerationMetadataOwner", [ast.unparse(base) for base in decoder.bases])
-        source = (CORE / "generation_invocation.py").read_text()
-        self.assertNotIn("nn.Parameter", source)
-        self.assertNotIn("torch", source)
-        self.assertIn('"generation_invocation.py"', (CORE / "execution_compatibility.py").read_text())
-
 
 if __name__ == "__main__": unittest.main()

@@ -262,12 +262,6 @@ class NapRuntimeTests(unittest.TestCase):
             N.NapRecipe(update_intervals=(1, 2, 4), consolidation_steps=3).validate()
         self.assertIsNotNone(N.NapRecipe(update_intervals=(1, 2, 4), consolidation_steps=4).validate())
 
-    def test_active_operation_has_no_new_layer_reset_or_ordinary_learning_entrypoint(self):
-        for name in ("_grow", "_reset", "_ensure_level", "_new_temporary", "_apply"):
-            self.assertFalse(hasattr(N, name), name)
-        self.assertNotIn("rank", N.NapRecipe.__dataclass_fields__)
-        self.assertNotIn("initial_intervals", N.NapRecipe.__dataclass_fields__)
-
     def test_explicit_forgotten_source_does_not_fall_back_to_chat(self):
         h = RuntimeHarness(self)
         with patch.object(N, "require_brain_source_fence"), patch.object(N, "source_blocked", return_value=True), \

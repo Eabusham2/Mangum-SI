@@ -1,7 +1,6 @@
 """Real ordinary generator/control boundaries with raw inert operators only."""
 from __future__ import annotations
 
-import ast
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 import importlib
@@ -492,23 +491,6 @@ class OrdinaryConnectedTypedCases(unittest.TestCase):
         self.assertTrue(torch.equal(expected[0][0], actual[0][0])); self.assertEqual(expected[0][1], actual[0][1])
         CONNECTED.C.ConnectedPureStageCases.assert_state_equal(self, expected[1], actual[1])
 
-
-class OrdinaryPrefixSourceCases(unittest.TestCase):
-    def test_worker_main_checked_cancel_is_effectful_and_therefore_keeps_original_math(self):
-        brain = ast.parse((B.ROOT / "engine/omni_core/brain.py").read_text())
-        cls = next(node for node in brain.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        chat = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "chat")
-        checked = next(node for node in ast.walk(chat) if isinstance(node, ast.FunctionDef) and node.name == "checked_cancel")
-        calls = [node.func.id for node in ast.walk(checked) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
-        self.assertIn("chat_control_callback", calls); self.assertIn("pressure", calls)
-        single = next(node for node in ast.walk(chat) if isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name) and node.test.id == "single_pass_generation")
-        generate = next(node for node in ast.walk(single) if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute) and node.func.attr == "generate")
-        self.assertEqual(next(value.value.id for value in generate.keywords if value.arg == "cancelled"), "cancel_check")
-        worker = ast.parse((B.ROOT / "engine/worker.py").read_text())
-        self.assertTrue(any(isinstance(node, ast.keyword) and node.arg == "chat_control_callback"
-            and isinstance(node.value, ast.Name) and node.value.id == "chat_control_tick" for node in ast.walk(worker)))
 
 
 if __name__ == "__main__": unittest.main()

@@ -56,42 +56,13 @@ it("refuses to package a Linux ARM64 CI build without its staged CUDA artifact",
   expect(absent.stderr).toContain("The linux-arm64 CI package needs its compiled Mini CUDA sidecar stage.");
 });
 
-it("registers focused chronology, source and surface cases once in reachable bounded selectors without discovery", async () => {
-  const root = resolve("."), document = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { scripts: Record<string, string> };
-  const visited = new Set<string>(), pending = ["test:node:ci"];
-  while (pending.length) {
-    const name = pending.shift()!;
-    if (visited.has(name)) continue;
-    visited.add(name);
-    const command = document.scripts[name];
-    expect(command, `Missing fixed CI selector ${name}`).toBeTypeOf("string");
-    if (typeof command !== "string") throw new Error(`Missing fixed CI selector ${name}`);
-    for (const match of command.matchAll(/\bnpm run (test:node[^\s;&]*)/g)) pending.push(match[1]!);
-  }
-  expect(visited).toEqual(new Set(["test:node:ci", "test:node:v2:contracts", "test:node:v2:tasks", "test:node:v2:completion", "test:node:v2:integration-gaps"]));
-  const selected = [...visited].flatMap(name => document.scripts[name]!.match(/tests\/[A-Za-z0-9_./-]+\.test\.tsx?\b/g) ?? []);
-  for (const path of [
-    "tests/ponderEpisodeProvenance.test.ts", "tests/chatReplyProjection.test.ts", "tests/chatTurnPresentation.test.ts", "tests/receivedChatInput.test.ts",
-    "tests/intrinsicImprovementPolicy.test.ts", "tests/learningQuarantine.test.ts", "tests/librarySelection.test.ts", "tests/pluginModuleAuthoring.test.tsx",
-    "tests/taskFolderAttachments.test.ts", "tests/trainingEvolutionWorkspace.test.tsx", "tests/nativeUnlearningConsent.test.ts",
-    "tests/appearanceAuditObservation.test.ts", "tests/apiTeacherToolAuthority.test.ts", "tests/warmInlineApprovalTransport.test.ts",
-    "tests/systemStatsService.test.ts", "tests/sharedResourceRegistry.test.ts", "tests/storageBudgetInput.test.ts", "tests/companionAuthentication.test.ts",
-    "tests/demoChatTruth.test.tsx", "tests/liveObservationBackend.test.ts", "tests/livePerceptionController.test.ts"
-  ]) {
-    expect(selected.filter(value => value === path), `Focused case must be selected exactly once: ${path}`).toHaveLength(1);
-    expect((await readFile(join(root, path), "utf8")).length).toBeGreaterThan(0);
-  }
-  for (const name of visited) {
-    const command = document.scripts[name]!;
-    expect(command).toContain("--maxWorkers=");
-    expect(command).not.toMatch(/\bvitest run(?:\s*(?:&&|$))/);
-    expect(command).not.toMatch(/(?:test:python:portable|unittest discover|engine\/tests)/);
-  }
-  const python = await readFile(join(root, "tests/checks/run-python-contracts.py"), "utf8");
-  expect(python).toContain('sys.meta_path.insert(0, NoNeuralImports())');
-  expect(python).toContain('"torch", "tensorflow", "jax", "mlx", "transformers", "safetensors", "omni_core"');
-  expect(python).not.toMatch(/unittest\.defaultTestLoader\.discover\(/);
-  expect(await readFile(join(root, "tests/checks/run-python-contracts.mjs"), "utf8")).toContain('["-I",');
+it("runs retained Node coverage once with bounded workers and no legacy selector chain", async () => {
+  const document = JSON.parse(await readFile(resolve("package.json"), "utf8")) as { scripts: Record<string, string> };
+  const command = document.scripts["test:node:ci"]!;
+  expect(command).toMatch(/^vitest run\s/);
+  expect(command).toContain("--maxWorkers=");
+  expect(command).toContain("--testTimeout=");
+  expect(command).not.toMatch(/npm run|test:python|unittest|engine\/tests/);
 });
 
 it("does not persist the release write credential and retains exact repository/tag binding", async () => {

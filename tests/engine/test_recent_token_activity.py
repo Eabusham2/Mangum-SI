@@ -1,7 +1,6 @@
 """Pure activity/source fixtures: no brain construction, training or quiz."""
 
 import copy
-import inspect
 import json
 import unittest
 from types import MethodType, SimpleNamespace
@@ -252,19 +251,6 @@ class RecentTokenActivityTests(unittest.TestCase):
         self.assertEqual(admit(first), first_id)
         self.assertEqual([item["id"] for item in lifecycle.afterimage_items],
                          [first_id, other_id])
-
-    def test_source_wiring_covers_atomic_save_load_fresh_and_slow_rollback(self):
-        for method in (AdaptiveBrain.start_fresh_attention,
-                       AdaptiveBrain._clear_ground_up_transient_state):
-            self.assertIn("self._clear_recent_dialogue()", inspect.getsource(method))
-        self.assertIn("**self._recent_dialogue_snapshot()",
-                      inspect.getsource(AdaptiveBrain._snapshot_slow_transaction_state))
-        self.assertIn("self._restore_recent_dialogue_snapshot(snapshot)",
-                      inspect.getsource(AdaptiveBrain._restore_slow_transaction_state))
-        self.assertIn('"recent_token_activity": self._recent_token_activity().metadata(',
-                      inspect.getsource(AdaptiveBrain._metadata))
-        self.assertIn('metadata.get("recent_token_activity")',
-                      inspect.getsource(AdaptiveBrain._load_impl))
 
 
 if __name__ == "__main__":

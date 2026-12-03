@@ -22,6 +22,15 @@ The manifest validates only compiled-in versioned Omni pins, not renderer manife
 
 Explicit media operations prepare before dispatch. First organic video or media discovered inside a mixed training operation uses the correlated codec gateway and main bridge out-of-band lane. The occupied worker does not queue required setup behind itself. Request/brain/job/turn/action/nonce ownership binds replies; binary changes wait for real codec leases, not unrelated image jobs. The worker rechecks its fixed cache root, receipt and binary before selection.
 
+An inline action must be registered before its parent text RPC ends. Renderer
+APIs cannot set worker codec paths or fabricate receipts. The private receipt
+reader does not load, train or save a brain; the owning thread reverifies the
+binary under its codec lease before execution. Artifact-local cancellation
+withdraws only that original action's setup/decode scope, leaving shared setup
+available to other live owners. Cancellation is acknowledged only after the
+owning RPC and ingestion cleanup unwind; a stalled acknowledgement remains
+pending in the UI, not a successful flags-only cleanup receipt.
+
 Setup bytes are separate from neural progress. Cancelling setup or one claimed inline artifact preserves the warm worker and saved text; it does not use process-wide termination or a discarded acknowledgement as proof of completion. Health, creation/loading, ordinary text, images and raw PCM/WAV do not install codecs merely because video is available.
 
 ## Verification boundary

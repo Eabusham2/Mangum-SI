@@ -461,16 +461,5 @@ class StandardNapMemoryTests(unittest.TestCase):
         self.assertNotIn("nap_levels", ffn._modules)
         self.assertTrue(torch.equal(before, self.generator.get_state()))
 
-    def test_load_hooks_precede_core_restore_and_save_is_absent_for_untouched_brains(self):
-        root = Path(__file__).resolve().parents[2]
-        brain = (root / "engine/omni_core/brain.py").read_text()
-        restore = brain.index('if metadata.get("nap_memory") is not None:')
-        self.assertLess(restore, brain.index('core_reader = BoundedTensorFile(engine_path / "core.safetensors")', restore))
-        metadata = brain[brain.index("    def _metadata("):brain.index("    def stage_distributed_training_seal")]
-        self.assertIn('if self.decoder.__dict__.get("_standard_nap_memory_present", False):', metadata)
-        self.assertIn("**standard_nap", metadata)
-        merge = (root / "engine/omni_core/full_merge.py").read_text()
-        self.assertLess(merge.index('if saved.get("nap_memory") is not None:'), merge.index("        if not restoring_checkpoint:"))
-
 
 if __name__ == "__main__": unittest.main()

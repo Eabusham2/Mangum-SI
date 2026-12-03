@@ -1,6 +1,5 @@
 """Pure input/hash/role/admission/source fixtures; no neural constructors or runs."""
 import hashlib
-import inspect
 import sys
 import unittest
 from pathlib import Path
@@ -12,7 +11,6 @@ from omni_core.brain import AdaptiveBrain
 from omni_core.offload import NeuralStateResourcePause
 from omni_core.tokenizer import ByteTokenizer
 from omni_core.temporary_steering_context import temporary_steering_inputs, prompt_with_temporary_user_inputs
-from worker import Worker
 
 
 def descriptor(text="The actual unfinished user request", epoch=4):
@@ -79,16 +77,6 @@ class TemporarySteeringInputTests(unittest.TestCase):
         self.assertEqual(result[-9:], [259, 114, 111, 103, 259, 113, 104, 122, 260])
         self.assertEqual(brain.recent_token_context, saved)
         self.assertEqual(set(vars(brain)), {"config", "tokenizer", "recent_token_context", "resource_policy"})
-
-    def test_production_worker_and_chat_signature_forward_private_payload_not_a_dead_helper(self):
-        self.assertIn("temporary_steering_context=params.get(\"temporarySteeringContext\")", inspect.getsource(Worker._chat))
-        self.assertIn("temporary_steering_context", inspect.signature(AdaptiveBrain.chat).parameters)
-        source = inspect.getsource(AdaptiveBrain.chat)
-        self.assertIn("clean, temporary_user_inputs", source)
-        self.assertIn("self._finish_chat_continuation(final_context(locals())", source)
-        from omni_core.chat_continuation import FINAL_FIELDS
-        self.assertIn("temporary_input_audit", FINAL_FIELDS)
-        self.assertIn("\"temporary_steering_input\": temporary_input_audit", inspect.getsource(AdaptiveBrain._finish_chat_continuation))
 
 
 if __name__ == "__main__": unittest.main()

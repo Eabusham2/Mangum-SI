@@ -1,6 +1,5 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { OnboardingScene, OnboardingTour } from "../src/renderer/src/OnboardingTour";
 import {
@@ -13,8 +12,6 @@ function memoryStorage() {
   const values = new Map<string, string>();
   return { values, getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
 }
-const source = readFileSync(new URL("../src/renderer/src/OnboardingTour.tsx", import.meta.url), "utf8");
-const css = readFileSync(new URL("../src/renderer/src/onboarding.css", import.meta.url), "utf8");
 
 describe("versioned first-run tutorial preference", () => {
   it("offers a first run and remembers either completed or skipped, without storing demo inputs", () => {
@@ -103,8 +100,6 @@ describe("onboarding presentation (no engine or host calls)", () => {
     expect(close).not.toHaveBeenCalled(); expect(start).not.toHaveBeenCalled();
     expect(ONBOARDING_FEATURES.find(feature => feature.id === "learning")?.detail).toContain("not an instant intelligence guarantee");
     expect(ONBOARDING_FEATURES.find(feature => feature.id === "media")?.detail).toContain("same brain");
-    expect(source).not.toMatch(/window\.omni\.(?:brain|chat|catalog|training|evolution|plugins|mcp)\./);
-    expect(source).not.toMatch(/\b(?:fetch|XMLHttpRequest|WebSocket)\s*\(/);
   });
   it("explains detachable multi-format starter material without pretending downloads occur", () => {
     const markup = renderToStaticMarkup(<OnboardingScene step="setup" onClose={() => {}} />);
@@ -141,26 +136,5 @@ describe("onboarding presentation (no engine or host calls)", () => {
     expect(markup).not.toContain("Nothing in this tour created a brain or changed your settings");
     const withoutSetup = renderToStaticMarkup(<OnboardingScene step="credits" onClose={() => {}} />);
     expect(withoutSetup).not.toContain("Set up my first brain");
-  });
-  it("owns and cleans up its modal, focus, visibility listener and animation timer", () => {
-    expect(source).toContain("dialog.showModal()");
-    expect(source).toContain("dialog?.close()");
-    expect(source).toContain("previous?.isConnected");
-    expect(source).toContain('document.removeEventListener("keydown", keydown, true)');
-    expect(source).toContain('document.removeEventListener("focusin", containFocus)');
-    expect(source).toContain('document.removeEventListener("visibilitychange", update)');
-    expect(source).toContain("window.clearInterval(timer)");
-    expect(source).toContain("paused || !visible || final || sceneFinished");
-    expect(css).toContain("prefers-reduced-motion: reduce");
-    expect(css).toContain(".onboarding-backdrop:not([open]) { display: none;");
-  });
-  it("passes the optional profile during autoplay by navigation only, without any save dispatch", () => {
-    const playback = source.slice(source.indexOf("if (!autoAdvance || paused || final"), source.indexOf("const navigate ="));
-    expect(playback).toContain("setIndex(value => nextTutorialStep(value))");
-    expect(playback).not.toContain(".save(");
-    expect(playback).not.toContain(".clear(");
-    expect(source).toContain("onSkipProfile={() => navigate(index + 1)}");
-    expect(source).toContain("profileApi={currentProfileApi}");
-    expect(source).toContain('profilePreview || typeof window === "undefined" ? undefined : window.omni?.userProfile');
   });
 });

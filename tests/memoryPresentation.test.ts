@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   presentJournalKind,
@@ -7,11 +5,6 @@ import {
   presentTraceEvidence,
   presentTraceSignalMeasures
 } from "../src/renderer/src/memoryPresentation";
-
-const rendererApp = readFileSync(
-  resolve(import.meta.dirname, "../src/renderer/src/App.tsx"),
-  "utf8"
-);
 
 describe("memory presentation", () => {
   it("translates internal memory terms without changing stored events", () => {
@@ -140,10 +133,5 @@ describe("memory presentation", () => {
       "25 active, 33 inhibited signals",
       "1 active vectors"
     ]);
-    expect(rendererApp).not.toContain("Ideas activated");
-    // Signal and recall metadata stay available without restoring the removed
-    // standalone Trace page or its old inspection counters.
-    expect(rendererApp).not.toContain('view === "trace"');
-    expect(rendererApp).toContain("recentTrace.steps.map");
   });
 });

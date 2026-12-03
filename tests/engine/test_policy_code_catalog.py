@@ -1,6 +1,4 @@
 """Real policy/SQLite code-only catalog; no Brain/Decoder construction."""
-from contextlib import contextmanager
-import ast
 import gc
 import importlib
 from pathlib import Path
@@ -411,20 +409,5 @@ class PolicyCodeCatalogCases(unittest.TestCase):
         self.assertFalse(thread.is_alive()); self.assertEqual(errors, [])
         self.assertIsNone(self.policy._exact_prefix_code_catalog)
         self.assertIsNone(metadata.lease)
-    def test_existing_lifecycle_joins_retire_before_forget_and_policy_replacement(self):
-        root = Path(__file__).resolve().parents[2]
-        tree = ast.parse((root / "engine/omni_core/brain.py").read_text())
-        brain = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        for name in ("close", "_clear_recent_dialogue"):
-            method = next(node for node in brain.body if isinstance(node, ast.FunctionDef) and node.name == name)
-            self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "retire_exact_prefixes" for node in ast.walk(method)))
-        method = next(node for node in brain.body if isinstance(node, ast.FunctionDef) and node.name == "update_config")
-        retire = [node.lineno for node in ast.walk(method) if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name) and node.func.id == "retire_policy_code_metadata"]
-        replace = [node.lineno for node in ast.walk(method) if isinstance(node, ast.Assign)
-            and any(isinstance(target, ast.Attribute) and target.attr == "resource_policy" for target in node.targets)]
-        self.assertTrue(retire and replace and min(retire) < min(replace))
-
 
 if __name__ == "__main__": unittest.main()

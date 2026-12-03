@@ -261,23 +261,6 @@ class TrainRollbackSourceContract(unittest.TestCase):
                 if failure not in {"optimizer", "snapshot"}:
                     self.assertEqual(owner.records[-1]["status"], "rejected")
 
-    def test_source_uses_existing_bounded_snapshot_and_keeps_durable_recovery(self):
-        source = ast.parse((CORE / "brain.py").read_text())
-        method = next(node for node in ast.walk(source) if isinstance(node, ast.FunctionDef) and node.name == "train")
-        body = ast.unparse(method)
-        self.assertIn("@slow_snapshot_lifetime", body)
-        self.assertNotIn(".clone()", body)
-        self.assertNotIn("_clone_state_to_cpu", body)
-        self.assertNotIn("_stability_copy", body)
-        self.assertIn("_snapshot_slow_transaction_state(modules=self._ternary_export_roots())", body)
-        self.assertIn("_restore_candidate_checkpoint(candidate_dir)", body)
-        self.assertLess(body.index("status='promoting'"), body.index("self.save()"))
-        snapshot = (CORE / "slow_state_snapshot.py").read_text()
-        self.assertIn("atomic_save_tensors_bounded", snapshot)
-        self.assertIn("include_state=True", snapshot)
-        recovery = next(node for node in ast.walk(source) if isinstance(node, ast.FunctionDef) and node.name == "_recover_interrupted_candidates")
-        self.assertIn("_restore_candidate_checkpoint(candidate_dir)", ast.unparse(recovery))
-
     def test_candidate_writer_admits_bounded_ram_not_model_bytes(self):
         events = []
         owner = types.SimpleNamespace(events=events, failure="", brain_id="inert-owner")

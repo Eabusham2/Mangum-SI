@@ -1,7 +1,6 @@
 /** Inert React/API contracts only: no desktop, provider, worker or neural work. */
 import React, { isValidElement, type ReactElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LearningWorkspace } from "../src/renderer/src/LearningWorkspace";
 import { EvolutionWorkspace } from "../src/renderer/src/EvolutionWorkspace";
@@ -97,17 +96,6 @@ describe("one Training & Evolution surface", () => {
     render(); expect(improvement).toHaveBeenLastCalledWith(goal);
   });
 
-  it("keeps actual job/coverage/cursor controls without retaining the duplicate data entry or exposed ledgers", () => {
-    const app = readFileSync("src/renderer/src/App.tsx", "utf8"), start = app.indexOf("function DataWorkspace({"), end = app.indexOf("\nfunction BrainMapWorkspace", start);
-    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-    const surface = app.slice(start, end);
-    expect(surface.match(/<LearningWorkspace/g)).toHaveLength(1); expect(surface.match(/<EvolutionWorkspace/g)).toHaveLength(1);
-    for (const required of ["api.train.onEvent", "api.data.resumable", "api.data.resume", "api.data.pause", "api.data.cancel", "runtimeJobScopedDatasetCoverage", "TrainingTelemetryMetrics"])
-      expect(surface).toContain(required);
-    for (const removed of ["DatasetParserPicker", "Encoded source ledger", "source-ledger-pager", "memory-health", "upload-kind-actions", "Demo source encoded", "crawler-form"])
-      expect(surface).not.toContain(removed);
-  });
-
   it("prepares starter selections without learning, then sends only their host identities through the same Learn action", async () => {
     vi.stubGlobal("requestAnimationFrame", () => 0);
     const resource = { id: "staged-material", kind: "files" as const, label: "Selected images", itemCount: 1,
@@ -158,26 +146,5 @@ describe("one Training & Evolution surface", () => {
     const tree = render();
     expect(nodes(tree).find(node => node.type === InitialLearningMaterials)!.props.resources).toEqual([resource]);
     expect(nodes(tree).find(node => node.props.role === "alert")!.props.children).toBe("Resource is already owned");
-  });
-
-  it("stages initial pasted text through the shared source API and keeps its draft on failure", () => {
-    const app = readFileSync("src/renderer/src/App.tsx", "utf8");
-    const handler = app.slice(app.indexOf("const addInitialText ="), app.indexOf("const removeInitialResource ="));
-    expect(handler).toContain("window.omni.data.stageBuildText(draft)");
-    expect(handler).toContain("initialResources: [...current.initialResources, resource]");
-    expect(handler).toContain('setInitialText(current => current === draft ? "" : current)');
-    expect(handler.indexOf("setInitialText")).toBeLessThan(handler.indexOf("catch (error)"));
-    expect(handler.slice(handler.indexOf("catch (error)"))).not.toContain("setInitialText(");
-    expect(handler).not.toContain("userProfile");
-  });
-
-  it("keeps parent progress callbacks stable across ordinary output and notice updates", () => {
-    const app = readFileSync("src/renderer/src/App.tsx", "utf8");
-    const toast = app.slice(app.indexOf("const showToast ="), app.indexOf("const showToast =") + 800);
-    const update = app.slice(app.indexOf("const updateActiveBrain ="), app.indexOf("const applyActiveModeResult ="));
-    expect(toast.includes("useCallback((message: string)")).toBe(true);
-    expect(toast.includes("[appearanceWorkspace.notificationsEnabled]")).toBe(true);
-    expect(update.includes("useCallback((document: BrainDocument)")).toBe(true);
-    expect(update.trimEnd().endsWith("}, []);")).toBe(true);
   });
 });

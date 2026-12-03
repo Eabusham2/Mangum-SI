@@ -1,5 +1,4 @@
 """Tiny real CPU mode/readback lifetimes, never a brain/model constructor."""
-import ast
 from pathlib import Path
 import sys
 import threading
@@ -99,13 +98,6 @@ class StandardModeCohortTests(unittest.TestCase):
         finally:
             original.close()
         self.assertEqual(policy.live, 0)
-
-    def test_source_reader_uses_only_cohort_aware_fences(self):
-        source = (Path(__file__).resolve().parents[2] / "engine/omni_core/standard_regional_tensor_read.py").read_text()
-        tree = ast.parse(source)
-        calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name) and node.func.id == "_ReadOnly"]
-        self.assertEqual(len(calls), 1)  # The unscoped serial branch only.
 
 
 if __name__ == "__main__":

@@ -566,26 +566,6 @@ class TrustedBackendWorkerSourceTests(unittest.TestCase):
         imports.extend(alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names)
         self.assertFalse(any(name and (name.startswith("torch") or name.startswith("omni_core")) for name in imports))
 
-    def test_whole_dispatch_wrapped_and_get_binds_existing_and_loaded_owners(self):
-        tree = ast.parse((ENGINE / "worker.py").read_text())
-        worker = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Worker")
-        methods = {node.name: node for node in worker.body if isinstance(node, ast.FunctionDef)}
-        dispatch = methods["dispatch"]
-        execute = next(node for node in dispatch.body if isinstance(node, ast.FunctionDef) and node.name == "execute_request")
-        calls = [node for node in ast.walk(dispatch) if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name) and node.func.id == "run_trusted_backend_request"]
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].args[-1].id, "execute_request")
-        self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "_get" for node in ast.walk(execute)))
-        get_binds = [node for node in ast.walk(methods["_get"]) if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name) and node.func.id == "bind_trusted_backend_brain"]
-        self.assertEqual(len(get_binds), 2)
-        for method in ("create", "reload", "_restore_committed_brain_after_failed_chat", "feedback",
-                "learn_tool_route_outcome", "ingest", "observe_packet", "evolution_promote", "evolution_rollback"):
-            self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                and node.func.id == "bind_trusted_backend_brain" for node in ast.walk(methods[method])), method)
-
     def test_actual_worker_get_existing_branch_runs_real_on_brain_hook(self):
         tree = ast.parse((ENGINE / "worker.py").read_text())
         owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Worker")

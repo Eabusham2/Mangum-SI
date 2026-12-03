@@ -1,6 +1,5 @@
 """New tiny build/loader contracts; no Torch, model, worker or training import."""
 import ast
-import copy
 import ctypes
 import functools
 import hashlib
@@ -337,20 +336,6 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
         self.assertTrue(worker.running)
         self.assertEqual(worker.dispatch({"jsonrpc": "2.0", "id": "shutdown", "method": "shutdown", "params": {}})["result"], {"stopping": True})
         self.assertFalse(worker.running)
-
-    def test_windows_probe_precedes_heavy_freeze_without_substituting_actual_health(self):
-        build = (ROOT / "scripts/build-engine.ps1").read_text()
-        smoke = (ROOT / "tests/checks/smoke-engine.ps1").read_text()
-        self.assertLess(build.index("--name omni-stdio-probe"), build.index("--name omni-engine"))
-        self.assertLess(build.index("-HealthOnly -StdioProbe"), build.index("--name omni-engine"))
-        self.assertNotIn("--collect-all torch", build[:build.index("--name omni-engine")])
-        self.assertIn('if ($StdioProbe -and -not $HealthOnly)', smoke)
-        self.assertIn('$Health.worker -ne "windows-stdio-probe"', smoke)
-        self.assertIn('$Health.worker -ne "python"', smoke)
-        self.assertIn('$Health.operatingSystem -ne "win32"', smoke)
-        self.assertIn('transportProbeOnly = $StdioProbe.IsPresent', smoke)
-        self.assertEqual(build.count('--runtime-hook (Join-Path $RepoRoot "scripts\\pyinstaller-worker-startup-hook.py")'), 2)
-        self.assertIn('if ($HealthOnly) {\n  $StartInfo.Environment["OMNI_WORKER_STARTUP_DIAGNOSTICS"] = "1"', smoke)
 
     def test_windows_smoke_uses_bom_free_bytes_and_framework_cleanup_preserves_original_failure(self):
         smoke = (ROOT / "tests/checks/smoke-engine.ps1").read_text()

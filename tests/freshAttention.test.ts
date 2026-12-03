@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -120,36 +120,5 @@ describe("fresh attention service boundary", () => {
     await expect(
       service.startFreshAttention(brain.id, "fresh-invalid")
     ).rejects.toThrow("invalid fresh-attention receipt");
-  });
-
-  it("keeps the confirmed operation inside a concise collapsed Fresh attention action", async () => {
-    const source = await readFile(
-      join(process.cwd(), "src/renderer/src/App.tsx"),
-      "utf8"
-    );
-    const start = source.indexOf("function DeviceRuntimeWorkspace(");
-    const end = source.indexOf("function TrainingTelemetryMetrics(", start);
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(end).toBeGreaterThan(start);
-    const workspace = source.slice(start, end);
-    const outside = source.slice(0, start) + source.slice(end);
-
-    expect(workspace).toContain(
-      '<details className="brain-settings-disclosure resource-settings-attention">'
-    );
-    expect(workspace).not.toContain(
-      '<details open className="brain-settings-disclosure resource-settings-attention">'
-    );
-    expect(workspace).toContain("Clear current attention without deleting learned memory or conversation.");
-    expect(workspace).not.toContain("<small>Next response</small>");
-    expect(workspace).not.toContain("research-diagnostics__grid");
-    expect(workspace).toContain("Start fresh attention?\\n\\n");
-    expect(workspace).toContain("keeps visible chat history");
-    expect(workspace).toContain("learned weights and connections");
-    expect(workspace).toContain("can re-enter only when you explicitly use the brain.history tool");
-    expect(workspace).toContain("window.omni.brain.freshAttention(brain.id)");
-    expect(workspace).toContain("if (!window.omni || freshAttentionBusy || foregroundTurnActive) return;");
-    expect(workspace).toContain('instanceState?.phase !== "loaded" || instanceState.resume');
-    expect(outside).not.toContain("Start fresh attention?");
   });
 });

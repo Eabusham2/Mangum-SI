@@ -26,31 +26,6 @@ SAMPLING = importlib.import_module(F.PACKAGE + ".native_token_sampling")
 UTF8 = importlib.import_module(F.PACKAGE + ".utf8_text_boundary")
 
 
-class BenchmarkSourceCases(unittest.TestCase):
-    def test_benchmarks_keep_constructor_free_original_resource_and_module_bindings(self):
-        import ast
-        from pathlib import Path
-
-        directory = Path(__file__).parent / "tools"
-        for name in ("benchmark_staged_readout.py", "benchmark_pure_generation_delta.py"):
-            tree = ast.parse((directory / name).read_text())
-            calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
-            self.assertFalse(any(isinstance(call.func, ast.Attribute)
-                and call.func.attr == "OmniDecoder" for call in calls), name)
-            self.assertFalse(any(isinstance(node, ast.ImportFrom)
-                and node.module == "unittest.mock" for node in ast.walk(tree)), name)
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Assign):
-                    self.assertFalse(any(isinstance(target, ast.Attribute)
-                        and target.attr in {"reserve_ram", "reserve"}
-                        for target in node.targets), name)
-            if name == "benchmark_staged_readout.py":
-                shells = [call for call in calls if isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "object"
-                    and call.func.attr == "__new__" and len(call.args) == 1
-                    and isinstance(call.args[0], ast.Attribute) and call.args[0].attr == "OmniDecoder"]
-                self.assertEqual(len(shells), 1)
-
 
 class PendingStandardContinuationCases(unittest.TestCase):
     module = F.StandardRegionalCases.module

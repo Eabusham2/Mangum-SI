@@ -129,9 +129,35 @@ describe("native media Auto contract without neural execution", () => {
 });
 
 describe("session-owned natural-operation Auto", () => {
+  it("cannot enlarge a reviewed operation subset through Arm, status or plan pagination", async () => {
+    const supportedWorkKinds = ["native.perception.image-embedding"] as const;
+    const restricted = { ...review(), supportedWorkKinds: [...supportedWorkKinds],
+      stageCoverageByWorkKind: review().stageCoverageByWorkKind.filter(row => supportedWorkKinds.includes(row.workKind as never)),
+      status: { ...status("prepared"), supportedWorkKinds: [...supportedWorkKinds] } };
+    const setup = fixture(); setup.dispatch.mockResolvedValueOnce(restricted as never);
+    const prepared = await setup.service.prepare({ brainId: "brain-a" });
+    setup.dispatch.mockImplementationOnce(async (_method, params) => status("awaiting-operation", String(params.operationId)) as never);
+    await expect(setup.service.arm({ brainId: "brain-a", reviewId: prepared.reviewId })).rejects.toThrow(/reviewed supported kinds/);
+
+    const foreign = checkedNativeOperationPlan(mediaPlan("video")), current = { ...status("active"), supportedWorkKinds: [...supportedWorkKinds],
+      workKind: foreign.workKind, qualifiedPlanCount: 1, lastPlan: foreign };
+    const statuses = fixture(); statuses.setStatus(current);
+    await expect(statuses.service.status("brain-a")).rejects.toThrow(/reviewed supported kinds/);
+    const pages = fixture();
+    pages.control.mockResolvedValueOnce({ ...status("idle"), supportedWorkKinds: [...supportedWorkKinds] } as never)
+      .mockResolvedValueOnce({ ownerId: "brain-a", ownerSessionId: binding.ownerSessionId, revision: 1, total: 1, plans: [foreign] } as never);
+    await expect(pages.service.plans({ brainId: "brain-a" })).rejects.toThrow(/current reviewed kinds/);
+  });
+
   it("requires each registered operation's complete v2 stage map instead of reusing perception stages for cached work", async () => {
     const setup = fixture(); setup.dispatch.mockResolvedValueOnce({ ...review(), stageCoverageByWorkKind: [review().stageCoverageByWorkKind[0]] } as never);
     await expect(setup.service.prepare({ brainId: "brain-a" })).rejects.toThrow(/omits/);
+    for (const workKind of NATIVE_OPERATION_AUTO_WORK_KINDS) {
+      const changed = review();
+      changed.stageCoverageByWorkKind.find(row => row.workKind === workKind)!.stages.reverse();
+      const rejected = fixture(); rejected.dispatch.mockResolvedValueOnce(changed as never);
+      await expect(rejected.service.prepare({ brainId: "brain-a" })).rejects.toThrow(/stages/);
+    }
   });
   it("accepts cached range inference only with the exact cache/activity/sampling gate and actual layout range", () => {
     const plan = { id: "a".repeat(64), geometrySha256: "b".repeat(64), qualifiedNativeStateSha256: "c".repeat(64), candidate,

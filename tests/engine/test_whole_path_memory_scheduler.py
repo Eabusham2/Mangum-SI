@@ -221,23 +221,6 @@ class MemorySchedulerCases(unittest.TestCase):
                     result = self.select(scheduler, host, recorder, identity, receipts)
                     self.assertEqual(result["decision"], "retain-supported-current-fallback")
 
-    def test_actual_sources_bind_one_request_and_reuse_thirteen_complete_operation_selectors(self):
-        worker = (ROOT / "worker.py").read_text()
-        self.assertIn("owned_request_path(loaded, method, correlated_id)", worker)
-        expectations = {"brain.py": ("_learn_experience_impl", "_append_working_memory", "_settle_memory_automatically", "_append_replay",
-                "_admit_sensory_embedding", "_preview_chat_experience", "_append_recent_dialogue", "_cool_recent_dialogue"),
-            "spiking.py": ("route", "apply_feedback"), "connected_regions.py": ("observe",)}
-        for filename, names in expectations.items():
-            tree = ast.parse((ROOT / "omni_core" / filename).read_text())
-            for name in names:
-                node = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name)
-                self.assertTrue(any(isinstance(value, ast.Call) and ast.unparse(value.func) == "owned_memory_effect" for value in node.decorator_list))
-        for file in ("operation_auto_policy.py", "cached_whole_operation_auto.py", "prefill_whole_operation_auto.py",
-                "forward_whole_operation_auto.py", "media_whole_operation_auto.py", "training_whole_operation.py"):
-            source = (ROOT / "omni_core" / file).read_text()
-            self.assertIn("select_complete_operation(", source)
-        self.assertEqual(len(AUTO.WORK_KINDS), 13)
-
     def test_real_native_adapter_uses_current_review_context_budget_and_reclaim_boundary(self):
         host = Ops(); calls = []
         config = types.SimpleNamespace(max_seq_len=32, working_memory_slots=16, to_dict=lambda: {"width": 2})

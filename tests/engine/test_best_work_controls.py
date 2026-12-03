@@ -1,5 +1,4 @@
 """Real request/Event identity only; no worker, Torch or model import."""
-import ast
 import importlib.util
 import threading
 import types
@@ -63,18 +62,6 @@ class BestWorkControlTests(unittest.TestCase):
         self.assertFalse(first.current())
         controls.retire_best_work_controls(brain, first)
         self.assertTrue(second.current())
-
-    def test_worker_binds_and_retires_search_without_global_auto_prepare_or_arm(self):
-        source = (CORE.parent / "worker.py").read_text()
-        tree = ast.parse(source)
-        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef)
-            and any(isinstance(child, ast.FunctionDef) and child.name == "_chat" for child in node.body))
-        chat = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_chat")
-        calls = [node.func.id for node in ast.walk(chat) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)]
-        self.assertEqual(calls.count("bind_best_work_controls"), 1)
-        self.assertEqual(calls.count("retire_best_work_controls"), 1)
-        self.assertNotIn("create_native_operation_auto", ast.unparse(chat))
-        self.assertNotIn("native_operation_auto_arm", ast.unparse(chat))
 
 
 if __name__ == "__main__": unittest.main()

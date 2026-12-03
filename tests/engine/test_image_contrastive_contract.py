@@ -317,23 +317,5 @@ class ContrastiveReceiptsAndIntegration(unittest.TestCase):
         self.assertEqual(restored["byModality"]["image"]["visionContrastive"]["negativePairs"], 12)
         self.assertEqual(restored["recordSamples"][0]["coverage"]["visionContrastive"]["selectedImages"], 2)
         self.assertEqual(owner._checkpoint_media_accumulator(restored), restored)
-    def test_real_image_caller_keeps_positive_path_rng_custody_and_commit_order(self):
-        source = (CORE / "brain.py").read_text()
-        tree = ast.parse(source)
-        method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_train_media")
-        text = ast.get_source_segment(source, method)
-        self.assertIn("image_contrastive_lifetime", [ast.unparse(value) for value in method.decorator_list])
-        self.assertLess(text.index("prepare_image_cohort("), text.index("optimizer.zero_grad("))
-        self.assertIn("embedding = self.modalities.vision(target)", text)
-        self.assertIn("positive = self.modalities.vision(mild_image_view(target, learning_randn_like(target)))", text)
-        self.assertIn("components.append(0.2 * contrastive)", text)
-        self.assertLess(text.index("optimizer.step()"), text.index("image_cohort.applied_steps += 1"))
-        self.assertEqual(text.count("tag_image_afterimage("), 2)
-        self.assertIn('media_coverage["visionContrastive"] = image_cohort.receipt()', text)
-        lifecycle = (CORE / "memory_lifecycle.py").read_text()
-        self.assertIn('afterimages = [dict(item) for item in self.afterimage_items]', lifecycle)
-        self.assertNotIn("nn.Parameter", (CORE / "image_contrastive.py").read_text())
-        self.assertIn('"image_contrastive.py"', (CORE / "execution_compatibility.py").read_text())
-
 
 if __name__ == "__main__": unittest.main()

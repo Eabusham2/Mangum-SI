@@ -298,12 +298,10 @@ loading or redispatching the turn. A constructor-free host/SQLite fixture
 verified lost-acknowledgement reconciliation without changing native ledger
 bytes. That is host evidence, not current-format native continuation evidence.
 
-The opt-in `currentInheritedNativeHost.test.ts` attempt stopped at selected-file
-preflight: it looked for the obsolete flat replay database and never started
-a Worker or Load. The corrected preflight resolves authenticated parent
-aliases and checks owner identity, selected metadata/core/plasticity hashes
-and active mutable/substrate generation manifests. Checking selected manifests
-does not replace the separate full referenced-payload inventory.
+Source preflight resolves authenticated parent aliases and checks owner
+identity, selected metadata/core/plasticity hashes and active mutable/substrate
+generation manifests. Checking selected manifests does not replace the
+separate full referenced-payload inventory.
 
 `current_inherited_fixture_source.py` verifies declared generation and payload
 hashes without loading tensors. It requires actual referenced core blobs and

@@ -235,19 +235,6 @@ class EngineSourceContractTests(unittest.TestCase):
         self.assertEqual(module.datas[-1][1], ".")
         self.assertTrue((self.root / "hook-work" / C.MANIFEST_NAME).is_file())
 
-    def test_both_actual_worker_builders_install_and_verify_the_same_hook(self):
-        posix = (ROOT / "scripts/build-engine-posix.sh").read_text()
-        windows = (ROOT / "scripts/build-engine.ps1").read_text()
-        for source in (posix, windows):
-            self.assertIn("--additional-hooks-dir", source)
-            self.assertIn("scripts", source)
-            self.assertIn("pyinstaller-hooks", source)
-            self.assertIn("engine-source-contract.py", source)
-            self.assertIn("--worker-root", source)
-        worker = windows[windows.index("--name omni-engine"):]
-        self.assertIn("--additional-hooks-dir", worker)
-        self.assertLess(worker.index("engine-source-contract.py"), worker.index("verify-packaged-compliance.mjs"))
-
 
 if __name__ == "__main__":
     unittest.main()

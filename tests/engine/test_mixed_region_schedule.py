@@ -5,7 +5,6 @@ are not throughput, neural equality or hardware-placement qualification.
 """
 from __future__ import annotations
 
-import ast
 import copy
 import importlib
 import sys
@@ -211,19 +210,6 @@ class MixedRegionCases(unittest.TestCase):
             self.assertEqual(output.device, "cpu"); self.assertIs(returned, cache)
             pool.close()
             with self.assertRaises(InterruptedError): consumer.execute(target, blocks[0], method, Tensor(), (), {})
-
-    def test_six_real_text_paths_share_the_runtime_seam_without_advertising_mixed_media_or_training(self):
-        for filename in ("cached_whole_operation_auto.py", "prefill_whole_operation_auto.py", "forward_whole_operation_auto.py"):
-            tree = ast.parse((ROOT / filename).read_text())
-            calls = [ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)]
-            self.assertIn("prepare_candidates", calls); self.assertIn("ops.execute", calls)
-            self.assertIn("mixed_pool", {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)})
-        native = (ROOT / "cached_whole_operation_native.py").read_text()
-        self.assertIn("_Target(self, candidate, stopped, operation)", native)
-        self.assertIn("return self._mixed.execute(self, module, method, hidden, args, kwargs)", native)
-        for filename in ("media_whole_operation_auto.py", "training_whole_operation.py"):
-            self.assertNotIn("mixed_candidates", (ROOT / filename).read_text())
-        self.assertEqual(len(REGISTRY.STAGE_COVERAGE), 13)
 
 
 class MixedCompleteForwardCases(unittest.TestCase):

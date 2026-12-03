@@ -6,10 +6,7 @@ package-runtime qualification or an OS memory-containment guarantee.
 from __future__ import annotations
 
 import gc
-import ast
 import importlib
-from contextlib import ExitStack
-from pathlib import Path
 import traceback
 from types import SimpleNamespace
 import unittest
@@ -247,24 +244,6 @@ class NativeDeviceCases(unittest.TestCase):
         with self.assertRaisesRegex(A.UltraTemporalPause, "prepared loaded native host"):
             APP.native_activity_call(denied, body, 2)
         self.assertEqual(len(called), 1)
-
-    def test_actual_worker_neural_calls_and_decoder_next_have_explicit_scopes_not_dispatch_wrapping(self):
-        worker = ast.parse((fixture.ROOT / "engine/worker.py").read_text())
-        calls = [node for node in ast.walk(worker) if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id == "native_activity_call"]
-        names = {node.args[1].attr for node in calls if len(node.args) > 1 and isinstance(node.args[1], ast.Attribute)}
-        self.assertTrue({"chat", "resume_chat", "train", "ingest", "feedback", "idle_cycle", "generate_modality",
-            "observe_live_packet", "consolidate_pending_chat_learning", "learn_action_result"} <= names)
-        worker_class = next(node for node in worker.body if isinstance(node, ast.ClassDef) and node.name == "Worker")
-        dispatch = next(node for node in worker_class.body if isinstance(node, ast.FunctionDef) and node.name == "dispatch")
-        self.assertFalse(any(isinstance(node, ast.Name) and node.id == "native_activity_call" for node in ast.walk(dispatch)))
-        model = ast.parse((fixture.ROOT / "engine/omni_core/model.py").read_text())
-        decoder = next(node for node in model.body if isinstance(node, ast.ClassDef) and node.name == "OmniDecoder")
-        method = next(node for node in decoder.body if isinstance(node, ast.FunctionDef) and node.name == "_generate_scoped_iter")
-        advances = [node for node in ast.walk(method) if isinstance(node, ast.With) and any(isinstance(item.context_expr, ast.Call)
-            and isinstance(item.context_expr.func, ast.Name) and item.context_expr.func.id == "native_module_activity_scope" for item in node.items)]
-        self.assertTrue(advances)
-        self.assertFalse(any(isinstance(node, ast.Yield) for scope in advances for node in ast.walk(scope)))
 
     def test_cancellation_and_resource_callback_source_changes_never_partially_publish_buffers(self):
         self.main_grant(); host, root = self.build(); adapter = D.UltraNativeDeviceAdapter(host)

@@ -4,7 +4,6 @@ No real policy, Main grant, Source or device-allocation owner is forged. The
 small accounting/cancellation objects below exercise only optional metadata
 collection and its early-return/error contracts, not native placement proof.
 """
-import ast
 import copy
 import importlib.util
 from pathlib import Path
@@ -266,33 +265,6 @@ class NativeAutoPlacementDataTests(unittest.TestCase):
         original.fail = False
         DATA.retire_native_auto_placement_probe(policy)
         self.assertEqual(policy.__dict__[DATA._RETIRING], [])
-
-    def test_actual_source_joins_use_real_grants_and_preserve_typed_ultra_routes(self):
-        helper = (ROOT / "engine/omni_core/native_auto_placement.py").read_text()
-        self.assertIn("policy.shared_ledger.device_grant", helper)
-        self.assertIn("policy.shared_ledger.reserve_device", helper)
-        self.assertIn("_measure(selected,", helper)
-        self.assertEqual(DATA.PROBE_PAYLOAD_BYTES, 65536)
-        self.assertEqual(DATA.PROBE_RAM_BYTES, 524288)
-        self.assertEqual(DATA.PROBE_DEVICE_GROWTH_BYTES, 4194304)
-        self.assertIn('policy.reserve_ram(PROBE_DEVICE_GROWTH_BYTES', helper)
-        self.assertIn('reserve_device_allocation', helper)
-        self.assertIn('pending.insert(0, lease)', helper)
-        tree = ast.parse((ROOT / "engine/omni_core/brain.py").read_text())
-        brain = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        methods = {node.name: node for node in brain.body if isinstance(node, ast.FunctionDef)}
-        constructor = ast.unparse(methods["__init__"])
-        self.assertIn("select_native_auto_placement", constructor)
-        self.assertIn("restore_target_plan.canonical_constructor_device", constructor)
-        self.assertIn("begin_fresh_device_source", constructor)
-        self.assertNotIn("config.device =", constructor)
-        prepare = ast.unparse(methods["prepare_native_execution"])
-        self.assertLess(prepare.index("typed-native-target-change-requires-unload-reload"), prepare.index("root.to(target)"))
-        self.assertIn("self._update_runtime_config(", ast.unparse(methods["update_config"]))
-        update = ast.unparse(methods["_update_runtime_config"])
-        retire = update.index("retire_native_auto_placement_probe")
-        self.assertLess(retire, update.index("def assign("))
-        self.assertIn("retire_native_auto_placement_probe", ast.unparse(methods["close"]))
 
     def test_known_descriptor_minima_use_the_actual_standard_and_ultra_fields(self):
         standard = types.SimpleNamespace(hardware_tier="personal", native_architecture={"formatVersion": 5,

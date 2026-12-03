@@ -41,6 +41,18 @@ describe("native operation automatic controls", () => {
     expect(nativeAutoWorkKindLabel("native.media.audio-artifact")).toBe("Audio artifact");
     expect(nativeAutoWorkKindLabel("native.media.video-artifact")).toBe("Video artifact");
   });
+  it("keeps prefix, forward and training-wave status scoped to one checked operation", () => {
+    for (const [workKind, label, reuse] of [
+      ["native.decoder.full-prefix-sampling", "Full decoder prefix", "another prefix needs a new check"],
+      ["native.connected-decoder.full-prefix-sampling", "Full connected prefix", "another prefix needs a new check"],
+      ["native.decoder.uncached-full-forward", "Full decoder forward", "another input needs a new check"],
+      ["native.connected-decoder.uncached-full-forward", "Full connected forward", "another input needs a new check"],
+      ["native.training.prepared-whole-wave", "Prepared training wave", "future waves need a new check"]
+    ] as const) {
+      expect(nativeAutoWorkKindLabel(workKind)).toBe(label);
+      expect(nativeAutoStatusText({ phase: "active", workKind } as NativeOperationAutoStatus)).toContain(reuse);
+    }
+  });
 });
 
 /** New pure mixed-plan inspection contracts. No worker, model, Load or device probing. */
@@ -83,6 +95,43 @@ function plan(workKind: NativeOperationAutoWorkKind): Record<string, unknown> {
     ...(training ? { trainingLayout: { shapeSha256: "d".repeat(64) } } : {}),
     ...(media ? { mediaLayout: { modality: workKind.split(".")[2]!.split("-")[0], shapeSha256: "d".repeat(64) } } : {}) };
 }
+
+describe("shared operation plan discrimination", () => {
+  it("accepts every registered CPU plan with detached layouts and rejects missing or foreign layouts", () => {
+    const layouts = ["contextRange", "mediaLayout", "trainingLayout", "prefillLayout", "forwardLayout"];
+    for (const kind of NATIVE_OPERATION_AUTO_WORK_KINDS) {
+      const raw: Record<string, unknown> = { ...plan(kind), candidate: base() };
+      const checked = checkedNativeOperationPlan(raw) as unknown as Record<string, unknown>;
+      expect(checked).toEqual(raw);
+      for (const key of layouts) {
+        const layout = raw[key];
+        if (layout) {
+          expect(checked[key]).not.toBe(layout);
+          const missing = { ...raw }; delete missing[key];
+          expect(() => checkedNativeOperationPlan(missing)).toThrow();
+          for (const malformed of [null, {}, { shapeSha256: "short" }, { ...(layout as object), sourcePath: "/unreviewed" }])
+            expect(() => checkedNativeOperationPlan({ ...raw, [key]: malformed })).toThrow();
+        } else {
+          expect(() => checkedNativeOperationPlan({ ...raw, [key]: { shapeSha256: "b".repeat(64) } })).toThrow();
+        }
+      }
+      if (kind.endsWith(".full-prefix-sampling") || kind.endsWith(".uncached-full-forward")) {
+        const key = kind.endsWith(".full-prefix-sampling") ? "prefillLayout" : "forwardLayout";
+        expect(() => checkedNativeOperationPlan({ ...raw, [key]: { shapeSha256: "f".repeat(64) } })).toThrow(/geometry/);
+      }
+    }
+  });
+
+  it("rejects weakened gates, broader measurement claims and injected authority for every work kind", () => {
+    for (const kind of NATIVE_OPERATION_AUTO_WORK_KINDS) {
+      const raw = { ...plan(kind), candidate: base() };
+      for (const changed of [{ numericGate: "unverified" }, { reuseBasis: "cross-owner-reuse" },
+        { wholeBrainOrTrainingCovered: true }, { unseenInputOrFrontierWasPreviouslyMeasured: true },
+        { qualifiedSamples: 2 }, { qualificationWorkloads: 2 }, { storagePath: "/unreviewed" }, { ownerSessionId: "foreign" }])
+        expect(() => checkedNativeOperationPlan({ ...raw, ...changed })).toThrow();
+    }
+  });
+});
 
 describe("operation-bound mixed sequential inspection descriptor", () => {
   it("preserves exact home identity, participant union and independent nested copies", () => {

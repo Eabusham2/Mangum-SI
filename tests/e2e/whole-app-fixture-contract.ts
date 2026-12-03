@@ -1,7 +1,7 @@
 import type { BrainStorageOperationEvent } from "../../src/shared/types";
 import type { CognitionProgress } from "../../src/shared/cognition";
 
-/** Test-only inert transport; never a production preload capability. */
+/** Shared inert renderer fixture; never a production preload capability. */
 export interface WholeAppCompositionControl {
   status(): { format: "synthetic-whole-app-composition"; id: string; pendingTurns: string[];
     streamSubscribers: number; buildSubscribers: number;

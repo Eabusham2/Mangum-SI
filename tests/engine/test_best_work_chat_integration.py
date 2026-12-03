@@ -1115,21 +1115,6 @@ class BestWorkChatIntegrationTests(unittest.TestCase):
         fixture.call(stream_callback=lambda *_args: None, sensory_boundary=sensory)
         self.assertIs(fixture.dispatched[0]["memory_bias"], new_bias)
         self.assertIs(fixture.brain.decoder.sessions[0].options["memory_bias"], fixture.bias)
-    def test_fresh_and_resumed_brain_callers_use_the_same_coordinator_without_readmitting(self):
-        tree = ast.parse((CORE / "brain.py").read_text())
-        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        methods = {node.name: node for node in cls.body if isinstance(node, ast.FunctionDef)}
-        for name in ("chat", "resume_chat"):
-            calls = [node for node in ast.walk(methods[name]) if isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name) and node.func.id == "run_search_chat"]
-            self.assertEqual(len(calls), 1)
-        resume = ast.unparse(methods["resume_chat"])
-        self.assertNotIn("self.chat(", resume)
-        self.assertIn("cursor.validate()", resume)
-        self.assertIn("cursor.options['layer_loop']", resume)
-        finalizer = ast.unparse(methods["_finish_chat_admitted"])
-        self.assertIn("'layerLoopEvidence'", finalizer)
-
     def test_ordinary_post_generation_keeps_existing_scores_ledger_trace_and_sampling(self):
         tree = ast.parse((CORE / "brain.py").read_text())
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")

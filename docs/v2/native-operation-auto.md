@@ -643,16 +643,9 @@ distributed training, whole-brain and complete-reply placement. It does not
 claim cross-wave reuse or total speedup. This adds no mode, automatic workload,
 new permission, implicit Load, or new app layout.
 
-Twelve NEW inert host/presentation cases in
-`tests/nativeTrainingWaveAutoContract.test.tsx` passed in14ms: exact plan/deep-copy,
-malformed fields, foreign layout/authority fields, weaker gate/overclaim refusal,
-training-layout exclusion on prior kinds, metadata-only supported-subset
-Prepare/Arm, complete stage coverage, owner-bound status/pagination, status scope
-refusal, native declaration text parity, wave-only presentation and unchanged
-collapsed control/no-host rendering. Native declaration parity reads Python
-source text only; it does not execute Python. No native26/media/cached case,
-worker/model/Load/training, real hardware placement, browser flow or performance
-check ran. Overall TypeScript/UI compilation and goal closure remain root-owned.
+Shared service and control suites cover exact layouts, gates, review authority,
+stage ordering and operation-specific presentation. These inert checks do not
+establish native training performance or hardware placement.
 
 ### Actual full-prefix consumer: native source closure (October 18)
 
@@ -764,18 +757,9 @@ qualified routes say **this prefix only**. Measurement details continue to
 exclude uncached full-forward/reply orchestration, fast plasticity, complete
 training pipelines, mixed-device policy and any total-speedup claim.
 
-Thirteen NEW inert host/label/source-parity cases in
-`tests/nativePrefillOperationAutoContract.test.tsx` passed in20ms (504ms total):
-both exact plan discriminators/deep-copy, malformed or foreign layouts/hash
-mismatch, weaker gates/reuse/measurement claims, exclusion on all prior kinds,
-metadata-only Prepare/Arm, exact stage refusal, owner-bound status and pagination,
-native declaration/gate/reuse source parity, prefix-only labels and unchanged
-collapsed rendering without a host call. Python is read as source, not executed.
-The earlier nineteen native prefix cases and closed cached/media/training cases
-were not rerun. Only now-obsolete registry cardinality/old-review gating
-assertions were updated for the approved composition. No model constructor,
-native forward/backward, Load, training, hardware route or benchmark ran.
-Overall TypeScript compilation/UI and complete R1 closure remain root-owned.
+The shared service and control suites exercise both prefix layouts, ownership,
+review scope and exact stage ordering without running a neural workload.
+Hardware routing and performance require separate measurements.
 
 ### Actual uncached full-forward consumer: native source closure (October 18)
 
@@ -894,20 +878,9 @@ measurement text continues to exclude complete replies, whole-brain placement,
 full/distributed training and total-speedup claims. Its hooks, layout, controls
 and resource review remain the existing implementation.
 
-Eleven NEW inert host/presentation/source-parity cases in
-`tests/nativeForwardOperationAutoContract.test.tsx` passed17ms (433ms total).
-They cover both exact/deep-copied plan variants, geometry and foreign-field
-refusal, gate/scope refusal, exclusion on every prior valid plan, metadata-only
-Prepare/Arm, all seven ordered stages, old-review expansion refusal, owner-bound
-status/pages, thirteen-kind native source parity and the existing closed-panel
-render/labels without a host call. The React review leaves the current owner
-and request lifecycle intact; this slice only adds labels/scope expressions.
-Three older test fixtures received only their now-obsolete cardinality/filter
-updates; their closed cases and the20 native forward cases were not rerun.
-Python registry/policy compilation and affected whitespace checks pass. No
-Python/neural execution, constructor, worker, Load, training, device benchmark,
-browser interaction or hardware proof ran. Overall TypeScript compilation,
-UI acceptance, full R1 and release closure remain root-owned.
+The shared service and control suites cover both forward layouts, geometry,
+review scope, owner binding and all seven ordered stages. Inert host and
+renderer checks do not establish native execution or a device speedup.
 
 ### Actual fixed-memory aggregate scheduler (October18)
 

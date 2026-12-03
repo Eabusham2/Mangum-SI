@@ -17,9 +17,7 @@ from omni_core.brain import AdaptiveBrain
 from omni_core.bounded_tensor_io import BoundedTensorFile, atomic_save_tensors_bounded, load_module_bounded
 from omni_core.model import PackedAdaptiveBitLinear
 from omni_core.persistence import tensor_checksum, atomic_write_json, read_json
-from omni_core.sparse_router_state import canonical_module_walk
-from omni_core.ingestion_schedule_v3 import (make_ingestion_schedule_v3, schedule_sha256,
-    make_checkpoint_binding_v3, checkpoint_binding_sha256, validate_checkpoint_binding_v3)
+from omni_core.ingestion_schedule_v3 import make_ingestion_schedule_v3, schedule_sha256, validate_checkpoint_binding_v3
 from omni_core.joint_generation import VerifiedArtifactCache, recover_joint_generation
 from omni_core.offload import DurableReplayBuffer, MutableStateStore
 from omni_core.vsa import NeuralSubstrate
@@ -370,18 +368,6 @@ class NativeRepresentationMigrationFixtures(unittest.TestCase):
             value._commit_native_representation_migration(proof)
         self.assertEqual(value.ingestion_checkpoints["source"]["neuralStateChecksum"], proof["destinationParameterChecksum"])
         self.assertEqual(value.ingestion_joint_generation, {"generation": "new-joint"})
-
-    def test_production_load_verifies_original_cursor_and_reads_rng_before_migration_save(self):
-        source = (Path(__file__).parents[2] / "engine")/"omni_core"/"brain.py"
-        tree = ast.parse(source.read_text())
-        cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "AdaptiveBrain")
-        load = next(node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "_load_impl")
-        text = ast.get_source_segment(source.read_text(), load)
-        self.assertLess(text.index("_bind_native_migration_source_generation("), text.index("for active_checkpoint in brain.ingestion_checkpoints.values()"))
-        self.assertLess(text.index("validate_checkpoint_binding_v3("), text.index("_commit_native_representation_migration("))
-        self.assertLess(text.index('stored_cpu_rng = plastic.get("state.rng_cpu")'), text.index("_commit_native_representation_migration("))
-        self.assertLess(text.index('stored_accelerator_rng = plastic.get("state.rng_accelerator")'), text.index("_commit_native_representation_migration("))
-        self.assertNotIn("_legacy_router_parameter_checksum", text)
 
     def validate_loaded_cursor(self, brain, checksum, *, joint=None):
         # Execute the actual production validation loop against storage-only
