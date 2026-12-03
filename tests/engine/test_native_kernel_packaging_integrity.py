@@ -129,6 +129,51 @@ class NativeKernelPackagingIntegrityCases(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_darwin_native_compilers_sign_before_capturing_payload_custody(self):
+        # First signing can add alignment bytes before LC_CODE_SIGNATURE.
+        # Require that alignment at link time, not after the compiler receipt.
+        class CompileBoundary(Exception):
+            pass
+
+        producers = ("build-native-kernels.py", "build-ultra-native-kernels.py", "build-basic-native-kernels.py",
+            "build-basic-table-native-kernels.py", "build-basic-gain-native-kernels.py",
+            "build-basic-convolution-native-kernels.py", "build-mini-native-kernels.py", "build-packed-vulkan-kernels.py")
+        for target in ("darwin", "linux"):
+            for producer in producers:
+                if target == "linux" and producer == "build-packed-vulkan-kernels.py":
+                    continue  # The system-loader backend uses a distinct build path.
+                with self.subTest(target=target, producer=producer), TemporaryDirectory() as directory, \
+                        patch.object(sys, "platform", target), patch.dict(os.environ, {"CXX": "clang++"}):
+                    spec = importlib.util.spec_from_file_location("owned_signed_native_builder", ROOT / "scripts" / producer)
+                    builder = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(builder)
+
+                    def stop_at_compile(command, **options):
+                        if command[0] == "glslangValidator":
+                            return  # Only the native bridge command owns this link flag.
+                        self.assertEqual("-Wl,-adhoc_codesign" in command, target == "darwin")
+                        raise CompileBoundary
+
+                    with patch("platform.machine", return_value="x86_64"), \
+                            patch.object(sys, "argv", [producer, "--output-directory", directory]), \
+                            patch("subprocess.run", side_effect=stop_at_compile):
+                        with self.assertRaises(CompileBoundary):
+                            if producer == "build-native-kernels.py":
+                                builder.main()
+                            elif producer == "build-mini-native-kernels.py":
+                                builder._compile("clang++", {}, Path("inert.cpp"), Path(directory) / "inert.dylib", "x86_64")
+                            elif producer == "build-packed-vulkan-kernels.py":
+                                include = Path(directory) / "include"
+                                (include / "vulkan").mkdir(parents=True)
+                                (include / "vulkan/vulkan.h").touch()
+                                tools = ("clang++", "glslangValidator", include, Path(directory) / "libMoltenVK.dylib",
+                                    Path(directory) / "LICENSE")
+                                with patch.object(builder, "dependencies", return_value=tools), \
+                                        patch("subprocess.check_output", return_value="owned compiler version"):
+                                    builder.build(Path(directory))
+                            else:
+                                builder.build(Path(directory))
+
     def test_windows_developer_setup_preserves_cmd_quotes_and_selects_actual_target_tools_without_building(self):
         builder = self.native_builder()
         for architecture, target, component in (("x86_64", "x64", "x86.x64"), ("arm64", "arm64", "ARM64")):

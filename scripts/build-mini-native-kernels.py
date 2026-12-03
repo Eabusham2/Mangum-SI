@@ -105,7 +105,7 @@ def _compile(compiler, environment, source, library, architecture, metal_host=No
         if sys.platform != "win32":
             command.append("-fPIC")
         if sys.platform == "darwin":
-            command.extend(["-arch", architecture, "-Wl,-headerpad_max_install_names"])
+            command.extend(["-arch", architecture, "-Wl,-headerpad_max_install_names", "-Wl,-adhoc_codesign"])
         command.append(str(source))
         if metal_host is not None:
             command.extend(["-fobjc-arc", str(metal_host), "-framework", "Foundation", "-framework", "Metal"])

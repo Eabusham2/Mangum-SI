@@ -202,7 +202,7 @@ def build(destination, *, sdk_root=None, glslang=None):
         temp = Path(temporary)
         subprocess.run([glslang, "-V", "--target-env", "vulkan1.1", "-I" + str(directory),
             str(directory / SOURCES[1]), "-o", str(temp / SHADER)], check=True, timeout=30)
-        subprocess.run([compiler, "-std=c++17", "-O3", "-dynamiclib", "-fPIC", "-I" + str(include),
+        subprocess.run([compiler, "-std=c++17", "-O3", "-dynamiclib", "-fPIC", "-Wl,-adhoc_codesign", "-I" + str(include),
             str(directory / SOURCES[2]), "-framework", "Metal", "-framework", "Foundation", "-o", str(temp / LIBRARY)],
             check=True, timeout=60)
         subprocess.run([sys.executable, "-I", "-c", "import ctypes,sys; l=ctypes.CDLL(sys.argv[1]); "

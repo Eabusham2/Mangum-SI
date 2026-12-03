@@ -77,6 +77,14 @@ test("packaged desktop opens the library and Build screen without training", asy
       return api.window.platform();
     })).toBe(process.platform);
     phase("native-bridge-complete");
+    phase("onboarding-dismiss-start");
+    const onboarding = page.getByRole("dialog").filter({
+      has: page.getByRole("button", { name: "Skip tutorial", exact: true })
+    });
+    await expect(onboarding).toBeVisible();
+    await onboarding.getByRole("button", { name: "Skip tutorial", exact: true }).click();
+    await expect(onboarding).toHaveCount(0);
+    phase("onboarding-dismiss-complete");
     phase("library-start");
     await expect(page.getByText("Brain Library").first()).toBeVisible({ timeout: 45_000 });
     await expect(page.getByText("Design preview", { exact: true })).toHaveCount(0);

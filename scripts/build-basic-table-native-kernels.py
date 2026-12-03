@@ -51,6 +51,7 @@ def build(destination):
         else:
             command = [compiler, "-O3", "-std=c++17", "-ffp-contract=off", "-shared", str(source), "-o", str(output)]
             if sys.platform != "win32": command.insert(1, "-fPIC")
+            if sys.platform == "darwin": command.append("-Wl,-adhoc_codesign")
         subprocess.run(command, cwd=owned.name, env=environment, check=True, timeout=120)
         probe = ("import ctypes,sys; p=ctypes.CDLL(sys.argv[1]); p.omni_basic_radix3_tables_kernel_abi.restype=ctypes.c_int; "
             "assert p.omni_basic_radix3_tables_kernel_abi()==4; [getattr(p,n) for n in "

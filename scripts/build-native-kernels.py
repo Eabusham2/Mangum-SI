@@ -155,6 +155,9 @@ def main():
             command = [compiler, "-O3", "-std=c++17", "-shared", str(source), "-o", str(output)]
             if sys.platform != "win32":
                 command.insert(1, "-fPIC")
+            if sys.platform == "darwin":
+                # Capture first-signature alignment in the compiler custody hash.
+                command.append("-Wl,-adhoc_codesign")
         subprocess.run(command, cwd=temporary, env=compiler_environment, check=True, timeout=120)
         verify_library(output, compiler_environment)
         staged = destination / (name + ".next")

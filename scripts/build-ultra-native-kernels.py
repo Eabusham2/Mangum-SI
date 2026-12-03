@@ -64,6 +64,7 @@ def build(destination):
         else:
             command = [compiler, "-O3", "-std=c++17", "-shared", str(source), "-o", str(output)]
             if sys.platform != "win32": command.insert(1, "-fPIC")
+            if sys.platform == "darwin": command.append("-Wl,-adhoc_codesign")
         subprocess.run(command, cwd=owned.name, env=environment, check=True, timeout=120)
         verify_library(output, environment)
         manifest = {"abi": 2, "platform": sys.platform, "architecture": architecture,
