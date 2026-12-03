@@ -17,7 +17,7 @@ import {
 import { architectureChoiceLabel, brainArchitectureChoice } from "@shared/brainArchitecture";
 import { DEFAULT_MINI_BPW, miniArchitectureLabel, miniBpwForArchitecture, type MiniBpwPreset } from "@shared/miniBpw";
 import { BrainArchitectureSelector } from "./BrainArchitectureSelector";
-import { builderArchitectureRequest, builderResourcePlanRequestKey, currentBuilderResourcePlan, displayedBuilderDeviceSettings,
+import { builderArchitectureRequest, builderResourcePlanRequestKey, currentBuilderResourcePlan, displayedBuilderDeviceSettings, observeBuilderHardwareProfile,
   type BuilderHardwareChoice, type BuilderResourcePlanResult } from "./builderArchitecture";
 import { builderStatsDisplay, rememberBuilderStats, type BuilderStatsHistory } from "./builderStatsDisplay";
 import { useDesktopChatCopyAdoption } from "./useDesktopChatCopyAdoption";
@@ -1774,6 +1774,8 @@ function SimpleBuildWizard({
   const [name, setName] = useState("Nova");
   const [building, setBuilding] = useState(false);
   const [detectedHardware, setDetectedHardware] = useState<SystemHardwareProfile | null>(null);
+  const [hardwareError, setHardwareError] = useState("");
+  const [hardwareAttempt, setHardwareAttempt] = useState(0);
   const [workingMemoryMode, setWorkingMemoryMode] = useState<WorkingMemoryMode>(
     "auto"
   );
@@ -1854,7 +1856,7 @@ function SimpleBuildWizard({
   const personalTrainingBytes = memoryPlan?.personalization?.enabled ? memoryPlan.personalization.sourceBytes : 0;
   const initialLearningSourceCount = extras.initialResources.length + (personalTrainingBytes > 0 ? 1 : 0);
   const memoryPlanPending = Boolean(window.omni) && currentResourcePlan.pending;
-  const memoryPlanError = memoryRequest.error || currentResourcePlan.error;
+  const memoryPlanError = hardwareError || memoryRequest.error || currentResourcePlan.error;
   // Previous estimates are presentation only: memoryPlan remains the strict
   // current-request result used by all submission and allocation controls.
   const displayedStats = builderStatsDisplay(extras.architectureChoice, memoryPlan, statsHistory);
@@ -1874,17 +1876,12 @@ function SimpleBuildWizard({
   const currentForestArchitecture = memoryPlan?.architecture?.format === "omni-ultra-connected-resource-profile" ? memoryPlan.architecture : undefined;
 
   useEffect(() => {
-    let active = true;
-    if (!window.omni) return () => {
-      active = false;
-    };
-    void window.omni.catalog.hardwareProfile().then((profile) => {
-      if (active) setDetectedHardware(profile);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
+    const api = window.omni;
+    if (!api) return;
+    setHardwareError("");
+    return observeBuilderHardwareProfile(() => api.catalog.hardwareProfile(), setDetectedHardware,
+      error => setHardwareError(conciseUiMessage(error, "Device detection failed. Retry to continue.")));
+  }, [hardwareAttempt]);
 
   useEffect(() => {
     builderMainContentRef.current?.querySelector<HTMLHeadingElement>("h2")?.focus();
@@ -2148,6 +2145,7 @@ function SimpleBuildWizard({
           setExtras(current => ({ ...current, architectureChoice }));
         }} />
       {memoryPlanError ? <p className="builder-note builder-note--warning" role="alert">{memoryPlanError}</p> : null}
+      {hardwareError ? <Button disabled={building} onClick={() => setHardwareAttempt(attempt => attempt + 1)}>Retry device detection</Button> : null}
       <BuilderResourceSummary plan={statsPlan} topology={builderTopology}
         sourceCount={extras.initialResources.length} localBytes={selectedLocalTrainingBytes}
         webCount={selectedWebResourceCount} webReserveBytes={INITIAL_WEB_CRAWL_RESERVE_BYTES}
@@ -2182,7 +2180,7 @@ function SimpleBuildWizard({
               <em>
                 {statsPlan
                   ? `${statsPlan.context.selectedTokens.toLocaleString()} tokens${statsArePrevious ? storageBudgetEditing ? " · budget not checked" : memoryPlanPending ? " · updating…" : " · previous estimate" : ""}`
-                  : memoryPlanPending ? "Checking…" : "Detecting device"}
+                  : memoryPlanError ? "Plan unavailable" : memoryPlanPending ? "Checking…" : "Detecting device"}
               </em>
             </div>
             {statsPlan ? (
@@ -9254,7 +9252,8 @@ export function ToolsWorkspace({
                     <span><ToolGlyph declaredIcon={toolDescriptions.find(value => value.id === permission.toolId)?.icon} fallback={meta.icon} size={17} /></span>
                     <span><strong>{permissionToolLabel(permission.toolId, meta.label)}</strong><small>{isElevation ? "Always skips extra app approval only; OS consent still applies." : permission.toolId}</small></span>
                   </button>
-                  <div className="segmented segmented--permissions">
+                  <div className="segmented segmented--permissions" role="group"
+                    aria-label={`${permissionToolLabel(permission.toolId, meta.label)} permission`}>
                     {(isElevation ? ["off", "ask", "full"] as const : ["off", "ask", "auto", "full"] as const).map((level) => (
                       <button
                         key={level}

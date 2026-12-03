@@ -1,13 +1,34 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BrainArchitectureSelector } from "../src/renderer/src/BrainArchitectureSelector";
 import { builderArchitectureRequest, builderPlanMatchesArchitecture, builderResourcePlanRequestKey,
-  currentBuilderResourcePlan, displayedBuilderDeviceSettings, type BuilderResourcePlanResult } from "../src/renderer/src/builderArchitecture";
+  currentBuilderResourcePlan, displayedBuilderDeviceSettings, observeBuilderHardwareProfile, type BuilderResourcePlanResult } from "../src/renderer/src/builderArchitecture";
 import type { ArchitectureChoice, WorkingMemoryPlanRequest, WorkingMemoryResourcePlan } from "../src/shared/types";
 import { builderStatsDisplay, rememberBuilderStats, type BuilderStatsHistory } from "../src/renderer/src/builderStatsDisplay";
 
 describe("existing builder architecture selection", () => {
+  it("reports a device detection failure and allows a fresh successful retry", async () => {
+    const failed = new Error("Device measurement temporarily unavailable"), received: unknown[] = [], errors: unknown[] = [];
+    observeBuilderHardwareProfile(() => Promise.reject(failed), value => received.push(value), error => errors.push(error));
+    await vi.waitFor(() => expect(errors).toEqual([failed]));
+    expect(received).toEqual([]);
+    const profile = { measured: true };
+    observeBuilderHardwareProfile(async () => profile, value => received.push(value), error => errors.push(error));
+    await vi.waitFor(() => expect(received).toEqual([profile]));
+    expect(errors).toEqual([failed]);
+  });
+  it("ignores cancelled detection results and reports synchronous failures", async () => {
+    const received = vi.fn(), refused = vi.fn();
+    let resolve!: (value: number) => void;
+    const pending = new Promise<number>(done => { resolve = done; });
+    const cancel = observeBuilderHardwareProfile(() => pending, received, refused);
+    cancel(); resolve(1);
+    const synchronous = new Error("Detection cannot start");
+    observeBuilderHardwareProfile(() => { throw synchronous; }, received, refused);
+    await vi.waitFor(() => expect(refused).toHaveBeenCalledExactlyOnceWith(synchronous));
+    expect(received).not.toHaveBeenCalled();
+  });
   it("does not display unreviewed primary overflow as selected on a new Mini", () => {
     const chosen = { version: 1, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false } as const;
     expect(displayedBuilderDeviceSettings("mini", undefined)).toMatchObject({ allowStorageSpill: false });

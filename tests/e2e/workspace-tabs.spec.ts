@@ -71,6 +71,26 @@ test("View/native commands and the drag-drop handlers preserve unique owners and
   await expect(page.locator('.workspace-pane-chrome.is-focused [role="tab"][aria-selected="true"]')).toHaveText("⌂ Home");
   expect(await page.locator('[data-workspace-session="brain:a"]').count()).toBe(1); expect(await page.locator('[data-workspace-session="brain:b"]').count()).toBe(1);
 });
+test("Setup reports refused device detection and can retry without creating a brain", async ({ page }) => {
+  const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/*", route => route.request().url().startsWith(`${base}/`) ? route.continue() : route.abort());
+  await page.goto(`${base}/tests/e2e/whole-app-state-composition-fixture.html`);
+  await page.getByRole("button", { name: "Skip tutorial", exact: true }).click();
+  await page.getByRole("button", { name: "Build a new brain", exact: true }).click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Memory & storage", exact: true })).toBeVisible();
+  await expect(page.getByRole("alert")).toBeVisible();
+  const retry = page.getByRole("button", { name: "Retry device detection", exact: true });
+  const attempts = () => page.evaluate(() =>
+    (window as unknown as { omniWholeAppComposition: { status(): { denied: string[] } } })
+      .omniWholeAppComposition.status().denied.filter(operation => operation === "catalog.hardwareProfile").length);
+  await expect(retry).toBeEnabled(); const before = await attempts(); await retry.click();
+  await expect.poll(attempts).toBeGreaterThan(before);
+  await expect(retry).toBeEnabled(); await expect(page.getByRole("alert")).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
 test("the actual disconnected App keeps narrow split screens fitted in a wide window and IDs scoped", async ({ page }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
   await open(page, true);
@@ -91,6 +111,11 @@ test("the actual disconnected App keeps narrow split screens fitted in a wide wi
   }
   await morrow.getByRole("button", { name: "Tools & permissions", exact: true }).click();
   const aster = page.locator('[data-workspace-session="brain:aster"]'); await aster.getByRole("button", { name: "Tools & permissions", exact: true }).click();
+  for (const pane of [aster, morrow]) {
+    const permissions = pane.getByRole("group", { name: "Calculator permission", exact: true });
+    await expect(permissions).toBeVisible();
+    await expect(permissions.getByRole("button")).toHaveCount(4);
+  }
   const duplicates = await page.evaluate(() => { const ids = [...document.querySelectorAll<HTMLElement>("[id]")].map(node => node.id); return ids.filter((id, index) => ids.indexOf(id) !== index); }); expect(duplicates).toEqual([]);
   await page.getByRole("button", { name: "Close Aster tab", exact: true }).click();
   await page.locator('.workspace-session-host[data-focused="true"] .brain-card').filter({ has: page.getByRole("heading", { name: "Aster", exact: true }) }).getByText("Open mind", { exact: true }).click();

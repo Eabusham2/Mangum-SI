@@ -2,6 +2,15 @@ import type { ArchitectureChoice, HardwareTier, WorkingMemoryPlanRequest, Workin
 import { DEFAULT_DEVICE_RESOURCE_SETTINGS, type DeviceResourceSettings } from "../../shared/deviceResources";
 import type { MiniBpwPreset } from "../../shared/miniBpw";
 
+/** Device detection must settle visibly; cancelled Setup reads never publish late results. */
+export function observeBuilderHardwareProfile<T>(load: () => Promise<T>,
+  receive: (profile: T) => void, refuse: (error: unknown) => void): () => void {
+  let active = true;
+  void Promise.resolve().then(load).then(profile => { if (active) receive(profile); })
+    .catch(error => { if (active) refuse(error); });
+  return () => { active = false; };
+}
+
 export type BuilderHardwareChoice = "auto" | Exclude<HardwareTier, "ultra-workstation">;
 const miniStorageReviewDefault = Object.freeze({ ...DEFAULT_DEVICE_RESOURCE_SETTINGS, allowStorageSpill: false });
 

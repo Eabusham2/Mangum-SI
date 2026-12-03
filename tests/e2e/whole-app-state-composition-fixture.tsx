@@ -109,7 +109,9 @@ const brain: Pick<OmniApi["brain"], "list" | "get" | "health" | "onBuild" | "onS
   create: unsupported("brain.create"), load: unsupported("brain.load"), importFile: unsupported("brain.importFile"), duplicate: unsupported("brain.duplicate")
 };
 const train: Pick<OmniApi["train"], "list" | "onEvent" | "cancel"> = { list: async () => [], onEvent: jobs.subscribe, cancel: unsupported("train.cancel") };
-const data: Pick<OmniApi["data"], "onPreviewProgress" | "cancelPreview"> = { onPreviewProgress: previews.subscribe, cancelPreview: unsupported("data.cancelPreview") };
+const data: Pick<OmniApi["data"], "onPreviewProgress" | "cancelPreview" | "listBuildResources"> = {
+  onPreviewProgress: previews.subscribe, cancelPreview: unsupported("data.cancelPreview"), listBuildResources: async () => []
+};
 const windowApi: Pick<OmniApi["window"], "platform" | "setAppearance"> = {
   platform: async () => "synthetic-ui-only",
   setAppearance: async request => ({ ...request, backgroundColor: getComputedStyle(document.documentElement).backgroundColor,
