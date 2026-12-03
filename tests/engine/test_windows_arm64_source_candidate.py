@@ -84,6 +84,14 @@ def pe(machine):
     return bytes(dos) + struct.pack("<4sH", b"PE\0\0", machine)
 
 
+def windows_handle_stat(info, **changes):
+    fields = {name: getattr(info, name) for name in (
+        "st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns",
+    )}
+    fields.update(st_mode=info.st_mode & ~0o111, st_file_attributes=getattr(info, "st_file_attributes", 0))
+    return SimpleNamespace(**(fields | changes))
+
+
 def put(root, relative, body):
     path = root / relative
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -452,6 +460,49 @@ include("''' + logged_build.as_posix() + '''")
                 binary.parent.mkdir(exist_ok=True)
                 binary.write_bytes(pe(0xAA64))
             verify(root)
+
+    def test_payload_hash_accepts_windows_filename_execute_bits_only(self):
+        inventory = runpy.run_path(str(FREEZE_SCRIPT))["payload_tree"]
+        real_fstat = os.fstat
+        body = pe(0xAA64)
+        for suffix in (".exe", ".EXE", ".bat", ".cmd", ".com"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                executable = root / ("fixture" + suffix)
+                executable.write_bytes(body)
+                executable.chmod(0o777)
+                with patch.object(sys, "platform", "win32"), \
+                        patch.object(os, "fstat", side_effect=lambda fd: windows_handle_stat(real_fstat(fd))):
+                    try:
+                        observed = inventory(root)
+                    except ValueError as error:
+                        self.fail(f"Unchanged Windows executable was rejected: {error}")
+                self.assertEqual(observed, {executable.name: sha256(body).hexdigest()})
+
+    def test_payload_hash_still_rejects_handle_metadata_changes_before_and_during_read(self):
+        inventory = runpy.run_path(str(FREEZE_SCRIPT))["payload_tree"]
+        real_fstat = os.fstat
+        for boundary in ("before", "during"):
+            for field in ("st_dev", "st_ino", "st_mode", "st_size", "st_mtime_ns", "st_ctime_ns", "st_file_attributes"):
+                with self.subTest(boundary=boundary, field=field), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    executable = root / "omni-engine.exe"
+                    executable.write_bytes(pe(0xAA64))
+                    executable.chmod(0o777)
+                    calls = 0
+
+                    def changed_stat(fd):
+                        nonlocal calls
+                        calls += 1
+                        info = windows_handle_stat(real_fstat(fd))
+                        if calls == (1 if boundary == "before" else 2):
+                            value = getattr(info, field)
+                            setattr(info, field, value & ~0o222 if field == "st_mode" else value + 1)
+                        return info
+
+                    with patch.object(sys, "platform", "win32"), patch.object(os, "fstat", side_effect=changed_stat):
+                        with self.assertRaisesRegex(ValueError, f"changed {boundary} verification"):
+                            inventory(root)
 
     def package_verifier(self):
         script = runpy.run_path(str(FREEZE_SCRIPT))

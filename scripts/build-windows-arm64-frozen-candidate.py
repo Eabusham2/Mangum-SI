@@ -190,10 +190,17 @@ def payload_tree(directory, *, filter_engine=False):
             path = SOURCE["_file"](root, relative)
             before = SOURCE["_stamp"](path.lstat())
             with path.open("rb") as stream:
-                if SOURCE["_stamp"](os.fstat(stream.fileno())) != before:
+                opened = SOURCE["_stamp"](os.fstat(stream.fileno()))
+                path_view = opened
+                if (opened != before and sys.platform == "win32" and
+                        path.suffix.lower() in {".exe", ".bat", ".cmd", ".com"}):
+                    # CPython 3.11 path stat adds filename-derived execute bits;
+                    # fstat has no filename. Adjust only this cross-view check.
+                    path_view = opened[:2] + (opened[2] | 0o111,) + opened[3:]
+                if path_view != before:
                     raise ValueError(f"Candidate payload changed before verification: {relative}")
                 inventory[relative] = DEPENDENCY["stream_digest"](stream, "sha256")
-                if SOURCE["_stamp"](os.fstat(stream.fileno())) != before or SOURCE["_stamp"](path.lstat()) != before:
+                if SOURCE["_stamp"](os.fstat(stream.fileno())) != opened or SOURCE["_stamp"](path.lstat()) != before:
                     raise ValueError(f"Candidate payload changed during verification: {relative}")
     return inventory
 
