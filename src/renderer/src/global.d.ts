@@ -1,4 +1,4 @@
-import type { OmniApi } from "@shared/types";
+import type { OmniApi } from "../../shared/types";
 
 declare global {
   interface Window {

@@ -16,7 +16,8 @@ export function registerExternalAgentsIpc(options: {
     options.ipc.handle(channel, (event, ...args) => { options.requireTrustedSender(event); return handler(event, ...args); }); channels.push(channel);
   };
   const group = IPC.externalAgents;
-  for (const action of ["start", "send", "steer", "continue", "approve", "cancel", "list", "history"] as const)
+  handle(group.start, (_event, brainId, input) => options.agents.start(brainId, input));
+  for (const action of ["send", "steer", "continue", "approve", "cancel", "list", "history"] as const)
     handle(group[action], (_event, ...args) => (options.agents[action] as (...args: any[]) => unknown).apply(options.agents, args));
   const checked = (provider: unknown): CliModelProvider => {
     if (!isCliModelProvider(provider)) throw new Error("Choose a supported installed CLI connection."); return provider;

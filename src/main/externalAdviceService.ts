@@ -39,6 +39,7 @@ import { sqliteFilename } from "./sqliteFilename";
 import { MODEL_PROVIDERS, isCliModelProvider, modelProvider, modelProviderEndpoint, modelProviderModelId, providerEndpointConfigurable } from "../shared/modelProviders";
 import { modelProviderCredentialSlot } from "./modelProviderCredentials";
 import type { ExternalAgentModelSession, ExternalAgentModelTurnInput, ExternalAgentModelTurnResult } from "../shared/externalAgents";
+import { fitAgentContext } from "../shared/externalAgents";
 
 export const EXTERNAL_ADVICE_RELATIVE_PATH = "external-advice/workspace.sqlite3";
 export const EXTERNAL_ADVICE_FORMAT = "omni-external-advice-workspace-1";
@@ -1514,6 +1515,19 @@ export class ExternalAdviceService extends EventEmitter {
     return { channel: selected, provider: config.provider, model: config.model, kind,
       localResidentBytes: kind === "api" ? 0 : kind === "cli" ? Math.max(config.localResidentBytes ?? 0, 512 * 1024 ** 2) : config.localResidentBytes ?? null,
       maxOutputTokens: config.maxOutputTokens,
+      parentExcerpt: async (lines, policy) => {
+        await current();
+        const keys = await this.knownCredentials(), budget = config.context.maxCharacters;
+        let text = "";
+        for (const line of lines) {
+          if (!budget || !(line.kind === "task" ? config.context.includeTask : config.context.includeActivity)) continue;
+          // Redact whole fields before cutting; keep the aggregate bounded even for large recorded replies.
+          const part = fitAgentContext(this.redact(line.text, keys).text, budget, policy);
+          text = fitAgentContext(text ? text + "\n" + part : part, budget, policy);
+        }
+        await current();
+        return { text, binding: externalAdviceSha256(externalAdviceCanonical({ owner, selected, revision, config, authority, credentialRevision: credential.revision })) };
+      },
       ...(kind !== "cli" ? { resourceKey: externalAdviceSha256(externalAdviceCanonical({ provider: config.provider, model: config.model,
         endpoint: config.endpoint ?? null, executable: config.cliExecutable ?? null })) } : {}),
       assertCurrent: current, close: () => active.close(),

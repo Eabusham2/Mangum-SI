@@ -2,6 +2,20 @@ import type { ExternalAdviceChannel, ExternalAdviceProvider } from "./externalAd
 import type { ToolExecutionResult, ToolInvocation } from "./types";
 
 /** Foreign helpers exchange ordinary messages; they are never saved-brain forks. */
+export type AgentContextPolicy = "rolling" | "truncate-middle";
+export interface AgentContextLine { kind: "task" | "activity"; text: string }
+export function isAgentContextPolicy(value: unknown): value is AgentContextPolicy {
+  return value === "rolling" || value === "truncate-middle";
+}
+/** Bound UTF-16 characters without leaving half a surrogate at either cut. */
+export function fitAgentContext(text: string, limit: number, policy: AgentContextPolicy): string {
+  if (limit <= 0) return "";
+  if (text.length <= limit) return text;
+  const head = policy === "truncate-middle" && limit >= 3 ? Math.floor((limit - 1) / 2) : 0;
+  const tail = limit - (head ? head + 1 : 0);
+  return (head ? text.slice(0, head).replace(/[\uD800-\uDBFF]$/u, "") + "…" : "") +
+    text.slice(-tail).replace(/^[\uDC00-\uDFFF]/u, "");
+}
 export type ExternalAgentState = "queued" | "running" | "waiting-tool" | "waiting-approval" | "waiting" |
   "complete" | "cancelled" | "failed" | "interrupted";
 
@@ -63,6 +77,8 @@ export class ExternalAgentContextOverflow extends Error {
 
 /** Main-only configured connection; credentials and native CLI tools stay private. */
 export interface ExternalAgentModelSession extends ExternalAgentConnection {
+  /** Only the authorized host session can filter and redact a parent's visible context. */
+  parentExcerpt?(lines: readonly AgentContextLine[], policy: AgentContextPolicy): Promise<{ text: string; binding: string }>;
   maxOutputTokens: number;
   assertCurrent(): Promise<void>;
   turn(input: ExternalAgentModelTurnInput, signal: AbortSignal,
@@ -127,6 +143,7 @@ export interface ExternalAgentRequest {
 }
 
 export interface ExternalAgentHistory extends ExternalAgentSummary {
+  parentContext?: { policy: AgentContextPolicy; end: number; sourceAgent?: string; digest?: string; limit?: number };
   format: "omni-external-agent-session";
   version: 1;
   messages: ExternalAgentMessage[];
@@ -141,6 +158,7 @@ export interface ExternalAgentHistory extends ExternalAgentSummary {
 }
 
 export interface ExternalAgentStartInput {
+  contextPolicy?: "none" | AgentContextPolicy;
   requestId: string;
   objective: string;
   connection?: ExternalAgentConnectionSelection;

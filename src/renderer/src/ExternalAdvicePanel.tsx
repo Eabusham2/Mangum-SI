@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { AgentParentContextChoice, type AgentSharingChoice } from "./AgentParentContextChoice";
 import type { ExternalAdviceApi, ExternalAdviceChannel, ExternalAdviceChannelConfiguration, ExternalAdviceCredentialStatus, ExternalAdvicePreview, ExternalAdviceProvider, ExternalAdviceRequest, ExternalAdviceSettings } from "../../shared/externalAdvice";
 import { conciseUiMessage } from "./uiPresentation";
 import { advicePanelActive, emptyAdvicePanel, mergeAdvicePanel } from "./externalAdvicePresentation";
@@ -41,6 +42,7 @@ function PanelOwner({ brainId, api, hidden, onClose, initialProvider, embedded }
   const [credentials, setCredentials] = useState<ExternalAdviceCredentialStatus[]>([]);
   const [key, setKey] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [agentContext, setAgentContext] = useState<AgentSharingChoice>("none");
   const [preview, setPreview] = useState<ExternalAdvicePreview>();
   const [panel, setPanel] = useState(emptyAdvicePanel);
   const entries = panel.entries;
@@ -173,6 +175,7 @@ function PanelOwner({ brainId, api, hidden, onClose, initialProvider, embedded }
       </div>}
       {appWide ? null : channel === "reviewer" ? <p>The reviewer holds new tool actions for at least one second and until review finishes. Flagged or failed reviews ask you; existing tool permissions still apply. It cannot inspect hidden intentions or guarantee safety.</p> : <>
         <label>Ask the separate assistant<textarea rows={4} value={prompt} onChange={event => { setPrompt(event.target.value); setPreview(undefined); }} placeholder="Ask for help with the task or recorded activity…" /></label>
+        <AgentParentContextChoice value={agentContext} onChange={setAgentContext} disabled={busy || !agentsApi} />
         <div className="external-advice-panel__row"><button type="button" className="button" disabled={busy || !api || !prompt.trim() || active} onClick={() => void run(async () => {
           const value = await api!.preview(brainId!, { channel: "assistant", prompt }); if (alive.current) setPreview(value);
         })}>Preview shared context</button>
@@ -181,7 +184,9 @@ function PanelOwner({ brainId, api, hidden, onClose, initialProvider, embedded }
           if (alive.current) { append([value], pending(value) ? [value.id] : []); setPreview(undefined); setPrompt(""); }
         })}>Send to assistant</button>
         <button type="button" className="button" disabled={busy || !agentsApi || !prompt.trim() || settingsDirty || !draft.enabled || settings?.deviceAuthority?.[channel] !== true || !!key} onClick={() => void run(async () => {
-          await agentsApi!.start(brainId!, { requestId: crypto.randomUUID(), objective: prompt, connection: { channel } });
+          await agentsApi!.start(brainId!, { requestId: crypto.randomUUID(), objective: prompt, connection: { channel },
+            ...(agentContext !== "none" ? { contextPolicy: agentContext } : {}) });
+          if (alive.current) setAgentContext("none");
           if (alive.current) { window.dispatchEvent(new CustomEvent("omni-open-helper-agents", { detail: { brainId } })); setPrompt(""); setPreview(undefined); }
         })}>Run as agent</button></div>
         {preview ? <details open><summary>Exact request · {preview.requestText.length.toLocaleString()} characters</summary><pre tabIndex={0}>{preview.requestText}</pre>

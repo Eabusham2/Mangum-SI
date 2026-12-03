@@ -12,7 +12,7 @@ const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(
 
 it("binds the current public portable instructions and exact ordinary manuals without private authority or executed outcomes", () => {
   const pack = declaredDocumentationCurriculumPack();
-  expect(pack).toMatchObject({ format: "omni-ordinary-document-curriculum", version: 50, id: "omni-v2-user-documentation-35",
+  expect(pack).toMatchObject({ format: "omni-ordinary-document-curriculum", version: 51, id: "omni-v2-user-documentation-35",
     ordinaryNeuralLearning: true, hiddenPrompt: false, behavioralPersona: false, preferenceLabels: false, rewardModel: false,
     executedHostActions: false, sourceKind: "project-authored-user-documentation" });
   expect(pack.records.map(row => row.path)).toEqual([

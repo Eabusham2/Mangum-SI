@@ -1248,7 +1248,12 @@ export class ChatActionController extends EventEmitter {
       action.kind === "imagine" || action.toolId === "modality.imagine";
     if (imagination) this.imaginationObserver?.(event);
     const weightArguments = action.toolId === "brain.weights" ? { ...action.arguments } : undefined;
-    const deferredAgentArguments = isBestWorkDeferredAgent(action) ? bestWorkDeferredAgentArguments(action) : undefined;
+    const agentArguments = isBestWorkDeferredAgent(action) ? bestWorkDeferredAgentArguments(action) :
+      action.kind === "agent" && action.toolId === "agent.fork" && (action.action === "start" || action.action === "spawn") &&
+      (action.source === "brain" || action.source === "organic")
+        ? Object.fromEntries(Object.entries(action.arguments).filter(([key]) =>
+          !["assemblyIds", "assemblyIdPage", "assemblyIdView", "sourceTurnId", "organic"].includes(key)))
+        : undefined;
     if (weightArguments) {
       // These describe the neural action, not operands for the weight editor.
       // Authority and native action identity travel in Main's execution context.
@@ -1269,7 +1274,7 @@ export class ChatActionController extends EventEmitter {
         imagination && event.neuralActionId
           ? { ...action.arguments, neuralActionId: event.neuralActionId,
               ...(this.actionChatTurns.get(event) ? { chatTurnId: this.actionChatTurns.get(event) } : {}) }
-          : deferredAgentArguments ?? nativeLearningArguments ?? weightArguments ?? action.arguments,
+          : agentArguments ?? nativeLearningArguments ?? weightArguments ?? action.arguments,
       ...(approvalToken ? { approvalToken } : {})
     };
     const retainBeforeAudit = async (actual: ToolExecutionResult): Promise<void> => {

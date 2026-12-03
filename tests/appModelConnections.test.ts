@@ -68,6 +68,19 @@ describe("installation-owned model connections", () => {
     await expect(f.service.openAgentSession("two")).rejects.toThrow(/Enable this saved model connection/);
     session.close(); f.service.close();
   });
+  it("redacts selected parent content before clipping and honors disabled sharing categories", async () => {
+    const f = await fixture();
+    await f.globalSave({ ...config(), context: { includeTask: true, includeActivity: false, maxCharacters: 5 } });
+    await f.activate("one"); f.grants.add("one:assistant");
+    await f.service.saveCredential({ provider: "openai", credential: "synthetic-key" });
+    const s = await f.service.openAgentSession("one");
+    try {
+      const lines = [{ kind: "task" as const, text: "ABsynthetic-keyXY" }, { kind: "activity" as const, text: "private reply" }];
+      expect((await s.parentExcerpt!(lines, "rolling")).text).toBe("ED]XY");
+      expect((await s.parentExcerpt!(lines, "truncate-middle")).text).toBe("AB…XY");
+      expect((await s.parentExcerpt!([lines[1]!], "rolling")).text).toBe("");
+    } finally { await s.close(); f.service.close(); }
+  });
   it("retains separate channel choices and fences previews/agents after an app-wide edit", async () => {
     const f = await fixture(); await f.globalSave(); await f.globalSave(config("review-model"), "reviewer");
     await f.activate("one"); f.grants.add("one:assistant");

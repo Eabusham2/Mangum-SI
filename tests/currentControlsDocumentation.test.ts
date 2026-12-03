@@ -4,7 +4,7 @@ import { declaredDocumentationCurriculumPack } from "../src/main/documentationCu
 
 it("declares current controls as ordinary user manuals with exact content hashes", () => {
   const pack = declaredDocumentationCurriculumPack();
-  expect(pack).toMatchObject({ version: 50, id: "omni-v2-user-documentation-35", executedHostActions: false, hiddenPrompt: false, rewardModel: false });
+  expect(pack).toMatchObject({ version: 51, id: "omni-v2-user-documentation-35", executedHostActions: false, hiddenPrompt: false, rewardModel: false });
   const guide = pack.records.find(row => row.id === "user-guide")!.content;
   const integrations = pack.records.find(row => row.id === "integrations")!.content;
   for (const phrase of ["## Start here", "## Conversation", "## Training & Evolution",

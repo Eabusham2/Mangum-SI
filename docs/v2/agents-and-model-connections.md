@@ -60,11 +60,6 @@ tool permissions and resource allocation remain separate. Linking an account
 does not load a brain or send a request. Previously saved brain connections stay
 preserved; **Previously saved connections** can restore one into the shared form
 for an explicit save. Imported brains cannot replace an existing app-wide link.
-Only the delegated conversation and its tool results are sent—not the parent's
-chat context, brain export, or weights. When a helper reports a recognizable
-input-context limit, older exchanges roll out of its prompt but remain in its
-local transcript. The current request and matching tool receipts are preserved.
-An explicit weight-programming request is separate.
 
 Connections include OpenRouter, OpenUncensored, Z.ai GLM, Ollama, MLX LM, LM Studio, oMLX,
 TensorFold, PrismML/Bonsai-compatible and BitNet-compatible servers, llama.cpp,
@@ -83,6 +78,29 @@ Named local servers use explicit loopback addresses. Custom hosted APIs require
 public HTTPS. Optional keys for configurable endpoints are scoped to the exact
 address; they are not silently forwarded to another server. Z.ai and CLI
 connections accept manual saved model IDs rather than assuming a model-list API.
+
+## Share context with an external helper
+
+When starting a helper, use **Parent context for this agent**. This choice
+applies to that helper, not to every agent using the same model connection.
+
+| Choice | What the helper receives |
+| --- | --- |
+| **Do not share** (default) | The task you delegate, with no excerpt from the parent conversation. |
+| **Rolling** | The permitted excerpt. If it doesn't fit, keep the newest text—for example, the latest revision of an outline. |
+| **Truncate middle** | The permitted excerpt. If it doesn't fit, keep its beginning and end—for example, the original goal and latest conclusion. |
+
+The connection’s **Shared context** settings limit what can be included: the
+recent user task, recorded replies and action status, and a character budget.
+Studio uses recent entries available when the helper starts, not later parent
+messages, hidden thoughts, or model weights. Trimming affects the copy sent to
+the helper, not the saved chat. A helper delegating to another helper can share
+its own recent exchange, not the native parent's chat.
+
+A brain can make the same choice when calling `agent.fork` with
+`backend: "helper"`: omit `contextPolicy` or use `"none"` for no parent
+context, or choose `"rolling"` or `"truncate-middle"`. Native forks inherit
+their source's saved context without this option.
 
 ## Claude, Codex and OpenCode CLI sign-in
 

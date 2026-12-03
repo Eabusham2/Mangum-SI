@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { AgentParentContextChoice, type AgentSharingChoice } from "./AgentParentContextChoice";
 import type { ExternalAgentApi, ExternalAgentEvent, ExternalAgentHistory, ExternalAgentState, ExternalAgentSummary, ExternalAgentToolEvent } from "../../shared/externalAgents";
 import type { ExternalAdviceChannel } from "../../shared/externalAdvice";
 import type { ActionEvent, OmniApi } from "../../shared/types";
@@ -107,6 +108,7 @@ export function ExternalAgentsPanel({ brainId, api = currentApi(), onClose, onCo
   const [agents, setAgents] = useState<ExternalAgentSummary[]>([]), [selected, setSelected] = useState("");
   const [history, setHistory] = useState<ExternalAgentHistory>(), [live, setLive] = useState("");
   const [objective, setObjective] = useState(""), [channel, setChannel] = useState<ExternalAdviceChannel>("assistant");
+  const [contextPolicy, setContextPolicy] = useState<AgentSharingChoice>("none");
   const [drafts, setDrafts] = useState<Record<string, string>>({}), [pending, setPending] = useState<string[]>([]);
   const [loading, setLoading] = useState(Boolean(api)), [historyLoading, setHistoryLoading] = useState(false), [error, setError] = useState("");
   const objectiveRef = useRef(""), draftsRef = useRef<Record<string, string>>({});
@@ -144,7 +146,7 @@ export function ExternalAgentsPanel({ brainId, api = currentApi(), onClose, onCo
   useEffect(() => {
     const owner: Scope = { brainId, api, closed: false, agents: new Map(), history: new Map(), loaded: new Set(), reads: new Map(), pending: new Set(), live: new Map(), selected: "", intents: new Map() };
     scope.current = owner; following.current = true; setAgents([]); setSelected(""); setHistory(undefined); setLive(""); setPending([]); setError(""); setLoading(Boolean(api)); setHistoryLoading(false);
-    objectiveRef.current = ""; draftsRef.current = {}; setObjective(""); setDrafts({}); setChannel("assistant");
+    objectiveRef.current = ""; draftsRef.current = {}; setObjective(""); setDrafts({}); setChannel("assistant"); setContextPolicy("none");
     const receive = (event: ExternalAgentEvent): void => {
       if (!alive(owner) || event.brainId !== brainId || !owned(event.agent, brainId)) return;
       const previous = owner.agents.get(event.agent.id);
@@ -186,10 +188,11 @@ export function ExternalAgentsPanel({ brainId, api = currentApi(), onClose, onCo
   };
   const start = (): void => {
     const owner = scope.current, submitted = objectiveRef.current, text = submitted.trim(); if (!owner || owner.brainId !== brainId || owner.api !== api || !text) return;
-    const identity = `${channel}\0${text}`, existing = owner.intents.get("start");
+    const identity = `${channel}\0${contextPolicy}\0${text}`, existing = owner.intents.get("start");
     const intent = existing?.text === identity ? existing : { text: identity, requestId: globalThis.crypto.randomUUID() }; owner.intents.set("start", intent);
-    void run("start", current => current.api!.start(brainId, { objective: text, requestId: intent.requestId, connection: { channel } }), (current, result) => {
-      current.selected = result.id; current.intents.delete("start"); if (objectiveRef.current === submitted) { objectiveRef.current = ""; setObjective(""); }
+    void run("start", current => current.api!.start(brainId, { objective: text, requestId: intent.requestId, connection: { channel },
+      ...(contextPolicy !== "none" ? { contextPolicy } : {}) }), (current, result) => {
+      current.selected = result.id; current.intents.delete("start"); setContextPolicy("none"); if (objectiveRef.current === submitted) { objectiveRef.current = ""; setObjective(""); }
     });
   };
   const submit = (): void => {
@@ -212,6 +215,7 @@ export function ExternalAgentsPanel({ brainId, api = currentApi(), onClose, onCo
     <form onSubmit={event => { event.preventDefault(); start(); }} className="external-agents-panel__launch">
       <div className="external-agents-panel__row"><label htmlFor={`${id}-connection`}>Connection<select id={`${id}-connection`} value={channel} disabled={!api}
         onChange={event => { if (scope.current?.brainId === brainId && scope.current.api === api) setChannel(event.target.value as ExternalAdviceChannel); }}><option value="assistant">Assistant</option><option value="reviewer">Reviewer</option></select></label>
+      <AgentParentContextChoice value={contextPolicy} onChange={setContextPolicy} disabled={!api || pending.includes("start")} />
         {onConfigureModels ? <button type="button" className="button button--ghost" onClick={onConfigureModels}>Configure models</button> : null}</div>
       <label htmlFor={`${id}-objective`}>Task<textarea id={`${id}-objective`} rows={2} value={objective} disabled={!api}
         onChange={event => { if (scope.current?.brainId === brainId && scope.current.api === api) { objectiveRef.current = event.target.value; setObjective(event.target.value); } }} placeholder="Give an independent agent a task…" /></label>

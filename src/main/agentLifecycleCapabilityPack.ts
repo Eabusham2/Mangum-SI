@@ -5,9 +5,11 @@ export function declaredAgentLifecycleCapabilityPack() {
   const row = (action: string, utterance: string, args: Record<string, unknown> = {}): DeclaredCapabilityPack["records"][number] =>
     ({ utterance, kind: action === "spawn" ? "agent" : "tool", toolId: "agent.fork", action, arguments: args });
   const agentId = "selected-agent", jobId = "returned-merge-job";
-  return declaredCatalogLessonPack("agent-lifecycle-1", [
+  return declaredCatalogLessonPack("agent-lifecycle-2", [
     row("spawn", "Start one native self-fork to compare the two diagrams, if forks are enabled and the allocation admits it. Use the returned handle for follow-up.", { objective: "Compare the two diagrams." }),
     row("spawn", "Delegate the outline review to the configured helper. Return its findings to the parent; its external weights do not merge.", { objective: "Review the outline.", backend: "helper", channel: "reviewer" }),
+    row("spawn", "Let the external helper use the newest permitted parent context for this task. Choose rolling if the context needs trimming; without an explicit sharing choice it gets only its delegated task.", { objective: "Review the latest outline.", backend: "helper", contextPolicy: "rolling" }),
+    row("spawn", "Share the permitted parent context with this helper and preserve the beginning and end if it does not fit. Only a native fork inherits the saved brain itself.", { objective: "Compare the opening goal with the latest conclusion.", backend: "helper", contextPolicy: "truncate-middle" }),
     row("list", "List the agents for this brain so I can choose one without starting more work."),
     row("status", "Check whether my selected agent is still running. Use its actual handle.", { agentId }),
     row("read", "Read the selected native fork's job history to see which messages have settled.", { agentId }),

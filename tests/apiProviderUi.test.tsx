@@ -129,7 +129,10 @@ describe("existing model connection panel", () => {
     const brain = renderToStaticMarkup(<ExternalAdvicePanel brainId="one" hidden={false} onClose={() => {}} />);
     expect(brain).toContain("Enable assistant for this brain"); expect(brain).toContain("Run as agent");
     expect(brain).toContain("Model connections");
-    for (const text of ["CLI executable", "API key", "Make this connection available", "Your provider key", "<select"]) expect(brain).not.toContain(text);
+    for (const text of ["CLI executable", "API key", "Make this connection available", "Your provider key", "Provider<select"]) expect(brain).not.toContain(text);
+    expect(global).not.toContain("Parent context for this agent");
+    expect(brain).toMatch(/value="none" selected="">Do not share/);
+    expect(brain).toContain('value="rolling"'); expect(brain).toContain('value="truncate-middle"');
   });
   it("requires exactly saved enabled settings and device authority before wrapping a helper into an agent", () => {
     const config: ExternalAdviceChannelConfiguration = { enabled: true, provider: "lm-studio", model: "Qwen", maxOutputTokens: 64,

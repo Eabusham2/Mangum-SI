@@ -100,7 +100,7 @@ import { BrainStorageOperationManager } from "./brainStorageOperations";
 import { saveStudioNativeFork, type StudioNativeForkOrigin } from "./studioNativeFork";
 import { ExternalAdviceService } from "./externalAdviceService";
 import { APP_MODEL_CONNECTIONS_ID } from "../shared/externalAdvice";
-import { selectRecentAdviceContext } from "./externalAdviceContext";
+import { agentContextLines, selectRecentAdviceContext } from "./externalAdviceContext";
 import { ActionReviewer } from "./actionReviewer";
 import { TaskAttachmentService } from "./taskAttachmentService";
 import { TaskAttachmentStore } from "./taskAttachmentStore";
@@ -2583,6 +2583,10 @@ async function bootstrap(): Promise<void> {
       nativeAgents: agentForks.nativeActiveCount(root), maximumAgents: config.agentMaxConcurrent ?? 1 };
   } });
   const externalAgents = new ExternalAgentService({
+    parentPage: async (id, end) => {
+      const page = await repository.conversationPage(id, end === undefined ? undefined : end + 1, end === undefined ? 1 : 32);
+      return { end: end ?? page.headSequence, lines: end === undefined ? [] : agentContextLines(page) };
+    },
     brainRoot: async id => { await repository.get(id, false); return repository.brainDirectory(id); },
     authority: async id => {
       const brain = await repository.get(id, false), permissions = await repository.toolPermissionSnapshot(id);
@@ -2951,7 +2955,7 @@ async function bootstrap(): Promise<void> {
       if (helperAgentId)
         return executeExternalAgentCommand(externalAgents, id, action, { ...args, requestId, text: `[Message from helper agent ${helperAgentId}]\n${args.text as string}` }, signal, current);
     }
-    return executeExternalAgentCommand(externalAgents, id, action, { ...args, ...(["start", "send", "steer", "continue"].includes(action) ? { requestId } : {}) }, signal, current);
+    return executeExternalAgentCommand(externalAgents, id, action, { ...args, ...(["start", "send", "steer", "continue"].includes(action) ? { requestId } : {}) }, signal, current, helperAgentId);
   });
   externalAgents.subscribe(event => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.externalAgents.event, event); });
   const brainSettings = new BrainSettingsBridge({ repository, service, workspaceControls, agentForks,

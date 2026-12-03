@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ExternalAgentService, type ExternalAgentAuthority, type ExternalAgentServiceOptions, type ExternalAgentToolOutcome } from "../src/main/externalAgentService";
 import type { ExternalAgentHistory, ExternalAgentModelSession, ExternalAgentModelTurnInput, ExternalAgentModelTurnResult, ExternalAgentToolCall } from "../src/shared/externalAgents";
 import { externalAgentExecutionAuthority, externalAgentToolGateway } from "../src/main/externalAgentToolGateway";
+import { executeExternalAgentCommand } from "../src/main/externalAgentTools";
 import * as agentProtocol from "../src/shared/externalAgents";
 import type { ToolDescription } from "../src/shared/toolDescriptions";
 import type { ToolPermissionRecord } from "../src/shared/types";
@@ -68,6 +69,65 @@ afterEach(async () => {
 });
 
 describe("independent external agents", () => {
+  it("takes a nested helper's optional context only from its spawning helper", async () => {
+    const inputs: ExternalAgentModelTurnInput[] = [];
+    const f = await fixture({ model: {
+      parentExcerpt: async lines => ({ binding: "same", text: lines.map(l => l.text).join("\n") }),
+      turn: async input => { inputs.push(input); return final("helper findings"); }
+    } });
+    f.config.parentPage = vi.fn(async () => ({ end: 0, lines: [{ kind: "task" as const, text: "private native task" }] }));
+    const first = await f.service.start("parent-a", { requestId: "first", objective: "check outline" });
+    await f.service.wait("parent-a", first.id);
+    const child = await executeExternalAgentCommand(f.service, "parent-a", "start", { requestId: "nested", objective: "check labels",
+      contextPolicy: "rolling" }, new AbortController().signal, async () => {}, first.id) as { id: string };
+    expect((await f.service.wait("parent-a", child.id)).state).toBe("complete");
+    expect(f.config.parentPage).not.toHaveBeenCalled();
+    expect(inputs[1]!.messages.find(m => m.content.includes("Shared parent context"))?.content).toContain("check outline");
+    expect(inputs[1]!.messages.some(m => m.content.includes("private native task"))).toBe(false);
+  });
+  it.each([["rolling", "5678"], ["truncate-middle", "1…78"]] as const)("fits shared context using %s after a provider refusal", async (contextPolicy, expected) => {
+    const attempts: string[][] = [];
+    const f = await fixture({ model: {
+      parentExcerpt: async () => ({ binding: "connection", text: "12345678" }),
+      turn: async input => {
+        attempts.push(input.messages.filter(m => m.role === "user").map(m => m.content));
+        if (attempts.length === 1) throw new agentProtocol.ExternalAgentContextOverflow();
+        return final();
+      }
+    } });
+    f.config.parentPage = async () => ({ end: 1, lines: [] });
+    const run = await f.service.start("parent-a", { requestId: "fit", objective: "original objective", contextPolicy });
+    expect((await f.service.wait("parent-a", run.id)).state).toBe("complete");
+    expect(attempts).toEqual([
+      [expect.stringContaining("12345678"), "original objective"],
+      [expect.stringContaining(expected), "original objective"]
+    ]);
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+  it("reads no parent history by default, bounds opt-in context at spawn, and never replays a changed snapshot", async () => {
+    const inputs: ExternalAgentModelTurnInput[] = [];
+    let parentText = "original parent context";
+    const f = await fixture({ model: {
+      parentExcerpt: async lines => ({ binding: "device/model", text: lines.map(l => l.text).join("") }),
+      turn: async input => { inputs.push(input); return final(); }
+    } });
+    const pages = f.config.parentPage = vi.fn(async (_owner: string, end?: number) => ({
+      end: end ?? 7, lines: end === undefined ? [] : [{ kind: "task" as const, text: parentText }]
+    }));
+    const bare = await f.service.start("parent-a", { requestId: "bare", objective: "summarize" });
+    await f.service.wait("parent-a", bare.id); expect(pages).not.toHaveBeenCalled();
+    expect(inputs[0]!.messages.filter(m => m.role === "user").map(m => m.content)).toEqual(["summarize"]);
+    const started = await f.service.start("parent-a", { requestId: "opt-in", objective: "review", contextPolicy: "rolling" });
+    await f.service.wait("parent-a", started.id);
+    expect(pages).toHaveBeenCalledWith("parent-a", 7);
+    expect(inputs[1]!.messages.some(m => m.role === "user" && m.content.includes(parentText))).toBe(true);
+    expect(JSON.stringify(await f.service.history("parent-a", started.id))).not.toContain(parentText);
+    parentText = "replacement private material";
+    await f.service.send("parent-a", started.id, { requestId: "again", text: "continue" });
+    await f.service.wait("parent-a", started.id);
+    expect(inputs[2]!.messages.some(m => m.content.includes(parentText))).toBe(false);
+    await expect(f.service.start("parent-a", { requestId: "opt-in", objective: "review", contextPolicy: "truncate-middle" })).rejects.toThrow(/reused/);
+  });
   it("stops the exact active helper even when its launch crosses the stop queue", async () => {
     const f = await fixture(), saving = deferred<void>(), release = deferred<void>(), checkedStop = deferred<void>();
     let count = 0;

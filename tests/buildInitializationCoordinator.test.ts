@@ -39,7 +39,10 @@ it.each(["ternary", "mini", "connected-mini"] as const)("includes current action
   expect(inventory.map(x => [x.id, x.records])).toEqual(packs.map(p => [p.id, p.records.length]));
   const rows = packs.flatMap(p => p.records);
   const spawns = rows.filter(r => r.toolId === "agent.fork" && r.action === "spawn");
-  expect(spawns.map(r => [r.kind, r.arguments.backend ?? "native"])).toEqual([["agent", "native"], ["agent", "helper"]]);
+  expect(spawns.every(r => r.kind === "agent")).toBe(true);
+  expect(spawns.map(r => [r.arguments.backend ?? "native", r.arguments.contextPolicy ?? "none"])).toEqual([
+    ["native", "none"], ["helper", "none"], ["helper", "rolling"], ["helper", "truncate-middle"]
+  ]);
   for (const id of ["agent.fork", "brain.substrate", "brain.weights", "studio.tools", "data.distill-local"]) {
     const covered = new Set(rows.filter(r => r.toolId === id).map(r => r.action));
     // agent.fork/start is already taught by the frozen native origin.

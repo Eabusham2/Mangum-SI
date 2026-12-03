@@ -1,6 +1,21 @@
 import { createHash } from "node:crypto";
 import type { ExternalAdviceChannel, ExternalAdviceContextItem, ExternalAdviceContextSelection, ExternalAdviceSelectedContext } from "../shared/externalAdvice";
 import type { ConversationLedgerPage } from "../shared/types";
+import type { AgentContextLine } from "../shared/externalAgents";
+
+/** Chronological, visible data only; never forward tool operands, hidden traces or receipts. */
+export function agentContextLines(page: ConversationLedgerPage): AgentContextLine[] {
+  const task = [...page.entries].reverse().find(e => e.message?.role === "human" && !e.message.inputProvenance && !e.message.deliveryReceipt?.presentationOnly);
+  return page.entries.flatMap((entry): AgentContextLine[] => {
+    if (entry === task && entry.message) return [{ kind: "task", text: "Parent task: " + entry.message.content }];
+    if (entry.message?.role === "brain" && !entry.message.deliveryReceipt?.presentationOnly)
+      return [{ kind: "activity", text: "Parent reply: " + entry.message.content }];
+    if (entry.action) return [{ kind: "activity", text: "Action status: " + JSON.stringify({
+      tool: entry.action.action.toolId, action: entry.action.action.action, state: entry.action.state
+    }) }];
+    return [];
+  });
+}
 
 /** A read-only window of recent recorded work, not the neural model or its hidden activity. */
 export function selectRecentAdviceContext(input: {
