@@ -102,7 +102,9 @@ export async function agentOutputFixture(options: { workers?: number; maxConcurr
   vi.spyOn(service, "updateConfig").mockImplementation(async (id, ...args) => id === "brain"
     ? updateConfig(id, ...args) : repository.get(id));
   vi.spyOn(service, "resumeCompletedActionLearning").mockImplementation(() => undefined);
-  vi.spyOn(service as unknown as { settleIdleForHuman(): Promise<void> }, "settleIdleForHuman").mockResolvedValue();
+  vi.spyOn(service as unknown as { settleIdleForHuman(brainId: string, turnId: string, inputSha256: string,
+    signal?: AbortSignal, beforeSavedCursor?: () => void | Promise<void>): Promise<void> }, "settleIdleForHuman")
+    .mockImplementation(async (_brainId, _turnId, _hash, _signal, beforeSavedCursor) => { await beforeSavedCursor?.(); });
   if (options.checkpointStart) {
     // A real lifecycle admits unrelated background replay; it is outside
     // this synthetic foreground Worker and must not race temp-file teardown.

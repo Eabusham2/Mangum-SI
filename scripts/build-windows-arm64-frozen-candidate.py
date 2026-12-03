@@ -23,7 +23,7 @@ SOURCE = runpy.run_path(str(ROOT / "scripts" / "engine-source-contract.py"))
 digest = DEPENDENCY["file_digest"]
 SCRATCH_MARKER = ".omni-arm64-freeze-input.json"
 SCRATCH_FORMAT = "omni-windows-arm64-freeze-scratch"
-SOURCE_ROOTS = ("engine", "scripts", "licenses", "LICENSE.md", "COMMERCIAL_LICENSE.md",
+SOURCE_ROOTS = ("engine", "scripts", "tests/checks", "licenses", "LICENSE.md", "COMMERCIAL_LICENSE.md",
                 "THIRD_PARTY_NOTICES.md", "package.json", "package-lock.json")
 WORKER_ROOT = "source/engine-dist/omni-engine"
 WORKER_RECEIPT = "worker-qualification.json"
@@ -109,7 +109,7 @@ def source_inventory(root, environment, destination=None):
     inventory = {}
     deleted_scripts = None
     for relative in sorted(paths):
-        if not (relative in SOURCE_ROOTS or relative.startswith(("engine/", "scripts/", "licenses/", npm_package + "/"))):
+        if not (relative in SOURCE_ROOTS or relative.startswith(("engine/", "scripts/", "tests/checks/", "licenses/", npm_package + "/"))):
             raise ValueError("Git returned a path outside the native worker source scope.")
         if relative.startswith(("engine/omni_core/native/", "engine/tests/")):
             continue
@@ -317,7 +317,7 @@ def freeze(receipt, receipt_sha, output):
     worker = scratch / "engine-dist" / "omni-engine"
     payload = payload_inventory(scratch / "engine", worker, staged=True)
     exe = worker / "omni-engine.exe"
-    run([pwsh, "-NoProfile", "-NonInteractive", "-File", scratch / "scripts" / "checks" / "smoke-engine.ps1",
+    run([pwsh, "-NoProfile", "-NonInteractive", "-File", scratch / "tests" / "checks" / "smoke-engine.ps1",
          "-Executable", exe, "-HealthOnly"], environment, scratch, timeout=300)
     if payload_inventory(scratch / "engine", worker, staged=True) != payload:
         raise ValueError("Native worker health evidence is invalid because the payload changed.")

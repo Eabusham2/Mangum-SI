@@ -6,7 +6,7 @@ import runpy
 
 
 def verify(resources, host, worker_arch):
-    source = runpy.run_path(str(Path(__file__).parent.parent / "build-packed-vulkan-kernels.py"))
+    source = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "build-packed-vulkan-kernels.py"))
     artifacts = source["_LINUX_ARTIFACTS"]
     if host == "windows":
         check, architecture = artifacts.verify_windows_bundle, {"x64": "amd64", "arm64": "arm64"}[worker_arch]

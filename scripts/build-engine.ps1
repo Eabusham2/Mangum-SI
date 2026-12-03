@@ -101,12 +101,12 @@ $ProbeRoot = Join-Path $WorkRoot "stdio-probe"
   --runtime-hook (Join-Path $RepoRoot "scripts\pyinstaller-worker-fault-hook.py") `
   --runtime-hook (Join-Path $RepoRoot "scripts\pyinstaller-worker-startup-hook.py") `
   --paths (Join-Path $RepoRoot "engine") `
-  (Join-Path $RepoRoot "scripts\checks\windows-stdio-probe.py")
+  (Join-Path $RepoRoot "tests\checks\windows-stdio-probe.py")
 if ($LASTEXITCODE -ne 0) {
   throw "The stdlib-only Windows stdio probe build failed with exit code $LASTEXITCODE"
 }
 Write-Host "Checking frozen Windows stdio transport (no neural runtime)."
-& (Join-Path $RepoRoot "scripts\checks\smoke-engine.ps1") `
+& (Join-Path $RepoRoot "tests\checks\smoke-engine.ps1") `
   -Executable (Join-Path $ProbeRoot "dist\omni-stdio-probe\omni-stdio-probe.exe") `
   -HealthOnly -StdioProbe
 
@@ -176,7 +176,7 @@ if ($LASTEXITCODE -ne 0) { throw "Packaged worker contains foreign Basic vision 
 & $Python (Join-Path $RepoRoot "scripts\build-basic-cpu-worker-kernel.py") --verify-only --output-directory (Join-Path $DistRoot "omni-engine\_internal\omni_core\native")
 if ($LASTEXITCODE -ne 0) { throw "Packaged worker contains foreign Basic CPU worker artifacts" }
 
-& node (Join-Path $RepoRoot "scripts\checks\verify-packaged-compliance.mjs") `
+& node (Join-Path $RepoRoot "tests\checks\verify-packaged-compliance.mjs") `
   --repo-root $RepoRoot `
   --engine-dir (Join-Path $DistRoot "omni-engine")
 if ($LASTEXITCODE -ne 0) {

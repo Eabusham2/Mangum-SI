@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,9 @@ import {
 } from "../src/main/brainWriteCoordinator";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
 import { ToolExecutor } from "../src/main/toolExecutor";
+import { FileToolService } from "../src/main/fileToolService";
 import { DEFAULT_CONFIG, type ToolPermissionRecord } from "../src/shared/types";
+import { loadFixtureInstance } from "./fixtures/loadedInstance";
 
 function deferred<T = void>(): {
   promise: Promise<T>;
@@ -28,6 +30,15 @@ function deferred<T = void>(): {
 
 async function eventLoopTurn(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+function uncommittedReceiptRequest() {
+  return vi.fn(async (method: string, params: Record<string, unknown>) => {
+    if (method !== "chat_receipt") throw new Error(`Unexpected worker method: ${method}`);
+    return { format: "omni-chat-turn-receipt-query", formatVersion: 1, brainId: params.brainId,
+      turnId: params.turnId, inputSha256: params.inputSha256, inferenceCount: 0,
+      committed: false, turnCommitted: false };
+  });
 }
 
 describe("per-brain writer coordination", () => {
@@ -215,6 +226,7 @@ describe("per-brain writer coordination", () => {
       } as unknown as EngineSupervisor
     );
 
+    await loadFixtureInstance(service, brain.id);
     const first = service.chat(brain.id, "first turn");
     await firstStarted.promise;
     const second = service.chat(brain.id, "second turn");
@@ -500,20 +512,21 @@ describe("per-brain writer coordination", () => {
     const service = new BrainService(
       repository,
       {
-        request: vi.fn(async () => ({})),
+        request: uncommittedReceiptRequest(),
         requestStream: vi.fn(async () => {
           throw new Error("sentinel neural failure");
         })
       } as unknown as EngineSupervisor
     );
 
+    await loadFixtureInstance(service, brain.id);
     await expect(service.chat(brain.id, "do not hide this error")).rejects.toThrow(
       "sentinel neural failure"
     );
     expect((await repository.get(brain.id)).messages).toEqual([]);
   });
 
-  it("preserves a cold-load failure and gives a brain-sized timeout", async () => {
+  it("preserves an explicit cold-Load failure and gives a brain-sized timeout", async () => {
     const root = await mkdtemp(join(tmpdir(), "omni-brain-writer-load-error-"));
     temporaryRoots.push(root);
     const repository = new BrainRepository(join(root, "brains"));
@@ -525,31 +538,21 @@ describe("per-brain writer coordination", () => {
     const requestStream = vi.fn();
     const service = new BrainService(
       repository,
-      { request, requestStream } as unknown as EngineSupervisor
+      { request, requestStream, instanceStatus: vi.fn(async () => ({ brainId: brain.id,
+        learnedRuntimeResident: false, minimumContextTokens: 0, reconnect: [] })) } as unknown as EngineSupervisor
     );
 
-    await expect(service.chat(brain.id, "load before chat")).rejects.toThrow(
-      "sentinel cold-load failure"
-    );
+    await expect(service.loadInstance(brain.id)).resolves.toMatchObject({ phase: "error",
+      error: { code: "LOAD_FAILED", message: "sentinel cold-load failure" } });
+    await expect(service.chat(brain.id, "load before chat")).rejects.toThrow(/Load this instance/);
     expect(request).toHaveBeenCalledWith(
       "load",
-      expect.any(Object),
-      300_000,
-      undefined,
-      "foreground",
       expect.objectContaining({
         brainId: brain.id,
-        label: "Chat response",
-        owner: "chat",
-        requestId: expect.any(String),
-        turnId: expect.any(String),
-        onTransition: expect.any(Function)
-      })
+        storagePath: repository.brainDirectory(brain.id)
+      }),
+      300_000
     );
-    const requestContext = request.mock.calls[0]?.[5] as
-      | { requestId?: string; turnId?: string }
-      | undefined;
-    expect(requestContext?.requestId).toBe(requestContext?.turnId);
     expect(requestStream).not.toHaveBeenCalled();
     expect((await repository.get(brain.id)).messages).toEqual([]);
   });
@@ -563,11 +566,12 @@ describe("per-brain writer coordination", () => {
     const service = new BrainService(
       repository,
       {
-        request: vi.fn(async () => ({})),
+        request: uncommittedReceiptRequest(),
         requestStream: vi.fn(async () => ({ text: "" }))
       } as unknown as EngineSupervisor
     );
 
+    await loadFixtureInstance(service, brain.id);
     await expect(service.chat(brain.id, "return something")).rejects.toThrow(
       "OmniCortex returned an empty neural response."
     );
@@ -575,7 +579,7 @@ describe("per-brain writer coordination", () => {
   });
 
   it("shares the repository queue with ToolExecutor audit commits", async () => {
-    const root = await mkdtemp(join(tmpdir(), "omni-brain-writer-tool-"));
+    const root = await realpath(await mkdtemp(join(tmpdir(), "omni-brain-writer-tool-")));
     temporaryRoots.push(root);
     const repository = new BrainRepository(join(root, "brains"));
     await repository.initialize();
@@ -608,11 +612,16 @@ describe("per-brain writer coordination", () => {
         updatedAt: new Date().toISOString()
       }
     ];
-    const service = {
-      repository,
-      listToolPermissions: vi.fn(async () => permissions)
-    } as unknown as BrainService;
+    const service = new BrainService(repository, { request: vi.fn(async () => ({})) } as unknown as EngineSupervisor);
+    vi.spyOn(service, "listToolPermissions").mockResolvedValue(permissions);
     const executor = new ToolExecutor(service, {} as RuntimeJobManager);
+    const files = new FileToolService({ root: async () => repository.brainDirectory(brain.id),
+      readTask: async () => { throw new Error("No task attachment is part of this file fixture."); },
+      attachmentPermission: async () => { throw new Error("No task attachment permission was requested."); },
+      assertTaskSource: async () => { throw new Error("No task attachment source was requested."); },
+      checkResources: async () => undefined, reserveWrite: async () => undefined });
+    executor.setFileToolService(files);
+    const audited = vi.spyOn(executor as unknown as { audit(...args: unknown[]): Promise<void> }, "audit");
     const publicGet = vi.spyOn(repository, "get");
     const execution = executor.execute({
       brainId: brain.id,
@@ -625,7 +634,10 @@ describe("per-brain writer coordination", () => {
 
     releaseWriter.resolve();
     const [, result] = await Promise.all([writer, execution]);
-    expect(result.state).toBe("complete");
+    expect(result.state, result.error).toBe("complete");
+    expect(result.output).toMatchObject({ content: "visible result" });
+    await audited.mock.results[0]!.value;
+    await files.close();
     const saved = await originalGet(brain.id);
     expect((await repository.conversationPage(brain.id)).entries.flatMap(
       (entry) => entry.message ? [entry.message.content] : []

@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "mobile" / "android" / "ci"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fake_gateway import Handler, TOKEN
 
 

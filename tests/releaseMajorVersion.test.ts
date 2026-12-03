@@ -10,7 +10,7 @@ it("admits stable v2 without weakening exact version or immutable tag gates", as
   for (const invalid of ["0.9.0", "2.0.0-beta", "02.0.0", "2.01.0", "2.0", "2.100.0", "210001.0.0"]) {
     expect(() => stableReleaseVersion(invalid)).toThrow();
   }
-  const source = readFileSync(resolve("scripts/checks/verify-release.mjs"), "utf8");
+  const source = readFileSync(resolve("tests/checks/verify-release.mjs"), "utf8");
   expect(source).toContain("stableReleaseVersion(packageDocument.version)");
   expect(source).toContain("packageLock.version === packageDocument.version");
   expect(source).toContain("requestedTag === expectedTag");

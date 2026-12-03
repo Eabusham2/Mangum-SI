@@ -100,7 +100,8 @@ describe("checkpoint-bound original agent operation", () => {
     } finally { allowChildReturn(); }
     const result = await run;
     expect(f.preflight.mock.calls.filter(([brainId]) => brainId === "brain")).toEqual([
-      ["brain"], ["brain", { selectActiveRuntime: false }], ["brain", { selectActiveRuntime: false }]
+      ["brain", { onMiniProjectionRamSelected: undefined }],
+      ["brain", { selectActiveRuntime: false }], ["brain", { selectActiveRuntime: false }]
     ]);
     const event = result.actionEvents?.[0];
     expect(event?.execution?.state, event?.execution?.error).toBe("complete");

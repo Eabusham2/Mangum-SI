@@ -91,7 +91,7 @@ jobs:
 
       - name: Run same-brain gateway emulator smoke
         run: |
-          python3 mobile/android/ci/fake_gateway.py 41837 > "$RUNNER_TEMP/omni-fake-gateway.log" 2>&1 &
+          python3 tests/mobile/android/ci/fake_gateway.py 41837 > "$RUNNER_TEMP/omni-fake-gateway.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/omni-fake-gateway.pid"
           for attempt in {1..30}; do
             if curl --silent --output /dev/null http://127.0.0.1:41837/v1/health; then break; fi

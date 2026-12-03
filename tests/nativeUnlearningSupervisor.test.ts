@@ -26,7 +26,8 @@ describe("loaded private native programming scheduling", () => {
     const work = f.host.requestLoadedWeightProgramming(method, params, f.controller.signal, f.context);
     expect(f.state.rawRequest).not.toHaveBeenCalled(); f.release();
     await expect(work).resolves.toEqual({ receipt: "synthetic-only" });
-    expect(f.state.rawRequest).toHaveBeenCalledWith(method, params, 0, expect.anything(), false, undefined, undefined, undefined);
+    expect(f.state.rawRequest).toHaveBeenCalledWith(method, params, 0, f.controller.signal, false,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined);
     expect(f.state.prepareTrustedBackendParameters).not.toHaveBeenCalled(); expect(f.state.start).not.toHaveBeenCalled();
     expect(f.state.request).not.toHaveBeenCalled(); expect(f.guard).toHaveBeenCalledTimes(2);
   });
@@ -57,7 +58,7 @@ describe("loaded private native programming scheduling", () => {
     const host = Object.create(EngineSupervisor.prototype) as EngineSupervisor, state = host as unknown as Record<string, unknown>;
     const sent: Array<{ id: string; method: string }> = [], pending = new Map<string, { cleanup(): void; reject(error: Error): void }>();
     const terminate = vi.fn(async () => undefined), cooperative = vi.fn(() => true);
-    Object.assign(state, { pending, emit: vi.fn(), terminateChild: terminate, signalCooperativeCancellation: cooperative,
+    Object.assign(state, { options: {}, pending, emit: vi.fn(), terminateChild: terminate, signalCooperativeCancellation: cooperative,
       child: { killed: false, exitCode: null, stdin: { writable: true,
         write: (line: string, done: () => void) => { sent.push(JSON.parse(line)); done(); return true; } } } });
     const control = new AbortController();

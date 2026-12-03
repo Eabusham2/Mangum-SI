@@ -213,11 +213,11 @@ class WindowsArm64SourceCandidateTests(unittest.TestCase):
             root = Path(directory).resolve()
             checkout, _, _ = package_fixture(root)
             old = "scripts/probe.py"
-            new = "scripts/checks/probe.py"
+            new = "tests/checks/probe.py"
             body = b"# fixture check\n"
             expected = put(checkout, old, body)
             subprocess.run(["git", "-C", str(checkout), "add", "--", old], check=True, timeout=10)
-            (checkout / new).parent.mkdir()
+            (checkout / new).parent.mkdir(parents=True)
             (checkout / old).rename(checkout / new)
             copied = root / "copied"
             snapshot = inventory(checkout, os.environ, copied)

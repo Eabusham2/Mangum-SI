@@ -23,8 +23,74 @@ function digest(value: Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
+function sourceChecker(source: ts.SourceFile): ts.TypeChecker {
+  const options: ts.CompilerOptions = { noResolve: true, noLib: true };
+  const host = ts.createCompilerHost(options);
+  host.getSourceFile = file => file === source.fileName ? source : undefined;
+  host.fileExists = file => file === source.fileName;
+  host.readFile = file => file === source.fileName ? source.text : undefined;
+  return ts.createProgram([source.fileName], options, host).getTypeChecker();
+}
+
+function adaptedFilename(node: ts.Node, adapters: Set<string>, fileUrls: Set<string>,
+  checker: ts.TypeChecker, seen = new Set<ts.Symbol>()): boolean {
+  const imported = (name: ts.Identifier, allowed: Set<string>) =>
+    checker.getSymbolAtLocation(name)?.declarations?.some(declaration =>
+      ts.isImportSpecifier(declaration) && allowed.has(declaration.name.text)) === true;
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && imported(node.expression, adapters)) return true;
+  if (ts.isIdentifier(node)) {
+    const symbol = checker.getSymbolAtLocation(node), declaration = symbol?.declarations?.[0];
+    return !!symbol && !seen.has(symbol) && symbol.declarations?.length === 1 && !!declaration &&
+      ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent) &&
+      !!(declaration.parent.flags & ts.NodeFlags.Const) && !!declaration.initializer &&
+      adaptedFilename(declaration.initializer, adapters, fileUrls, checker, new Set([...seen, symbol]));
+  }
+  if (!ts.isConditionalExpression(node) || !ts.isCallExpression(node.condition) ||
+      !ts.isPropertyAccessExpression(node.condition.expression) || node.condition.expression.name.text !== "startsWith" ||
+      node.condition.arguments.length !== 1 || !ts.isStringLiteral(node.condition.arguments[0]!) ||
+      node.condition.arguments[0]!.text !== "file:") return false;
+  const value = node.condition.expression.expression;
+  if (!ts.isIdentifier(value) || !adaptedFilename(value, adapters, fileUrls, checker, seen)) return false;
+  const symbol = checker.getSymbolAtLocation(value);
+  const exactTemplate = (part: ts.Expression, suffix: string): ts.Expression | undefined =>
+    ts.isTemplateExpression(part) && part.head.text === "" && part.templateSpans.length === 1 &&
+    part.templateSpans[0]!.literal.text === suffix ? part.templateSpans[0]!.expression : undefined;
+  const windows = exactTemplate(node.whenTrue, "&mode=rw"), posix = exactTemplate(node.whenFalse, "?mode=rw");
+  if (!windows || !ts.isIdentifier(windows) || checker.getSymbolAtLocation(windows) !== symbol ||
+      !posix || !ts.isPropertyAccessExpression(posix) || posix.name.text !== "href" ||
+      !ts.isCallExpression(posix.expression) || !ts.isIdentifier(posix.expression.expression) ||
+      !imported(posix.expression.expression, fileUrls) || posix.expression.arguments.length !== 1) return false;
+  const argument = posix.expression.arguments[0]!;
+  return ts.isIdentifier(argument) && checker.getSymbolAtLocation(argument) === symbol;
+}
+
 describe("mutable file isolation", () => {
   const roots: string[] = [];
+
+  it("does not mistake reassigned, shadowed or arbitrarily decorated names for adapted SQLite filenames", () => {
+    const cases: Array<[string, boolean[]]> = [
+      ["const filename = sqliteFilename(path); new DatabaseSync(filename);", [true]],
+      ["function open() { const filename = sqliteFilename(path); const alias = filename; new DatabaseSync(alias); }", [true]],
+      ["let filename = sqliteFilename(path); filename = unadaptedPath; new DatabaseSync(filename);", [false]],
+      ["function other() { const filename = sqliteFilename(path); } function open(filename) { new DatabaseSync(filename); }", [false]],
+      ["const filename = sqliteFilename(path); function open(filename) { new DatabaseSync(filename); }", [false]],
+      ["const filename = sqliteFilename(path); { const { filename } = untrusted; new DatabaseSync(filename); }", [false]],
+      ["const filename = sqliteFilename(path); for (const filename of untrusted) { new DatabaseSync(filename); }", [false]],
+      ["function open(sqliteFilename) { const filename = sqliteFilename(path); new DatabaseSync(filename); }", [false]],
+      ['const filename = sqliteFilename(path); new DatabaseSync(filename + "?cache=shared");', [false]]
+    ];
+    for (const [text, expected] of cases) {
+      const source = ts.createSourceFile("fixture.ts", 'import { sqliteFilename } from "./sqliteFilename";\n' + text, ts.ScriptTarget.Latest, true);
+      const checker = sourceChecker(source);
+      const results: boolean[] = [];
+      const visit = (node: ts.Node) => {
+        if (ts.isNewExpression(node)) results.push(adaptedFilename(node.arguments![0]!, new Set(["sqliteFilename"]), new Set(["pathToFileURL"]), checker));
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      expect(results, text).toEqual(expected);
+    }
+  });
 
   afterEach(async () => {
     vi.resetAllMocks();
@@ -249,7 +315,7 @@ describe("mutable file isolation", () => {
         if (entry.isDirectory()) { await visitDirectory(path); continue; }
         if (!entry.name.endsWith(".ts")) continue;
         const source = ts.createSourceFile(path, await readFile(path, "utf8"), ts.ScriptTarget.Latest, true);
-        const adapters = new Set<string>(), backupAdapters = new Set<string>(), nativeConstructors = new Set(["DatabaseSync"]), nativeBackups = new Set<string>(), nativeNamespaces = new Set<string>();
+        const adapters = new Set<string>(), backupAdapters = new Set<string>(), fileUrls = new Set<string>(), nativeConstructors = new Set(["DatabaseSync"]), nativeBackups = new Set<string>(), nativeNamespaces = new Set<string>();
         const aliases = new Map<string, ts.Expression>();
         for (const statement of source.statements) if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
           const bindings = statement.importClause?.namedBindings;
@@ -259,6 +325,7 @@ describe("mutable file isolation", () => {
             const imported = item.propertyName?.text ?? item.name.text;
             if (statement.moduleSpecifier.text === "./sqliteFilename" && imported === "sqliteFilename") adapters.add(item.name.text);
             if (statement.moduleSpecifier.text === "./sqliteFilename" && imported === "sqliteBackupFilename") backupAdapters.add(item.name.text);
+            if (statement.moduleSpecifier.text === "node:url" && imported === "pathToFileURL") fileUrls.add(item.name.text);
             if (statement.moduleSpecifier.text === "node:sqlite" && imported === "DatabaseSync") nativeConstructors.add(item.name.text);
             if (statement.moduleSpecifier.text === "node:sqlite" && imported === "backup") nativeBackups.add(item.name.text);
           }
@@ -268,6 +335,7 @@ describe("mutable file isolation", () => {
           ts.forEachChild(node, collectAliases);
         }
         collectAliases(source);
+        const checker = sourceChecker(source);
         function usesAdapter(node: ts.Node, seen = new Set<string>()): boolean {
           if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && adapters.has(node.expression.text)) return true;
           if (ts.isIdentifier(node) && aliases.has(node.text) && !seen.has(node.text)) {
@@ -290,8 +358,9 @@ describe("mutable file isolation", () => {
               vacuums++; argument = sql; kind = "VACUUM destination";
             }
           }
-          const routed = argument && (kind === "VACUUM destination" ? usesAdapter(argument) : ts.isCallExpression(argument) &&
-            ts.isIdentifier(argument.expression) && (kind === "backup destination" ? backupAdapters : adapters).has(argument.expression.text));
+          const routed = argument && (kind === "VACUUM destination" ? usesAdapter(argument) :
+            kind === "constructor" ? adaptedFilename(argument, adapters, fileUrls, checker) : ts.isCallExpression(argument) &&
+            ts.isIdentifier(argument.expression) && backupAdapters.has(argument.expression.text));
           if (kind && !routed) unchecked.push(`${entry.name}:${source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1} ${kind}`);
           ts.forEachChild(node, inspect);
         }

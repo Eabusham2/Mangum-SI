@@ -385,7 +385,7 @@ def main():
     ])}
     install(python, runtime_lock, [wheel.parent, wheelhouse], probe_environment, output)
     run([python, "-I", "-c", FEATURE_PROBE], probe_environment, output, timeout=180)
-    run([python, "-I", ROOT / "scripts" / "checks" / "run-windows-live-audio-tests.py"], probe_environment, output, timeout=60)
+    run([python, "-I", ROOT / "tests" / "checks" / "run-windows-live-audio-tests.py"], probe_environment, output, timeout=60)
     run([python, "-I", "-m", "PyInstaller", "--version"], probe_environment, output, timeout=60)
 
     receipt = {

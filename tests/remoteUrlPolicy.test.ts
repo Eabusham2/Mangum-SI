@@ -141,8 +141,7 @@ describe("remote and loopback web-learning URL policy", () => {
       "utf8"
     );
     expect(app).toContain("if (!webLearningUrlAllowed(url)) return;");
-    expect(app).toContain("const crawlUrlAllowed = webLearningUrlAllowed(crawlUrl);");
-    expect(app).toContain("HTTP is accepted only for verified loopback hosts.");
+    expect(app).toContain("disabled={!webLearningUrlAllowed(webDraft)}");
     expect(app).not.toContain('disabled={!/^https:\\/\\//i.test(webDraft.trim())}');
   });
 });

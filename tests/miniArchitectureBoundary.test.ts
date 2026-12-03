@@ -101,7 +101,7 @@ it("builds a larger resident Mini selection on Extended and rechecks the same bo
   await expect(planner.planPendingMiniBuild({ ...config, extendedWorkingMemory: false }, 0)).rejects.toThrow(/exact.*geometry|policy/i);
 });
 
-it("prices a fresh disk-backed Extended Mini without granting training spill or changing its retry shape", async () => {
+it("jointly admits Extended Mini context and its exact training spill without changing the retry shape", async () => {
   let measuredGiB = 16;
   const planner = new ResourcePlanner("/unused-mini-primary-build", {
     readResources: async () => ({ totalMemoryBytes: measuredGiB * GIB, availableMemoryBytes: (measuredGiB - 2) * GIB,
@@ -117,17 +117,29 @@ it("prices a fresh disk-backed Extended Mini without granting training spill or 
   const resident = await planner.plan(request, planningOptions);
   const proposed = await planner.plan({ ...request, deviceResources }, planningOptions);
   expect(proposed, proposed.blockers.join(" ")).toMatchObject({
-    allowed: true, mode: "extended", offload: { required: true, modelSpillBytes: 0, pagedMemoryItems: 0 },
+    allowed: true, mode: "extended", offload: { modelSpillBytes: 0, pagedMemoryItems: 0 },
     context: { evidence: { acceleratorAvailable: false } }, buildHeadroom: { allowed: true },
   });
-  expect(proposed.context.selectedTokens).toBeGreaterThan(resident.context.selectedTokens);
+  expect(proposed.context.selectedTokens).toBeGreaterThanOrEqual(proposed.context.floorTokens);
+  expect(proposed.context.selectedTokens).toBeLessThan(resident.context.selectedTokens);
   expect(proposed.nativeArchitecture).toMatchObject({ formatVersion: 8, shape: {
     workingMemoryItems: proposed.selectedItems, maxSequenceLength: proposed.context.selectedTokens,
   } });
-  const coldBytes = proposed.context.evidence.contextOffloadBudgetBytes!;
-  expect(coldBytes).toBeGreaterThan(0);
-  expect(proposed.diskSpace.maximumWorkingMemorySpillBytes).toBe(coldBytes);
-  expect(proposed.diskSpace.checkpointBytes).toBeGreaterThan(coldBytes);
+  const coldBytes = proposed.context.evidence.contextOffloadBudgetBytes!, training = planner.requireMiniTrainingSpillPlan(proposed)!;
+  expect(training).toBeDefined();
+  const native = proposed.nativeArchitecture!;
+  if (native.formatVersion !== 8) throw new Error("Expected the exact solo Mini birth.");
+  const shape = native.shape;
+  const graphBytes = proposed.context.selectedTokens * (48 * shape.dModel + 4 * (32 * shape.dModel + 8 * shape.feedForward +
+    2 * shape.vocabSize + 8 * Math.min(256, shape.workspaceLatents) * shape.dModel));
+  expect(training.activationStorageBytes).toBe(Math.ceil((16 * native.sizing.trainingMasterBytes + 2 * graphBytes) / 65536) * 65536);
+  expect(training.maximumOperatorRamBytes + training.workingRamBytes).toBeLessThan(proposed.resources.systemRamBudgetBytes);
+  const spillBytes = coldBytes + training.modelStorageBytes + training.privateStorageBytes + training.activationStorageBytes;
+  expect(proposed.diskSpace.maximumWorkingMemorySpillBytes).toBe(spillBytes);
+  for (const pool of proposed.buildHeadroom!.pools) {
+    expect(pool.requiredCapacityBytes).toBe(Math.ceil(pool.estimatedBytes * 11 / 10));
+    expect(pool.requiredCapacityBytes).toBeLessThanOrEqual(pool.selectedCapacityBytes);
+  }
   const config = { ...DEFAULT_CONFIG, ...request, deviceResources, workingMemoryMode: "extended" as const,
     extendedWorkingMemory: true, nativeArchitecture: proposed.nativeArchitecture,
     workingMemorySlots: proposed.selectedItems, contextWindowTokens: proposed.context.selectedTokens,
@@ -136,19 +148,52 @@ it("prices a fresh disk-backed Extended Mini without granting training spill or 
   const retry = await planner.planPendingMiniBuild(config, 0);
   expect(retry, retry.blockers.join(" ")).toMatchObject({ allowed: true, nativeArchitecture: proposed.nativeArchitecture,
     selectedItems: proposed.selectedItems, context: { selectedTokens: proposed.context.selectedTokens,
-      evidence: { contextOffloadBudgetBytes: coldBytes } }, diskSpace: { maximumWorkingMemorySpillBytes: coldBytes } });
+      evidence: { contextOffloadBudgetBytes: coldBytes } }, diskSpace: { maximumWorkingMemorySpillBytes: spillBytes } });
   await expect(planner.planPendingMiniBuild({ ...config, deviceResources: { ...deviceResources, allowStorageSpill: false } }, 0))
-    .rejects.toThrow(/primary|spill/i);
+    .rejects.toThrow(/primary|spill|storage/i);
   measuredGiB = 20;
   await expect(planner.planPendingMiniBuild(config, 0)).resolves.toMatchObject({
     allowed: true, nativeArchitecture: proposed.nativeArchitecture, context: { selectedTokens: proposed.context.selectedTokens,
-      evidence: { contextOffloadBudgetBytes: coldBytes } }, diskSpace: { maximumWorkingMemorySpillBytes: coldBytes },
+      evidence: { contextOffloadBudgetBytes: coldBytes } },
   });
   measuredGiB = 12;
   const tighter = await planner.planPendingMiniBuild(config, 0);
   expect(tighter.allowed).toBe(false);
   expect(tighter.nativeArchitecture).toEqual(proposed.nativeArchitecture);
-  expect(tighter.blockers.join(" ")).toMatch(/more local cold-page storage|original.*without resizing/i);
+  expect(tighter.blockers.join(" ")).toMatch(/RAM|original.*without resizing/i);
+});
+
+it.each(["auto", "extended"] as const)("seals a jointly feasible %s context for every Mini BPW without a feedback oscillation", async mode => {
+  const planner = miniPlanner();
+  for (const miniBpw of ["0.10", "0.30", "0.55"] as const) {
+    const plan = await planner.plan({ architectureChoice: "mini", mode, miniBpw,
+      systemRamMode: "manual", systemRamSharePercent: 30,
+      deviceResources: { version: 1, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false } });
+    expect(plan.allowed, plan.blockers.join(" ")).toBe(true);
+    expect(plan.context.selectedTokens).toBeGreaterThanOrEqual(plan.context.floorTokens);
+    expect(plan.nativeArchitecture?.shape).toMatchObject({ dModel: 192, layers: 6,
+      workingMemoryItems: plan.selectedItems, maxSequenceLength: plan.context.selectedTokens });
+    expect(plan.buildHeadroom?.pools.every(pool => pool.fits && pool.requiredCapacityBytes <= pool.selectedCapacityBytes)).toBe(true);
+  }
+});
+
+it("rejects an explicit Mini context whose full QAT operator cannot fit instead of sealing a smaller request", async () => {
+  const plan = await miniPlanner().plan({ architectureChoice: "mini", mode: "manual", requestedItems: "524288",
+    requestedContextTokens: "8192", systemRamMode: "manual", systemRamSharePercent: 30,
+    deviceResources: { version: 1, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false } });
+  expect(plan.allowed).toBe(false);
+  expect(plan.nativeArchitecture?.shape).toMatchObject({ dModel: 192, layers: 6, workingMemoryItems: 524288, maxSequenceLength: 8192 });
+  expect(plan.blockers.join(" ")).toMatch(/RAM|live neural tile/i);
+});
+
+it("keeps an explicit Manual context while admitting its resource-derived learned workspace", async () => {
+  const plan = await miniPlanner().plan({ architectureChoice: "mini", mode: "manual", requestedContextTokens: "2048",
+    systemRamMode: "manual", systemRamSharePercent: 30,
+    deviceResources: { version: 1, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false } });
+  expect(plan.allowed, plan.blockers.join(" ")).toBe(true);
+  expect(plan.context.selectedTokens).toBe(2048);
+  expect(plan.nativeArchitecture?.shape).toMatchObject({ dModel: 192, layers: 6,
+    workingMemoryItems: plan.selectedItems, maxSequenceLength: 2048 });
 });
 
 it("makes new Workstation Mini plans fit the pooled 0.30 BPW weight target without changing existing layouts", async () => {

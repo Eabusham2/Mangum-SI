@@ -4,10 +4,10 @@ import { createReadStream, existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { freemem, tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { miniCudaDesktopStage } from "../mini-cuda-desktop-target.cjs";
-import { releaseArtifactName } from "../release-artifact-names.mjs";
+import { miniCudaDesktopStage } from "../../scripts/mini-cuda-desktop-target.cjs";
+import { releaseArtifactName } from "../../scripts/release-artifact-names.mjs";
 import { verifyDesktopCompliance } from "./verify-packaged-compliance.mjs";
-import { verifyPosixPortableRuntimeReceipt } from "../portable-runtime-receipt.mjs";
+import { verifyPosixPortableRuntimeReceipt } from "../../scripts/portable-runtime-receipt.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));
@@ -81,7 +81,7 @@ function run(command, args, options = {}) {
 
 async function verifyMiniCudaSidecar(worker) {
   if (platform === "linux" && process.env.GITHUB_ACTIONS === "true") {
-    await run(process.env.OMNI_BUILD_PYTHON || "python3", [resolve("scripts/checks/verify-mini-vulkan-package.py"),
+    await run(process.env.OMNI_BUILD_PYTHON || "python3", [resolve("tests/checks/verify-mini-vulkan-package.py"),
       "--resources", dirname(dirname(worker)), "--platform", "linux", "--worker-arch", arch]);
   }
   if (!miniCudaStage) return undefined;
@@ -157,7 +157,7 @@ if (sourceCommit !== actualSourceCommit) {
 }
 if (!["mac", "linux"].includes(platform) || !["x64", "arm64"].includes(arch)) {
   throw new Error(
-    "Usage: node scripts/checks/smoke-posix-package.mjs --platform <mac|linux> --arch <x64|arm64> [--desktop-shell]"
+    "Usage: node tests/checks/smoke-posix-package.mjs --platform <mac|linux> --arch <x64|arm64> [--desktop-shell]"
   );
 }
 
@@ -467,7 +467,7 @@ if (
 const workerSmoke = await run(
   process.execPath,
   [
-    resolve("scripts/checks/smoke-engine.mjs"),
+    resolve("tests/checks/smoke-engine.mjs"),
     "--executable",
     worker,
     "--brain-root",

@@ -29,6 +29,21 @@ const foundation: InitialFoundationPlan = {
   origin: "ground-up",
 };
 
+// Recovery fixtures exercise stage ordering, not the separate manual/action learning engines.
+const documentationCompletion = async () => ({
+  format: "omni-documentation-curriculum-receipt" as const, version: 1 as const,
+  packId: "inert-recovery-manual", packVersion: 1, packSha256: "d".repeat(64), complete: true as const, records: []
+});
+const capabilityCompletion = async () => ({
+  candidateAccepted: false, recordsVisited: 0, parameterSteps: 0, protectedOwners: [], sha256: "c".repeat(64)
+});
+function initialLessonBoundaries(service: BrainService) {
+  return {
+    documentation: vi.spyOn(service, "teachInitialDocumentation").mockImplementation(documentationCompletion),
+    capabilities: vi.spyOn(service, "teachInitialCapabilities").mockImplementation(capabilityCompletion)
+  };
+}
+
 function fixtureManifest(brainId: string): DatasetManifest {
   const now = new Date().toISOString();
   return {
@@ -257,6 +272,8 @@ describe("paused initial-learning visibility and recovery", () => {
     let ingestionAttempts = 0;
     const service = {
       repository,
+      teachInitialDocumentation: vi.fn(documentationCompletion),
+      teachInitialCapabilities: vi.fn(capabilityCompletion),
       preflightStart: vi.fn(async () => undefined),
       create: vi.fn(async (
         request: CreateBrainRequest,
@@ -419,6 +436,7 @@ describe("paused initial-learning visibility and recovery", () => {
     });
     const engine = Object.assign(eventBus, { request }) as unknown as EngineSupervisor;
     const service = new BrainService(split.repository, engine);
+    const lessons = initialLessonBoundaries(service);
     const preview = vi.spyOn(service, "previewDataset");
     expect(await service.datasets.cursor(split.brainId, split.manifestId)).toMatchObject({
       state: "paused",
@@ -449,6 +467,8 @@ describe("paused initial-learning visibility and recovery", () => {
     );
 
     expect(recoveryErrors).toEqual([]);
+    expect(lessons.documentation).toHaveBeenCalledExactlyOnceWith(split.brainId);
+    expect(lessons.capabilities).toHaveBeenCalledExactlyOnceWith(split.brainId);
     expect(preview).not.toHaveBeenCalled();
     expect(request).toHaveBeenCalledTimes(1);
     expect(request.mock.calls[0]?.[1]).toMatchObject({
@@ -511,6 +531,7 @@ describe("paused initial-learning visibility and recovery", () => {
     });
     const engine = Object.assign(eventBus, { request }) as unknown as EngineSupervisor;
     const service = new BrainService(split.repository, engine);
+    const lessons = initialLessonBoundaries(service);
     const preview = vi.spyOn(service, "previewDataset");
     const jobs = new RuntimeJobManager(service, engine);
     const events: RuntimeJobEvent[] = [];
@@ -534,6 +555,8 @@ describe("paused initial-learning visibility and recovery", () => {
     );
 
     expect(recoveryErrors).toHaveLength(1);
+    expect(lessons.documentation).not.toHaveBeenCalled();
+    expect(lessons.capabilities).not.toHaveBeenCalled();
     expect(recoveryErrors[0]?.brainId).toBe(split.brainId);
     expect(String(recoveryErrors[0]?.error)).toMatch(/non-finite batch training loss/i);
     expect(preview).not.toHaveBeenCalled();

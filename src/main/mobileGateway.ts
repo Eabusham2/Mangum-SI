@@ -202,6 +202,13 @@ function mobileInspectionRevision(value: MobileResumeInspection): string {
   return createHash("sha256").update(JSON.stringify([mobileResumeRevision(value.attachment), value.reconnectRequirements ?? []])).digest("hex");
 }
 
+function mobileResumeLifecycleRevision(state: InstanceLifecycleState | undefined): string {
+  // Status reads advance their presentation revision/time even without an
+  // authority change. Bind only the actual saved-turn/queue operands.
+  return createHash("sha256").update(JSON.stringify([state?.brainId, state?.phase, state?.learnedRuntimeResident,
+    state?.resume, state?.resumeCompatibility, state?.inheritedExecutions, state?.reconnect])).digest("hex");
+}
+
 function mobileResumeRevision(attachment: InstanceResumeAttachment): string {
   const { brainId, inheritedExecutionId, frontier, companionResuspensionSha256, publishedText, input } = attachment;
   return createHash("sha256").update(JSON.stringify([brainId, inheritedExecutionId, companionResuspensionSha256,
@@ -1183,8 +1190,10 @@ export class MobileGateway {
     }
   }
 
-  private async inspectMobileResume(brainId: string, reviewedConnection?: MobileSavedConnectionTarget): Promise<MobileResumeInspection | undefined> {
+  private async inspectMobileResume(brainId: string, reviewedConnection?: MobileSavedConnectionTarget,
+    includeFileReview = true): Promise<MobileResumeInspection | undefined> {
     const state = await this.service.instanceStatus?.(brainId);
+    const lifecycleRevision = includeFileReview ? undefined : mobileResumeLifecycleRevision(state);
     const queue = state?.inheritedExecutions;
     if (state && state.brainId !== brainId) throw new HttpError(409, "The saved reply changed. Review it in Studio.");
     if (queue) {
@@ -1216,6 +1225,14 @@ export class MobileGateway {
         }
         const connection = await this.inspectSavedResumeConnection(brainId, attached, state.reconnect, reviewedConnection);
         if (connection) return connection;
+        if (!includeFileReview) {
+          // Presentation and saved-connection inspection both await host work.
+          // Do not use their earlier queue snapshot to authorize publication.
+          const latest = await this.service.instanceStatus?.(brainId);
+          if (mobileResumeLifecycleRevision(latest) !== lifecycleRevision)
+            throw new HttpError(409, "The saved reply queue changed during exact presentation review.");
+          return { attachment: attached, reconnectRequirements: latest?.reconnect };
+        }
         const review = await this.inheritedResumeFiles.prepare({ brainId, executionId: entry.id }).catch(() => {
           throw new HttpError(409, "Review the current inherited reply and retained files in Studio.");
         });
@@ -1371,7 +1388,17 @@ export class MobileGateway {
     this.pairedResumeReviews.delete(device.id);
     if (kind === "file") {
       const exact = current.fileReview!;
-      const receipt = await this.inheritedResumeFiles!.approve({ brainId, reviewId: exact.reviewId, reviewSha256: exact.reviewSha256 }, assertCurrent);
+      const turnRevision = mobileInspectionRevision(current);
+      const verifyCurrent = async () => {
+        // Revalidate the exact queue head and turn after the host's awaited
+        // file verification, without preparing/re-reading those files again.
+        const latest = await this.inspectMobileResume(brainId, undefined, false);
+        assertCurrent();
+        if (!latest || latest.reconnectReview || mobileInspectionRevision(latest) !== turnRevision)
+          throw new HttpError(409, "The saved reply changed during retained-file verification. Review it again.");
+      };
+      const receipt = await this.inheritedResumeFiles!.approve({ brainId, reviewId: exact.reviewId,
+        reviewSha256: exact.reviewSha256 }, assertCurrent, verifyCurrent);
       if (receipt.brainId !== brainId || receipt.executionId !== exact.executionId || receipt.rootTurnId !== exact.rootTurnId ||
           receipt.reviewSha256 !== exact.reviewSha256) throw new HttpError(409, "The retained-file adoption receipt differs from the reviewed manifest.");
     } else this.reviewedResumeTurns.set(device.id, review.revision);

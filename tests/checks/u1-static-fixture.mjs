@@ -11,7 +11,7 @@ const entryPath = "/tests/e2e/whole-app-state-composition-fixture.html";
 const inputPaths = ["tests/e2e/whole-app-state-composition-fixture.html", "tests/e2e/whole-app-state-composition-fixture.tsx",
   "tests/e2e/whole-app-audit-contract.ts", "tests/e2e/whole-app-audit-scope.json", "tests/e2e/whole-app-audit-resources.mjs", "tests/e2e/whole-app-audit-resources.d.mts",
   "tests/e2e/appearance-audit-observation.mjs", "tests/e2e/appearance-audit-observation.d.mts",
-  "tests/e2e/whole-app-audit-matrix.spec.ts", "tests/e2e/control-paint-evidence.ts", "tests/e2e/responsive-main.cjs", "package.json", "package-lock.json", "scripts/checks/u1-static-fixture.mjs"];
+  "tests/e2e/whole-app-audit-matrix.spec.ts", "tests/e2e/control-paint-evidence.ts", "tests/e2e/responsive-main.cjs", "package.json", "package-lock.json", "tests/checks/u1-static-fixture.mjs"];
 const sourceScopes = ["src/renderer", "src/shared", ...inputPaths];
 const boundaries = { ipc: false, models: 0, weights: 0, create: 0, load: 0, training: 0, tools: 0, providers: 0, devices: 0, externalEffects: 0 };
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");

@@ -9,6 +9,7 @@ import { createPresetConfig, type ActionEvent, type ActionReplyAnchor, type Brai
 import type { PonderSelfReport, PonderSelfReportDelta } from "../../src/shared/ponderSelfReport";
 import type { WholeAppCompositionControl } from "./whole-app-audit-contract";
 import type { PluginEvent, PluginsApi } from "../../src/shared/plugins";
+import type { McpCapabilityEvent } from "../../src/shared/mcpCapabilities";
 import "../../src/renderer/src/styles.css";
 
 /**
@@ -31,6 +32,7 @@ const storage = subscribers<BrainStorageOperationEvent>(), imports = subscribers
 const jobs = subscribers<RuntimeJobEvent>(), previews = subscribers<DatasetPreviewProgress>();
 const observations = subscribers<LiveObservationEvent>();
 const pluginEvents = subscribers<PluginEvent>();
+const capabilityEvents = subscribers<McpCapabilityEvent>();
 const denied: string[] = [], receipts: Array<{ operation: string; turnId?: string; detail?: string }> = [];
 const unsupported = (operation: string) => async (): Promise<never> => { denied.push(operation); throw new Error(`${operation} is unavailable: synthetic UI transport has no host authority.`); };
 let sequence = 0, epoch = 0;
@@ -128,8 +130,9 @@ const tool: OmniApi["tool"] = {
   preferences: async () => ({ approvalTimeoutSeconds: 30 }), setPreferences: unsupported("tool.setPreferences"),
   setPermission: unsupported("tool.setPermission"), execute: unsupported("tool.execute"), cancel: unsupported("tool.cancel"), declineApproval: unsupported("tool.declineApproval")
 };
-const mcp: Pick<OmniApi["mcp"], "registry"> = {
-  registry: async id => { if (id !== ID) throw new Error("Foreign fixture MCP metadata."); return { enabled: false, instanceEnabled: false, servers: [] }; }
+const mcp: Pick<OmniApi["mcp"], "registry" | "onCapabilityEvent"> = {
+  registry: async id => { if (id !== ID) throw new Error("Foreign fixture MCP metadata."); return { enabled: false, instanceEnabled: false, servers: [] }; },
+  onCapabilityEvent: capabilityEvents.subscribe
 };
 const plugins: Pick<PluginsApi, "list" | "onEvent" | "installFile" | "installPackage" | "edit" | "activate" | "setEnabled" | "exportFile" | "setInstanceAccess"> = {
   list: async () => [], onEvent: pluginEvents.subscribe,

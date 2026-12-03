@@ -22,11 +22,12 @@ function publication(sequence = 1) {
     owners: [{ brainId: "a", processes: [{ pid: process.pid + 10000, birthToken: "darwin:101:2" }] }, { brainId: "prepared-merge", processes: [] }] };
 }
 const readPython = String.raw`
-import importlib.util,json,sys
+import importlib,json,sys,types
 from pathlib import Path
 engine=Path(sys.argv[1]);sys.path.insert(0,str(engine))
-spec=importlib.util.spec_from_file_location("_pure_custody_reader",engine/"omni_core"/"owner_process_inventory.py")
-module=importlib.util.module_from_spec(spec);sys.modules[spec.name]=module;spec.loader.exec_module(module)
+package=types.ModuleType("_pure_custody_components");package.__path__=[str(engine/"omni_core")]
+sys.modules[package.__name__]=package
+module=importlib.import_module(package.__name__+".owner_process_inventory")
 value=module.read_owner_process_inventory(path=sys.argv[2],session=sys.argv[3],actor=sys.argv[4],root_pid=int(sys.argv[5]))
 print(json.dumps({"sequence":value.sequence,"actor":value.actor,"root":value.root_pid,"owners":value.owners,"neuralImported":"torch" in sys.modules}))
 `;

@@ -15,7 +15,7 @@ function option(name) {
 
 const executableArgument = option("--executable");
 if (!executableArgument) {
-  throw new Error("Usage: node scripts/checks/smoke-engine.mjs --executable <path> [--brain-root <path>] [--health-only]");
+  throw new Error("Usage: node tests/checks/smoke-engine.mjs --executable <path> [--brain-root <path>] [--health-only]");
 }
 
 const executable = resolve(executableArgument);

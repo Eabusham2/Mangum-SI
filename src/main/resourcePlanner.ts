@@ -3299,7 +3299,7 @@ export class ResourcePlanner {
     // it does not fit. A detected device tier never selects another cortex.
     const dModel = 192, layers = 6;
     let items = prospectiveGroundUpWorkingMemoryItems(request, hardwareTier);
-    let tokens = 2048;
+    let tokens = request.mode === "manual" ? Number(positiveIntegerText(request.requestedContextTokens) ?? 2048) : 2048;
     let result: WorkingMemoryResourcePlan;
     const profile = miniRuntimeProfileForBpw(request.miniBpw);
     let descriptor = makeMiniNativeArchitecture({ dModel, layers, feedForward: 3 * dModel,
@@ -3308,24 +3308,70 @@ export class ResourcePlanner {
       videoFrames: 4, workingMemoryItems: items, workspaceLatents: Math.max(8, Math.floor(items / 4)),
       vocabSize: 261, maxSequenceLength: tokens, liquidSteps: 3, liquidMode: "cfc" }, hardwareTier, 7, profile);
     let trainingSpill: MiniTrainingSpillPlan | undefined;
-    for (let round = 0; ; round++) {
-      const shape = descriptor.shape, controls = descriptor.constructorPlan.counts;
-      trainingSpill = chosen?.allowStorageSpill && (!configured || selectedStorage) ? miniTrainingSpillPlan(miniDescriptorPagingCensus(descriptor), {
+    const price = (native: typeof descriptor, exactContext = false): WorkingMemoryResourcePlan => {
+      const shape = native.shape, controls = native.constructorPlan.counts;
+      trainingSpill = chosen?.allowStorageSpill && (!configured || selectedStorage) ? miniTrainingSpillPlan(miniDescriptorPagingCensus(native), {
         graphBytes: miniTrainingGraphBytes(shape.maxSequenceLength, [{ width: shape.dModel, feedForward: shape.feedForward,
           vocabSize: shape.vocabSize, workspaceSlots: shape.workspaceLatents }]),
         allocationUnitBytes: Math.max(resources.diskBlockSizeBytes ?? 4096, ...(selectedStorage?.groups.map(group => group.allocationUnitBytes) ?? [])),
         operatorSamples: shape.maxSequenceLength }) : undefined;
-      result = planWorkingMemory({ request: cpuRequest, resources, benchmark, hardwareTier,
-        modelBytes: descriptor.sizing.artifactPayloadBytes + controls.rootNonweightTensorBytes + controls.externalLiquidStateBytes,
-        miniTrainingMasterBytes: descriptor.sizing.trainingMasterBytes, acceleratorAvailable: false,
+      return planWorkingMemory({ request: exactContext ? { ...cpuRequest, mode: "manual",
+        requestedItems: String(shape.workingMemoryItems), requestedContextTokens: String(shape.maxSequenceLength) } : cpuRequest,
+        resources, benchmark, hardwareTier,
+        modelBytes: native.sizing.artifactPayloadBytes + controls.rootNonweightTensorBytes + controls.externalLiquidStateBytes,
+        miniTrainingMasterBytes: native.sizing.trainingMasterBytes, acceleratorAvailable: false,
         autoIncreaseSystemRam: ram?.enabled === true && ram.autoIncrease,
         modelHiddenSize: dModel, modelLayers: layers, modelWorkspaceSlots: shape.workspaceLatents,
-        // Only the future retained KV owner may place cold pages. Build,
-        // checkpoints, learned items and weight masters keep their local paths.
+        // Retained KV and exact model/QAT overflow have separate budgets;
+        // checkpoints and learned working-memory items stay resident/local.
+        ...(exactContext ? { fixedWorkingMemoryItems: shape.workingMemoryItems } : {}),
         allowStorageSpill: false, miniPrimaryKvSpill: primaryKv, miniTrainingSpill: trainingSpill, spillStorage: selectedStorage, enforceContextFloor: options.enforceContextFloor });
+    };
+    for (let round = 0; ; round++) {
+      let shape = descriptor.shape;
+      result = price(descriptor);
+      if (trainingSpill && (request.mode !== "manual" || request.requestedItems === undefined) &&
+          result.selectedItems > 0 && result.selectedItems !== shape.workingMemoryItems) {
+        // Price the policy's selected learned workspace before solving its
+        // context. The initial inventory is only a sizing seed, not a reason
+        // to reject a smaller resource-derived activity allocation.
+        descriptor = makeMiniNativeArchitecture({ ...shape, workingMemoryItems: result.selectedItems,
+          workspaceLatents: Math.max(8, Math.floor(result.selectedItems / 4)) }, hardwareTier, 7, profile);
+        shape = descriptor.shape;
+        result = price(descriptor);
+      }
+      if (trainingSpill && request.mode !== "manual" && result.context.selectedTokens < shape.maxSequenceLength) {
+        // Context changes both the retained KV and the complete QAT/operator
+        // envelope. Feeding an overlarge policy target back into Auto can
+        // alternate forever between that target and zero. Admit each exact
+        // candidate jointly instead; never reuse a smaller graph's price for
+        // a larger sealed context, and never crop an explicit Manual request.
+        const candidate = (count: number) => makeMiniNativeArchitecture({ ...shape, maxSequenceLength: count }, hardwareTier, 7, profile);
+        const review = (native: typeof descriptor) => applyNewBrainBuildHeadroom({ ...price(native, true), nativeArchitecture: native });
+        let low = Math.ceil(CONTEXT_FLOOR_TOKENS_BY_TIER[hardwareTier] / CONTEXT_TOKEN_QUANTUM);
+        let high = Math.floor(shape.maxSequenceLength / CONTEXT_TOKEN_QUANTUM), admitted = 0;
+        while (low <= high) {
+          const middle = low + Math.floor((high - low) / 2), native = candidate(middle * CONTEXT_TOKEN_QUANTUM);
+          const priced = review(native);
+          if (priced.allowed && priced.context.selectedTokens === native.shape.maxSequenceLength &&
+              (!selectedStorage || miniBuildSelectedDriveFits(priced, selectedStorage))) {
+            admitted = middle * CONTEXT_TOKEN_QUANTUM;
+            low = middle + 1;
+          } else high = middle - 1;
+        }
+        descriptor = candidate(admitted || CONTEXT_FLOOR_TOKENS_BY_TIER[hardwareTier]);
+        const priced = review(descriptor);
+        result = { ...priced, mode: request.mode, context: { ...priced.context,
+          autoTokens: Math.min(priced.context.autoTokens, descriptor.shape.maxSequenceLength),
+          extendedTokens: descriptor.shape.maxSequenceLength,
+          maximumTokens: Math.min(priced.context.maximumTokens, descriptor.shape.maxSequenceLength),
+          suitableMaximumTokens: Math.min(priced.context.suitableMaximumTokens, descriptor.shape.maxSequenceLength) } };
+        break;
+      }
       items = Math.max(1, result.selectedItems);
       tokens = Math.max(8, result.context.selectedTokens);
-      if ((items === shape.workingMemoryItems && tokens === shape.maxSequenceLength) || round === 3) break;
+      if ((items === shape.workingMemoryItems && tokens === shape.maxSequenceLength) || round === 3 ||
+          request.mode === "manual" && result.context.selectedTokens === 0) break;
       descriptor = makeMiniNativeArchitecture({ ...shape, workingMemoryItems: items,
         workspaceLatents: Math.max(8, Math.floor(items / 4)), maxSequenceLength: tokens }, hardwareTier, 7, profile);
     }
@@ -3368,6 +3414,7 @@ export class ResourcePlanner {
     if (ram?.enabled === false || settings?.regionalExecution?.enabled ||
         hasInvalidMiniProjectionPreferences(settings) ||
         configured && (!brainId || settings?.allowStorageSpill !== true) || !Number.isSafeInteger(declared) || !Number.isSafeInteger(logical) || declared < 0 || logical < 0 ||
+        (logical > 0 && settings?.allowStorageSpill !== true) ||
         (primaryKv && (config.workingMemoryMode !== "extended" || settings?.allowStorageSpill !== true || !configured && settings.autoIncreaseStorage ||
           declared < 4096 || declared % 4096 !== 0 || logical < 1)))
       throw new Error("Pending Mini Build requires its reviewed CPU, independent model/training storage, and retained-KV selection.");

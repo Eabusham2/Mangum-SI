@@ -54,10 +54,10 @@ if ($NativeCandidate) {
     throw "The selected native ARM64 worker receipt differs from its original SHA-256."
   }
   if ($NativeSignedQualification) {
-    & node (Join-Path $PSScriptRoot "checks\windows-arm64-signed-qualification.cjs") package | Out-Null
+    & node (Join-Path $RepoRoot "tests\checks\windows-arm64-signed-qualification.cjs") package | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Signed native ARM64 preflight failed." }
   } elseif ($NativeSourceBuild) {
-    & node (Join-Path $PSScriptRoot "checks\windows-arm64-source-build.cjs") | Out-Null
+    & node (Join-Path $RepoRoot "tests\checks\windows-arm64-source-build.cjs") | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Native ARM64 source package preflight failed." }
   }
 }

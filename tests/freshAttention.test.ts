@@ -9,6 +9,7 @@ import {
   type EngineSupervisor
 } from "../src/main/engineSupervisor";
 import { DEFAULT_CONFIG, type FreshAttentionResult } from "../src/shared/types";
+import { loadFixtureInstance } from "./fixtures/loadedInstance";
 
 const checksum = "a".repeat(64);
 const fastChecksum = "b".repeat(64);
@@ -75,6 +76,7 @@ describe("fresh attention service boundary", () => {
       repository,
       { claimForeground, request } as unknown as EngineSupervisor
     );
+    await loadFixtureInstance(service, brain.id);
 
     await expect(
       service.startFreshAttention(brain.id, "fresh-operation")
@@ -113,6 +115,7 @@ describe("fresh attention service boundary", () => {
         request: vi.fn().mockResolvedValue(invalid)
       } as unknown as EngineSupervisor
     );
+    await loadFixtureInstance(service, brain.id);
 
     await expect(
       service.startFreshAttention(brain.id, "fresh-invalid")

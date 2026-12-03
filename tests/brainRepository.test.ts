@@ -2931,9 +2931,9 @@ describe("BrainRepository lifecycle", () => {
     await repository.save(brain);
     await rm(join(repository.brainDirectory(brain.id), "engine", "origin", "brain.json"));
     await expect(repository.exportBundle(brain.id, destination, "origin"))
-      .rejects.toThrow(/materialized origin/i);
+      .rejects.toThrow(/materialized immutable origin/i);
     await expect(repository.exportBundle(brain.id, destination, "current"))
-      .rejects.toThrow(/materialized origin/i);
+      .rejects.toThrow(/materialized immutable origin/i);
     expect(await readFile(destination)).toEqual(prior);
   });
 

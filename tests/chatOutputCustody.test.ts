@@ -143,8 +143,15 @@ async function serviceFixture(options: { desiredMemoryResidentItems?: number; in
     brainId: "brain", learnedRuntimeResident: true, minimumContextTokens: 0, reconnect: [] })) } as unknown as EngineSupervisor,
     planner, undefined, f.registry);
   vi.spyOn(service.instanceLifecycle, "isLoaded").mockReturnValue(true);
-  (service as unknown as { pendingChatOutputExpectations: Map<string, ChatOutputReceiveExpectation> })
-    .pendingChatOutputExpectations.set("brain", f.expectation);
+  const outputState = service as unknown as { pendingChatOutputExpectations: Map<string, ChatOutputReceiveExpectation>;
+    pendingChatOutputs: Map<string, unknown>; liveChatTurns: Map<string, ChatOutputTurnOwner> };
+  // This is the same original owner already used by the actual expectation,
+  // not an expectation-only stand-in for Service's retained pending reply.
+  const pending = { turnKey: "owner-key", owner: f.owner, expectation: f.expectation,
+    projection: { input: "hello", taskAttachments: [] }, phase: "held", denialVersion: 1, recoveryVersion: 0, waiters: new Set() };
+  outputState.liveChatTurns.set(pending.turnKey, f.owner);
+  outputState.pendingChatOutputs.set("brain", pending);
+  outputState.pendingChatOutputExpectations.set("brain", f.expectation);
   f.setFreeBytes(0);
   await expect(f.expectation.require(f.target, "actual-raw-rpc", "chat", f.child)).rejects.toThrow();
   const moreRam = { ...brain.config, systemRamMode: "manual" as const, systemRamSharePercent: 60 };

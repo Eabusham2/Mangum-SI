@@ -98,7 +98,7 @@ describe("fresh total-RAM-first baseline with working-set headroom", () => {
       hardwareTier: "personal", modelBytes: auto.resources.modelBytes,
       modelHiddenSize: selected.shape.dModel, modelLayers: selected.shape.layers,
       fixedWorkingMemoryItems: auto.selectedItems, modelWorkspaceSlots: selected.shape.workspaceLatents,
-      enforceContextFloor: false });
+      enforceContextFloor: false, admissionScope: "existing-runtime" });
     expect(manual.nativeArchitecture).toBeUndefined();
     expect(manual.context.maximumTokens).toBeGreaterThan(32768);
     expect(manual.allowed, manual.blockers.join(";")).toBe(true);

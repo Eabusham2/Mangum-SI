@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { createWindowsArm64PromotionDraft, loadWindowsArm64Promotion, NATIVE_WINDOWS_ARM64_SMOKE_SCOPE, parseWindowsPackageSmoke,
-  verifyWindowsArm64Promotion } from "../windows-arm64-native-promotion.mjs";
+  verifyWindowsArm64Promotion } from "../../scripts/windows-arm64-native-promotion.mjs";
 
 const args = process.argv.slice(2);
 const draft = args[0] === "--draft";

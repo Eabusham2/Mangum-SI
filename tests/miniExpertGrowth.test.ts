@@ -20,10 +20,13 @@ describe("selected Mini expert inventory", () => {
     const inventory = checkedMiniExpertInventory(descriptor, [...names, "decoder.language_head", "memory.vectors.0"]);
     expect(inventory).toMatchObject({ expertCount: 2, logicalWeights: 332544, packedBytes: 12418, masterBytes: 196920, overheadBytes: 0 });
     expect(inventory.owners.get("decoder.experts.0.norm.scale_delta.owner")).toEqual({
-      tensorPrefix: "forest.decoder.experts.0.norm.scale_delta.owner", streams: { _mini_fp16_values: 384, _mini_fp32_masters: 768 }
+      tensorPrefix: "forest.decoder.experts.0.norm.scale_delta.owner", streams: { _mini_fp16_values: 384, _mini_fp32_masters: 768 },
+      operator: { rows: 1, columns: 192, ranks: [], kind: "gain" }
     });
     expect(inventory.owners.get("decoder.experts.1.network.down")).toEqual({
-      tensorPrefix: "forest.decoder.experts.1.network.down.owner", streams: { _mini_packed_weights: 2014, _mini_fp32_masters: 34628 }
+      tensorPrefix: "forest.decoder.experts.1.network.down.owner", streams: { _mini_packed_weights: 2014, _mini_fp32_masters: 34628 },
+      // One factor part: rank 17 over the 192 by 288 down projection.
+      operator: { rows: 192, columns: 288, ranks: [17], kind: "linear" }
     });
   });
 

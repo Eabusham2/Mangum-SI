@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -330,7 +330,7 @@ function verify(directory: string, ...options: string[]): string {
   const result = spawnSync(
     process.execPath,
     [
-      join(repository, "scripts/checks/verify-release-artifacts.mjs"),
+      join(repository, "tests/checks/verify-release-artifacts.mjs"),
       "--directory",
       directory,
       "--source-commit",
@@ -399,7 +399,8 @@ function nativePromotionFixture(editSmoke?: (row: any) => void, editPromotion?: 
   writeFileSync(dependencyPath, JSON.stringify({
     scope: "native-windows-arm64-dependency-candidate", python: "3.11.9", releaseQualified: false,
     dependencyRoundtripsPassed: true, encodedWin32AudioFixturePassed: true,
-    builderSourceSha256: hash(readFileSync(join(repository, "scripts", "build-windows-arm64-dependency-candidate.py"))),
+    // Promotion verifies the recorded commit, not a builder with uncommitted path edits.
+    builderSourceSha256: hash(execFileSync("git", ["show", `${sourceCommit}:scripts/build-windows-arm64-dependency-candidate.py`], { cwd: repository })),
     buildWheelLockSha256: hash(readFileSync(join(lockRoot, "windows-arm64-candidate-arrow-tools.lock"))),
     runtimeWheelLockSha256: hash(runtimeLock), runtimeWheelCount: 33,
     pyarrow: { version: "26.0.1", file: "repaired-wheel/pyarrow-26.0.1-cp311-cp311-win_arm64.whl", sha256: arrowWheelHash,
@@ -731,7 +732,7 @@ describe("stable release artifact gate", () => {
       copyFileSync(path, join(stagedReview, basename(path)));
     }
     const checkIntake = () => spawnSync(process.execPath,
-      ["scripts/checks/verify-native-windows-arm64-release-intake.mjs", staged, sourceCommit, present.approvalSha],
+      ["tests/checks/verify-native-windows-arm64-release-intake.mjs", staged, sourceCommit, present.approvalSha],
       { cwd: repository, encoding: "utf8", timeout: 5000 });
     const approved = checkIntake();
     expect(approved.stderr).toBe("");
@@ -745,7 +746,7 @@ describe("stable release artifact gate", () => {
 
   it("derives an unapproved native ARM64 review draft from exact installed evidence and packages", () => {
     const fixture = nativePromotionFixture(undefined, undefined, true);
-    const draft = () => spawnSync(process.execPath, ["scripts/checks/verify-native-windows-arm64-release-intake.mjs", "--draft",
+    const draft = () => spawnSync(process.execPath, ["tests/checks/verify-native-windows-arm64-release-intake.mjs", "--draft",
       fixture.directory, dirname(fixture.approvalPath), sourceCommit], { cwd: repository, encoding: "utf8", timeout: 5000 });
     const result = draft();
     expect(result.stderr).toBe("");
@@ -776,7 +777,7 @@ describe("stable release artifact gate", () => {
   });
 
   it("binds both Windows smoke artifact sizes for native intake", () => {
-    const producer = readFileSync(join(repository, "scripts", "checks", "smoke-windows-package.ps1"), "utf8")
+    const producer = readFileSync(join(repository, "tests", "checks", "smoke-windows-package.ps1"), "utf8")
       .split("$PackageEvidence = @{")[1] ?? "";
     const fixture = nativePromotionFixture();
     const smoke = JSON.parse(readFileSync(fixture.smokePath, "utf8"));
@@ -789,7 +790,7 @@ describe("stable release artifact gate", () => {
       delete record.bytes;
       writeFileSync(fixture.smokePath, JSON.stringify({ ...smoke, [layout]: record }));
       const draft = spawnSync(process.execPath,
-        ["scripts/checks/verify-native-windows-arm64-release-intake.mjs", "--draft", fixture.directory, dirname(fixture.approvalPath), sourceCommit],
+        ["tests/checks/verify-native-windows-arm64-release-intake.mjs", "--draft", fixture.directory, dirname(fixture.approvalPath), sourceCommit],
         { cwd: repository, encoding: "utf8", timeout: 5000 });
       expect(draft.status).not.toBe(0);
       expect(draft.stderr).toMatch(/package artifact name or file identity differs from its signed smoke/);
@@ -1002,7 +1003,17 @@ describe("stable release artifact gate", () => {
     );
     expect(workflow).toContain("commit: ${{ steps.release.outputs.commit }}");
     expect(workflow).toContain('echo "commit=$VERIFIED_COMMIT" >> "$GITHUB_OUTPUT"');
-    expect(workflow.match(/ref: \$\{\{ needs\.verify\.outputs\.commit \}\}/gu)).toHaveLength(8);
+    const jobs = [...workflow.split("\njobs:\n")[1]!.matchAll(
+      /^  ([a-z][\w-]*):\n([\s\S]*?)(?=^  [a-z][\w-]*:\n|(?![\s\S]))/gmu
+    )].filter(([, name]) => name !== "verify");
+    expect(jobs.length).toBeGreaterThan(0);
+    for (const [, name, body] of jobs) {
+      const checkouts = [...body!.matchAll(/- uses: actions\/checkout@[^\n]+\n([\s\S]*?)(?=\n      - |(?![\s\S]))/gu)];
+      expect(checkouts.length, `${name} needs its verified release source`).toBeGreaterThan(0);
+      for (const [, checkout] of checkouts) {
+        expect(checkout, `${name} checkout must use the verified commit`).toContain("ref: ${{ needs.verify.outputs.commit }}");
+      }
+    }
     expect(workflow).not.toContain("ref: ${{ needs.verify.outputs.tag }}");
     expect(workflow.match(/(?:SourceCommit|source-commit)/gu)?.length ?? 0).toBeGreaterThanOrEqual(5);
     expect(workflow).toContain("OMNI_RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}");

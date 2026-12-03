@@ -140,7 +140,10 @@ it("prices an authorized Mini Extended Build drive and rechecks the claimed owne
   await expect(planner.plan(request)).resolves.toMatchObject({ allowed: false });
   const plan = await planner.plan({ ...request, spillPoolSelectionId: selected });
   expect(plan.blockers).toEqual([]);
-  expect(plan.context.evidence.contextOffloadBudgetBytes).toBeGreaterThan(0);
+  const training = planner.requireMiniTrainingSpillPlan(plan)!;
+  expect(training).toBeDefined();
+  expect(training.activationStorageBytes).toBeGreaterThan(0);
+  expect(plan.offload.modelOffloadScratchBytes).toBe(training.modelStorageBytes + training.privateStorageBytes + training.activationStorageBytes);
   expect(plan).toMatchObject({ allowed: true, diskSpace: { maximumWorkingMemorySpillBytes: 0 },
     offload: { modelSpillBytes: 0, pagedMemoryItems: 0 }, deviceResources: { appliedStorage: { groups: [{ memoryGroupId: "reviewed-external" }] } } });
   const config: BrainConfig = { ...DEFAULT_CONFIG, architectureChoice: "mini", workingMemoryMode: "extended", extendedWorkingMemory: true,

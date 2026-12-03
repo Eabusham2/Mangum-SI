@@ -11,7 +11,7 @@ import { TaskAttachmentStore } from "../src/main/taskAttachmentStore";
 import { TaskContinuationScopeStore } from "../src/main/taskContinuationScope";
 import { snapshotLearningWorkspace, adoptLearningWorkspace } from "../src/main/learningWorkspacePortability";
 import { mergeTaskAttachmentWorkspace, rekeyTaskAttachmentWorkspace, validateTaskAttachmentWorkspace } from "../src/main/taskAttachmentPortability";
-import { InheritedTaskFiles } from "../src/main/inheritedTaskFiles";
+import { InheritedTaskFiles, pairedInheritedTaskFileApproval } from "../src/main/inheritedTaskFiles";
 import { InheritedTaskFileReviewStore, hasInheritedTaskFileReviews } from "../src/main/inheritedTaskFileReviewStore";
 import { inheritedTaskFileClosure, inheritedTaskFileHash, type InheritedTaskFileNativeContext } from "../src/main/inheritedTaskFileClosure";
 import { TaskAttachmentReadVerifier } from "../src/main/taskAttachmentReadVerifier";
@@ -103,6 +103,8 @@ async function fixture(warm = false, permissionLevel: ToolPermissionRecord["leve
     changePermission: () => { permissionRevision++; } };
 }
 
+interface PairedResumePage { id: string; disclosure: string; page: number; pageCount: number; pageSha256: string; }
+
 async function pairedResume(f: Awaited<ReturnType<typeof fixture>>, consent: (review: InheritedTaskFileReview, signal: AbortSignal) => Promise<boolean>) {
   const { brainId, executionId, frontier, sourceBrainId } = f.context;
   const brain: BrainDocument = { schemaVersion: 1, releaseFormat: "stable-1.0", id: brainId, name: "Merged fixture",
@@ -118,13 +120,14 @@ async function pairedResume(f: Awaited<ReturnType<typeof fixture>>, consent: (re
       entries: [{ id: executionId, turnId: frontier.turnId, parentId: sourceBrainId, status: "queued", backend: "cpu", publishedText: presentation.publishedText }]
     } };
   const resume = vi.fn(async (): Promise<never> => { throw new Error("A review must never start a reply."); });
+  const inheritedPresentation = vi.fn(async () => presentation);
   const gateway = new MobileGateway({ root: f.temporary, list: async () => [{ id: brainId, name: brain.name, updatedAt: time,
     preset: "whole-brain", runtime: "adaptive-core", concepts: 0, synapses: 0, activeMode: true, generation: 0 }], get: async () => brain }, {
     instanceStatus: async () => lifecycle, instanceResumePresentation: async () => null,
-    instanceInheritedResumePresentation: async () => presentation, ingestPaths: async () => [], loadInstance: resume, unloadInstance: resume
+    instanceInheritedResumePresentation: inheritedPresentation, ingestPaths: async () => [], loadInstance: resume, unloadInstance: resume
   }, Object.assign(new EventEmitter(), { sendMobileTurn: resume, cancel: () => 0 }), () => false, undefined, resume,
   undefined, undefined, undefined, {
-    prepare: f.files.prepare.bind(f.files), approve: f.files.approve.bind(f.files),
+    prepare: f.files.prepare.bind(f.files), approve: pairedInheritedTaskFileApproval(f.files, () => {}),
     consent: async (review, _label, signal) => await consent(review, signal) ? () => {} : undefined
   });
   const pairing = await gateway.startPairing({ allowLan: false });
@@ -135,22 +138,24 @@ async function pairedResume(f: Awaited<ReturnType<typeof fixture>>, consent: (re
   const headers = { authorization: `Bearer ${token}`, connection: "close", "content-type": "application/json" };
   const path = `${base}/v1/brains/${brainId}/resume`;
   const post = (url: string, body: unknown) => fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
-  return { gateway, lifecycle, presentation, resume, inspect: () => fetch(path, { headers }),
+  const confirm = (route: string, page: PairedResumePage, extra: Record<string, unknown> = {}) => post(`${path}/${route}`,
+    { reviewId: page.id, pageSha256: page.pageSha256, confirmed: true, ...extra });
+  return { gateway, lifecycle, presentation, inheritedPresentation, resume, inspect: () => fetch(path, { headers }),
     controls: () => fetch(path.replace(/resume$/, "lifecycle"), { headers }),
-    reconnect: (reviewId: string, extra: Record<string, unknown> = {}) => post(`${path}/connection-review`, { reviewId, ...extra }),
+    reconnect: (page: PairedResumePage, extra: Record<string, unknown> = {}) => confirm("connection-review", page, extra),
     continue: () => post(path, { turnId: frontier.turnId, checkpointId: frontier.checkpointId, executionId }),
-    request: (reviewId: string, extra: Record<string, unknown> = {}) => post(`${path}/file-review`, { reviewId, ...extra }) };
+    reviewTurn: (page: PairedResumePage, extra: Record<string, unknown> = {}) => confirm("review", page, extra),
+    request: (page: PairedResumePage, extra: Record<string, unknown> = {}) => confirm("file-review", page, extra) };
 }
 
-it("lets a paired paused reply request one exact Studio reconnect without naming the endpoint or replaying anything", async () => {
+it("discloses one exact paired reconnect and never replays a saved action or starts the reply", async () => {
   const f = await fixture();
   await f.approve();
   const client = await pairedResume(f, async () => false);
   const record = { id: "mcp:connection:saved-app", kind: "remote-session" as const,
     label: "private registered label /local/path", reason: "https://private.invalid/acct", permissionRequired: true };
   const exact = { revision: "a".repeat(64), label: "Saved app", endpoint: "https://private.invalid/local-path" };
-  let duringStudioReview: () => void = () => {};
-  const approve = vi.fn(async () => { duringStudioReview(); return () => {}; });
+  const approve = vi.fn(async () => { throw new Error("Paired reconnects use the exact disclosed page."); });
   const reconnect = vi.fn(async (_id: string, _server: string, _revision: string, guard: { assertCurrent(): Promise<void> }) => {
     await guard.assertCurrent();
     client.lifecycle.reconnect = [];
@@ -163,28 +168,39 @@ it("lets a paired paused reply request one exact Studio reconnect without naming
   try {
     const response = await client.inspect();
     expect(response.status).toBe(200);
-    const preview = await response.json() as { reconnectReview: { id: string } };
-    expect(preview).toEqual({ schemaVersion: 1, resume: null, reconnectReview: { id: expect.any(String) } });
+    const preview = await response.json() as { reconnectReview: PairedResumePage };
+    expect(preview).toEqual({ schemaVersion: 1, resume: null, reconnectReview: {
+      id: expect.any(String), disclosure: expect.any(String), page: 1, pageCount: 1, pageSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+      route: "connection-review"
+    } });
+    expect(JSON.parse(preview.reconnectReview.disclosure)).toMatchObject({ serverId: "saved-app", source: exact });
+    expect(reconnect).not.toHaveBeenCalled();
     const lifecycle = await (await client.controls()).text();
     expect(lifecycle).not.toContain("private.invalid");
     expect(lifecycle).not.toContain("/local/path");
     expect((await client.continue()).status).toBe(409);
-    expect((await client.reconnect(preview.reconnectReview.id, { serverId: "injected" })).status).toBe(400);
+    expect((await client.reconnect(preview.reconnectReview, { serverId: "injected" })).status).toBe(400);
+    expect((await client.reconnect(preview.reconnectReview, { pageSha256: "0".repeat(64) })).status).toBe(409);
     const original = client.presentation.companionResuspensionSha256;
-    duringStudioReview = () => { client.presentation.companionResuspensionSha256 = "c".repeat(64); };
-    expect((await client.reconnect(preview.reconnectReview.id)).status).toBe(409);
+    client.presentation.companionResuspensionSha256 = "c".repeat(64);
+    expect((await client.reconnect(preview.reconnectReview)).status).toBe(409);
     expect(reconnect).not.toHaveBeenCalled();
     client.presentation.companionResuspensionSha256 = original;
-    duringStudioReview = () => {};
     client.lifecycle.reconnect = [{ ...record, id: "mcp:subscription:saved-app:unavailable" }];
-    expect((await client.inspect()).status).toBe(409);
+    const subscription = await (await client.inspect()).json();
+    expect(subscription).toMatchObject({ resume: null, turnReview: { disclosure: expect.stringContaining("mcp:subscription:") } });
+    expect((await client.continue()).status).toBe(409);
     client.lifecycle.reconnect = [record];
     const currentPreview = await (await client.inspect()).json() as typeof preview;
-    expect(await (await client.reconnect(currentPreview.reconnectReview.id)).json()).toEqual({ schemaVersion: 1, status: "reconnected" });
+    expect(await (await client.reconnect(currentPreview.reconnectReview)).json()).toEqual({ schemaVersion: 1, status: "reconnected" });
     expect(reconnect).toHaveBeenCalledWith(f.brainId, "saved-app", exact.revision, expect.any(Object));
-    expect(approve).toHaveBeenCalledTimes(2);
-    expect((await client.reconnect(currentPreview.reconnectReview.id)).status).toBe(409);
+    expect(approve).not.toHaveBeenCalled();
+    expect(reconnect).toHaveBeenCalledTimes(1);
+    expect((await client.reconnect(currentPreview.reconnectReview)).status).toBe(409);
     expect(client.resume).not.toHaveBeenCalled();
+    const { turnReview } = await (await client.inspect()).json() as { turnReview: PairedResumePage };
+    expect(JSON.parse(turnReview.disclosure)).toMatchObject({ input: "saved private input", publishedText: "Saved prefix." });
+    expect(await (await client.reviewTurn(turnReview)).json()).toEqual({ schemaVersion: 1, status: "approved" });
     expect(await (await client.inspect()).json()).toMatchObject({ resume: { turnId: f.context.frontier.turnId } });
   } finally { await client.gateway.stop(); }
 });
@@ -228,54 +244,72 @@ describe("paired inherited task file review", () => {
     } finally { await browser.close(); await client.gateway.stop(); }
   }, 10_000);
 
-  it("discloses only an opaque review and file count, then permits a separate resume after exact Studio consent", async () => {
+  it("discloses the exact retained manifest, then requires separate paired turn review before resume", async () => {
     const f = await fixture(false, "off", false, true);
-    let allow = false;
-    const studio = vi.fn(async (review: InheritedTaskFileReview) => {
-      expect(review.files).toMatchObject([{ displayName: "task.png", contentSha256: f.file.contentSha256 }]);
-      expect(review.executionId).toBe(f.context.executionId);
-      return allow;
-    });
+    const studio = vi.fn(async () => { throw new Error("Paired retained files use exact manifest pages."); });
     const client = await pairedResume(f, studio);
     try {
       const reviewResponse = await client.inspect();
       expect(reviewResponse.status).toBe(200);
-      const summary = await reviewResponse.json() as { fileReview: { id: string; fileCount: number } };
-      expect(summary).toEqual({ schemaVersion: 1, resume: null, fileReview: { id: expect.any(String), fileCount: 1 } });
+      const summary = await reviewResponse.json() as { fileReview: PairedResumePage & { fileCount: number } };
+      expect(summary).toEqual({ schemaVersion: 1, resume: null, fileReview: { id: expect.any(String), fileCount: 1,
+        disclosure: expect.any(String), page: 1, pageCount: 1, pageSha256: expect.stringMatching(/^[a-f0-9]{64}$/) } });
+      expect(JSON.parse(summary.fileReview.disclosure)).toMatchObject({ executionId: f.context.executionId,
+        files: [{ displayName: "task.png", contentSha256: f.file.contentSha256 }] });
+      expect(summary.fileReview.disclosure).not.toContain("/private/original");
       expect((await client.continue()).status).toBe(409);
-      expect((await client.request(summary.fileReview.id, { choice: "approve" })).status).toBe(400);
-      expect(await (await client.request(summary.fileReview.id)).json()).toEqual({ schemaVersion: 1, status: "declined" });
+      expect((await client.request(summary.fileReview, { choice: "approve" })).status).toBe(409);
+      expect((await client.request(summary.fileReview, { confirmed: false })).status).toBe(409);
+      expect((await client.request(summary.fileReview, { pageSha256: "0".repeat(64) })).status).toBe(409);
       expect((await f.files.prepare(f.context))?.state).toBe("review-required");
-      allow = true;
-      expect((await client.request(summary.fileReview.id)).status).toBe(409);
-      const latest = await (await client.inspect()).json() as typeof summary;
-      expect(await (await client.request(latest.fileReview.id)).json()).toEqual({ schemaVersion: 1, status: "approved" });
+      expect(await (await client.request(summary.fileReview)).json()).toEqual({ schemaVersion: 1, status: "approved" });
+      expect((await client.request(summary.fileReview)).status).toBe(409);
+      const { turnReview } = await (await client.inspect()).json() as { turnReview: PairedResumePage };
+      expect(JSON.parse(turnReview.disclosure)).toMatchObject({ input: "saved private input", publishedText: "Saved prefix." });
+      expect((await client.continue()).status).toBe(409);
+      expect(await (await client.reviewTurn(turnReview)).json()).toEqual({ schemaVersion: 1, status: "approved" });
       expect(await (await client.inspect()).json()).toEqual({ schemaVersion: 1, resume: {
         executionId: f.context.executionId, turnId: f.context.frontier.turnId, checkpointId: f.context.frontier.checkpointId
       } });
       expect(client.resume).not.toHaveBeenCalled();
-      expect(studio).toHaveBeenCalledTimes(2);
+      expect(studio).not.toHaveBeenCalled();
     } finally { await client.gateway.stop(); }
   });
 
-  it("rejects a changed queue head and keeps prior effects Studio-only", async () => {
+  it("rejects a changed queue head after disclosure without replaying prior effects", async () => {
     const f = await fixture();
-    let changed = false;
-    const client = await pairedResume(f, async () => {
-      changed = true;
-      client.lifecycle.inheritedExecutions!.activeExecutionId = f.context.executionId;
-      return true;
-    });
+    const client = await pairedResume(f, async () => { throw new Error("No desktop callback in paired review."); });
     try {
       client.presentation.priorActions = [{ kind: "tool", source: "brain", toolId: "fixture.private",
         action: "previous", arguments: { label: "secret tool detail" } }];
-      const blocked = await client.inspect();
-      expect(blocked.status).toBe(409);
-      expect(await blocked.text()).not.toContain("secret tool detail");
-      client.presentation.priorActions = [];
-      const { fileReview } = await (await client.inspect()).json() as { fileReview: { id: string } };
-      expect((await client.request(fileReview.id)).status).toBe(409);
-      expect(changed).toBe(true);
+      const disclosed = await client.inspect();
+      expect(disclosed.status).toBe(200);
+      const { fileReview } = await disclosed.json() as { fileReview: PairedResumePage };
+      expect(fileReview.disclosure).not.toContain("secret tool detail");
+      client.lifecycle.inheritedExecutions!.activeExecutionId = f.context.executionId;
+      expect((await client.request(fileReview)).status).toBe(409);
+      expect((await f.files.prepare(f.context))?.state).toBe("review-required");
+      expect(client.resume).not.toHaveBeenCalled();
+    } finally { await client.gateway.stop(); }
+  });
+
+  it.each(["queue head", "saved input", "resuspension proof"] as const)("cannot publish file adoption if the %s changes during final file verification", async change => {
+    const f = await fixture();
+    const client = await pairedResume(f, async () => { throw new Error("No desktop callback in paired review."); });
+    try {
+      const { fileReview } = await (await client.inspect()).json() as { fileReview: PairedResumePage };
+      const original = f.nativeContext.getMockImplementation()!;
+      let verificationReads = 0;
+      f.nativeContext.mockImplementation(async () => {
+        if (++verificationReads === 2) {
+          if (change === "queue head") client.lifecycle.inheritedExecutions!.activeExecutionId = f.context.executionId;
+          else if (change === "saved input") client.presentation.input = "a newer saved private input";
+          else client.presentation.companionResuspensionSha256 = "d".repeat(64);
+        }
+        return original();
+      });
+      expect((await client.request(fileReview)).status).toBe(409);
+      expect(verificationReads).toBe(2);
       expect((await f.files.prepare(f.context))?.state).toBe("review-required");
       expect(client.resume).not.toHaveBeenCalled();
     } finally { await client.gateway.stop(); }
@@ -283,19 +317,39 @@ describe("paired inherited task file review", () => {
 
   it("cannot publish adoption after the pairing is revoked during final file verification", async () => {
     const f = await fixture();
-    const studio = vi.fn(async () => true);
-    const client = await pairedResume(f, studio);
+    const client = await pairedResume(f, async () => { throw new Error("No desktop callback in paired review."); });
     try {
-      const { fileReview } = await (await client.inspect()).json() as { fileReview: { id: string } };
+      const { fileReview } = await (await client.inspect()).json() as { fileReview: PairedResumePage };
       const paired = (await client.gateway.status()).devices[0]!;
       const original = f.nativeContext.getMockImplementation()!;
       let verificationReads = 0;
       f.nativeContext.mockImplementation(async () => {
-        if (studio.mock.calls.length && ++verificationReads === 2) await client.gateway.revoke(paired.id);
+        if (++verificationReads === 2) await client.gateway.revoke(paired.id);
         return original();
       });
-      expect((await client.request(fileReview.id)).status).toBe(409);
+      expect((await client.request(fileReview)).status).toBe(409);
       expect(verificationReads).toBe(2);
+      expect((await f.files.prepare(f.context))?.state).toBe("review-required");
+      expect(client.resume).not.toHaveBeenCalled();
+    } finally { await client.gateway.stop(); }
+  });
+
+  it("cannot publish adoption if the queue changes while the final saved presentation is awaited", async () => {
+    const f = await fixture();
+    const client = await pairedResume(f, async () => { throw new Error("No desktop callback in paired review."); });
+    try {
+      const { fileReview } = await (await client.inspect()).json() as { fileReview: PairedResumePage };
+      let presentationReads = 0;
+      client.inheritedPresentation.mockImplementation(async () => {
+        const presentation = structuredClone(client.presentation);
+        if (++presentationReads === 2) {
+          await Promise.resolve();
+          client.lifecycle.inheritedExecutions = { ...client.lifecycle.inheritedExecutions!, activeExecutionId: f.context.executionId };
+        }
+        return presentation;
+      });
+      expect((await client.request(fileReview)).status).toBe(409);
+      expect(presentationReads).toBe(2);
       expect((await f.files.prepare(f.context))?.state).toBe("review-required");
       expect(client.resume).not.toHaveBeenCalled();
     } finally { await client.gateway.stop(); }
@@ -303,6 +357,32 @@ describe("paired inherited task file review", () => {
 });
 
 describe("reviewed inherited task file adoption and retired custody reads", () => {
+  it("the production paired adapter fails closed without both review guards and checks pairing last", async () => {
+    const f = await fixture(), review = (await f.files.prepare(f.context))!;
+    const request = { brainId: f.brainId, reviewId: review.reviewId, reviewSha256: review.reviewSha256 };
+    const approve = pairedInheritedTaskFileApproval(f.files, () => {});
+    expect(() => approve(request)).toThrow(/paired retained-file review authority/);
+    expect(() => approve(request, () => {})).toThrow(/paired retained-file review authority/);
+    let paired = true, verified = false;
+    await expect(approve(request, () => { if (!paired) throw new Error("Pairing ended at publication"); }, async () => {
+      verified = true;
+      await Promise.resolve();
+      paired = false;
+    })).rejects.toThrow(/Pairing ended at publication/);
+    expect(verified).toBe(true);
+    expect(new InheritedTaskFileReviewStore(TaskAttachmentStore.databasePath(f.root), f.brainId).approved(review)).toBeUndefined();
+  });
+
+  it("rejects a source replacement during the final asynchronous paired queue check without publishing an adoption", async () => {
+    const f = await fixture(), review = (await f.files.prepare(f.context))!;
+    const request = { brainId: f.brainId, reviewId: review.reviewId, reviewSha256: review.reviewSha256 };
+    const approve = pairedInheritedTaskFileApproval(f.files, () => {});
+    await expect(approve(request, () => {}, async () => {
+      await writeFile(join(f.parent, "portable-learning-workspace", "blobs", `${f.file.contentSha256}.data`), Buffer.alloc(f.file.bytes, 120));
+    })).rejects.toThrow(/source closure changed/);
+    expect(new InheritedTaskFileReviewStore(TaskAttachmentStore.databasePath(f.root), f.brainId).approved(review)).toBeUndefined();
+  });
+
   it("inspects only explicitly approved inherited media under Off without retagging its retired custody", async () => {
     const f = await fixture(false, "off", false, true);
     const repository = { get: async () => ({ id: f.brainId }), brainDirectory: () => f.root } as unknown as BrainRepository;

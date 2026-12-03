@@ -18,6 +18,7 @@ import {
 } from "../src/main/brainService";
 import { BrainRepository } from "../src/main/brainRepository";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
+import { loadFixtureInstance } from "./fixtures/loadedInstance";
 import { GIB, ResourcePlanner } from "../src/main/resourcePlanner";
 import {
   DEFAULT_CONFIG,
@@ -305,16 +306,20 @@ describe("BrainService ground-up creation", () => {
     await rm(temporaryRoot, { recursive: true, force: true });
   });
 
-  it("refuses the source-blocked Ultra tier before creating a saved document or invoking a worker", async () => {
-    const create = vi.spyOn(repository, "create");
-    await expect(service.create({ hardwareTier: "ultra-workstation", config: { ...DEFAULT_CONFIG, name: "Closed Ultra fixture" } })).rejects.toThrow("not available yet");
-    expect(create).not.toHaveBeenCalled(); expect(request).not.toHaveBeenCalled(); expect(tryRequest).not.toHaveBeenCalled();
+  it("routes an explicitly selected public Ultra tier through native ground-up creation", async () => {
+    const built = await service.create({ hardwareTier: "ultra-workstation", config: { ...DEFAULT_CONFIG, name: "Explicit Ultra fixture" } });
+    expect(built.config.nativeArchitecture).toMatchObject({ hardwareTier: "ultra-workstation", externalPretrainedWeights: false });
+    expect(request).toHaveBeenCalledExactlyOnceWith("create", expect.objectContaining({ brainId: built.id,
+      origin: "ground-up", hardwareTier: "ultra-workstation", nativeArchitecture: expect.objectContaining({ hardwareTier: "ultra-workstation" }) }),
+      300_000, undefined, "foreground", undefined);
+    expect(tryRequest).not.toHaveBeenCalled();
   });
 
   it("builds a ground-up OmniCortex with no external foundation", async () => {
     const built = await service.create({
       hardwareTier: "micro",
       modalities: ["vision", "image", "audio", "video"],
+      workingMemory: { mode: "manual", requestedItems: "8192" },
       config: { ...DEFAULT_CONFIG, name: "Ground-up mind" }
     });
 
@@ -330,7 +335,7 @@ describe("BrainService ground-up creation", () => {
         modalities: ["vision", "image", "audio", "video"],
         storagePath: repository.brainDirectory(built.id)
       }),
-      300_000
+      300_000, undefined, "foreground", undefined
     );
     expect(built.provenance).toEqual({ originKind: "ground-up" });
     expect(built.toolPermissions?.map(({ toolId }) => toolId)).toEqual(
@@ -595,7 +600,7 @@ describe("BrainService ground-up creation", () => {
           brainId: built.id,
           origin: "ground-up"
         }),
-        300_000
+        300_000, undefined, "foreground", undefined
       );
       expect(request.mock.calls.some(([method]) => method === "foundation.list"))
         .toBe(false);
@@ -615,7 +620,7 @@ describe("BrainService ground-up creation", () => {
         brainId: groundUp.id,
         origin: "ground-up"
       }),
-      300_000
+      300_000, undefined, "foreground", undefined
     );
 
     await expect(service.create({
@@ -870,6 +875,7 @@ describe("BrainService reviewed subagent overlay merges", () => {
       join(repository.brainDirectory(target.id), "engine", "core.safetensors")
     );
 
+    await loadFixtureInstance(service, target.id);
     const workerStalePreview = await service.previewMerge(source.id, target.id);
     sourceRevision += 1;
     await expect(
@@ -925,7 +931,9 @@ describe("BrainService reviewed subagent overlay merges", () => {
         targetBrainId: target.id,
         expectedPreviewDigest: reviewed.substrate.digest
       }),
-      600_000
+      600_000, undefined, "foreground", expect.objectContaining({
+        brainId: target.id, label: "Applying reviewed fork overlay", owner: "system", requestId: expect.any(String)
+      })
     );
     expect(reviewed.substrate).toMatchObject({
       sourceStateSha256: expect.stringMatching(/^[a-f0-9]{64}$/),
@@ -1009,6 +1017,7 @@ describe("BrainService reviewed subagent overlay merges", () => {
     }));
     await repository.save(branch);
 
+    await loadFixtureInstance(service, target.id);
     const preview = await service.previewMerge(source.id, target.id);
     expect(preview).toMatchObject({ newEvidence: count, duplicateEvidence: 0 });
     const merged = await service.merge(source.id, target.id, preview.reviewToken);
@@ -1057,6 +1066,7 @@ describe("BrainService reviewed subagent overlay merges", () => {
     });
     await repository.save(branch);
 
+    await loadFixtureInstance(service, target.id);
     const preview = await service.previewMerge(source.id, target.id);
     expect(preview).toMatchObject({ newEvidence: 1, newFiles: 0 });
     const merged = await service.merge(source.id, target.id, preview.reviewToken);

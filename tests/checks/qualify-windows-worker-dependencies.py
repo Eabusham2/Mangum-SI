@@ -128,7 +128,7 @@ def qualify(pins, python_version, get_metadata=fetch_metadata):
 
 def main():
     argparse.ArgumentParser(description=__doc__).parse_args()
-    installer = runpy.run_path(str(Path(__file__).parent.parent / "install-engine-lock.py"))
+    installer = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "install-engine-lock.py"))
     target = "windows-x86_64"
     path = installer["lock_path"](target)
     versions = installer["parse_lock"](path)

@@ -5,6 +5,7 @@ import { BrainService, type RuntimeJobManager } from "../src/main/brainService";
 import { ToolExecutor } from "../src/main/toolExecutor";
 import { DEFAULT_TOOL_PERMISSIONS } from "../src/main/brainRepository";
 import { declaredClockCapabilityPack } from "../src/main/clockCapabilityPack";
+import { DEFAULT_CONFIG } from "../src/shared/types";
 
 function fixture() {
   let enabled = false;
@@ -59,7 +60,7 @@ describe("permissioned conversational Active mode (inert host only)", () => {
   it("publishes real permissioned native schemas and declared learning examples, not an auto settings bypass", () => {
     expect(DEFAULT_TOOL_PERMISSIONS.find(row => row.toolId === "studio.activity")?.level).toBe("ask");
     const schemas = BrainService.prototype.neuralToolSchemas.call({ externalToolSchemas: new Map() } as unknown as BrainService,
-      { toolPermissions: DEFAULT_TOOL_PERMISSIONS } as never);
+      { config: DEFAULT_CONFIG, toolPermissions: DEFAULT_TOOL_PERMISSIONS } as never);
     expect(schemas.find(row => row.id === "studio.activity")).toMatchObject({ grant: "ask", actions: ["status", "set"] });
     const pack = declaredClockCapabilityPack();
     expect(pack.id).toBe("host-clocks-scheduled-wakeups-5");

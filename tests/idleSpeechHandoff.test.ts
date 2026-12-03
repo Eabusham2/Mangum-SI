@@ -11,7 +11,8 @@ import type { BrainRepository } from "../src/main/brainRepository";
 
 const hash = (text: string): string => createHash("sha256").update(text).digest("hex");
 const native = BrainService.prototype as unknown as {
-  settleIdleForHuman(this: any, brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal): Promise<void>;
+  settleIdleForHuman(this: any, brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal,
+    beforeSavedCursor?: () => Promise<void>): Promise<void>;
   verifyIdleHandoff(this: any, brainId: string, receipt: unknown, projectPrefix?: boolean): Promise<void>;
   idleCycle(this: any, brainId: string, minimumIdleSeconds?: number): Promise<unknown>;
   idleCycleUnlocked(this: any, brainId: string, minimumIdleSeconds: number, flight: any): Promise<any>;
@@ -26,6 +27,7 @@ async function inertOwner() {
   const owner = {
     repository: { brainDirectory: vi.fn(() => root), get: vi.fn(async () => presentation), save: vi.fn(async () => undefined) },
     idleFlights: new Map<string, any>(),
+    pendingIdleDeliveries: new Map<string, any>(),
     requireInstanceLoaded: vi.fn(),
     engine: { steerIdleSpeech: vi.fn(), claimForeground: vi.fn(), handoffSavedIdleSpeech: vi.fn() },
     verifyIdleHandoff: native.verifyIdleHandoff
@@ -115,6 +117,24 @@ describe("main-owned idle-to-human handoff (no model constructors)", () => {
     expect(owner.engine.handoffSavedIdleSpeech.mock.calls[0]?.[0].target).toEqual({ kind: "paused-job", jobId: "b".repeat(32),
       traceId: "e".repeat(32), checkpointId: "c".repeat(32), bindingId: "d".repeat(64) });
     expect(JSON.parse(await readFile(path, "utf8"))).toEqual({ brain_id: "brain-idle" });
+  });
+
+  it("claims chat foreground only after the actual active idle boundary settles", async () => {
+    const { owner } = await inertOwner();
+    let finish!: () => void;
+    owner.idleFlights.set("brain-idle", { requestId: "actual-idle-request",
+      settled: new Promise<void>(resolve => { finish = resolve; }) });
+    owner.engine.steerIdleSpeech.mockImplementation(async (control: IdleSpeechSteer) => ({ ...control,
+      format: "omni-idle-speech-steer-ack", status: "requested" }));
+    const beforeSavedCursor = vi.fn(async () => { await owner.engine.claimForeground("brain-idle"); });
+    const pending = native.settleIdleForHuman.call(owner, "brain-idle", "human-successor", "a".repeat(64),
+      undefined, beforeSavedCursor);
+    await vi.waitFor(() => expect(owner.engine.steerIdleSpeech).toHaveBeenCalledOnce());
+    expect(beforeSavedCursor).not.toHaveBeenCalled();
+    expect(owner.engine.claimForeground).not.toHaveBeenCalled();
+    finish(); await pending;
+    expect(beforeSavedCursor).toHaveBeenCalledOnce();
+    expect(owner.engine.claimForeground).toHaveBeenCalledExactlyOnceWith("brain-idle");
   });
 
   it("refuses an unverifiable committed parent before accepting the successor", async () => {

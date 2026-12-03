@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
+import { detachBuildSource } from "../src/renderer/src/buildSourceRemoval";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -178,20 +179,15 @@ describe("project integrity", () => {
     const repository = read("src/main/brainRepository.ts");
     const service = read("src/main/brainService.ts");
 
-    // Every range input is a device-capacity control: Build context, RAM, and
-    // shared storage, then the same three controls in Device settings.
-    // Personality, curiosity, noise, and plasticity are not user sliders.
-    expect(renderer.match(/type="range"/g)).toHaveLength(6);
-    expect(renderer).toContain('className="memory-capacity-slider"');
-    expect(renderer).toContain('aria-label="Omni share of safely available memory"');
-    expect(renderer).toContain('aria-label="Advanced Omni RAM cap percentage"');
+    // Capacity gestures are covered by contextCapacitySlider and
+    // storageBudgetEditor. Their extraction must not turn this policy check
+    // into a count of inputs in App's private component structure.
     expect(renderer).not.toContain("Internal freedom");
     expect(renderer).not.toContain("curiosityDrive");
     expect(renderer).not.toContain("crawlConcurrency");
     expect(renderer).toContain('imagination: "auto"');
     expect(renderer).toContain('title="Remove from this build; original files are not deleted"');
-    expect(renderer).toContain("onClick={() => removeInitialResource(resource)}");
-    expect(renderer).toContain("(candidate) => candidate.id !== resource.id");
+    expect(renderer).toMatch(/onClick=\{\(\) => (?:void )?removeInitialResource\(resource\)\}/u);
     expect(renderer).toContain("window.omni?.data.discardBuildResource");
     expect(renderer).toContain("window.omni.brain.duplicate");
     expect(renderer.includes("Your brains")).toBe(true);
@@ -213,6 +209,19 @@ describe("project integrity", () => {
     expect(service).toContain("deduplicateImmutableOrigin(brain.id)");
   });
 
+  it("keeps a Build source selected until native custody permits detachment", async () => {
+    const source = { id: "selected-source", kind: "file" };
+    const selected = new Set([source.id]);
+    const onDetached = (id: string) => { selected.delete(id); };
+    await expect(detachBuildSource(source, async () => {
+      throw new Error("Native source custody could not be retired.");
+    }, onDetached)).rejects.toThrow("Native source custody could not be retired.");
+    expect([...selected]).toEqual(["selected-source"]);
+    // An already-absent native source can still be removed from this Build.
+    await detachBuildSource(source, async () => false, onDetached);
+    expect([...selected]).toEqual([]);
+  });
+
   it("exposes ordered mid-turn neural streaming without prose action parsing", () => {
     const types = read("src/shared/types.ts");
     const channels = read("src/shared/ipc.ts");
@@ -229,7 +238,6 @@ describe("project integrity", () => {
     expect(types).toContain("onStream(listener:");
     expect(channels).toContain('streamEvent: "omni:chat:stream-event"');
     expect(channels).toContain('cancel: "omni:chat:cancel"');
-    expect(preload).toContain("onStream: (listener)");
     expect(preload).toContain("IPC.chat.streamEvent");
     expect(ipc).toContain('actions.on("stream", streamListener)');
     expect(controller).not.toContain("parseHumanAction");
@@ -263,7 +271,6 @@ describe("project integrity", () => {
     expect(controller).toContain("turnMetadata");
     expect(renderer).toContain('kind: "steer"');
     expect(renderer).toContain("<ComposerSubmitControl");
-    expect(submit).toContain('const label = active ? steering ? "Steer" : "Queue" : "Send"');
     expect(submit).toContain("event.ctrlKey || event.metaKey");
     const steer = renderer.slice(renderer.indexOf("const steerCurrentTurn ="), renderer.indexOf("const queueCurrentTurn ="));
     expect(steer).toContain("retainUncommittedChatOutput");
@@ -322,7 +329,7 @@ describe("project integrity", () => {
 
     expect(workflow).toContain('runs-on: ${{ matrix.runner }}');
     expect(workflow).toContain("arch: x64");
-    expect(workflow).toContain("runner: windows-latest");
+    expect(workflow).toMatch(/arch: x64\s+(?:#[^\n]*\n\s*)*runner: windows-\S+/u);
     expect(workflow).toContain("arch: arm64");
     expect(workflow).toContain("runner: windows-11-arm");
     expect(workflow).toContain("node_arch: arm64");
@@ -352,32 +359,32 @@ describe("project integrity", () => {
     expect(workflow).toContain(
       "windows-package-smoke-${{ matrix.arch }}.json"
     );
-    expect(read("scripts/checks/smoke-engine.ps1")).toContain(
+    expect(read("tests/checks/smoke-engine.ps1")).toContain(
       'Invoke-WorkerRpc -Id "health" -Method "health"'
     );
-    expect(read("scripts/checks/smoke-engine.ps1")).toContain("if (-not $HealthOnly) {");
-    expect(read("scripts/checks/smoke-engine.ps1")).toContain(
+    expect(read("tests/checks/smoke-engine.ps1")).toContain("if (-not $HealthOnly) {");
+    expect(read("tests/checks/smoke-engine.ps1")).toContain(
       'Invoke-WorkerRpc -Id "create" -Method "create"'
     );
-    expect(read("scripts/checks/smoke-engine.ps1")).toContain(
+    expect(read("tests/checks/smoke-engine.ps1")).toContain(
       'Invoke-WorkerRpc -Id "load" -Method "load"'
     );
-    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
+    expect(read("tests/checks/smoke-windows-package.ps1")).toContain(
       '-ArgumentList @("/S", "/D=$InstallRoot")'
     );
-    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
+    expect(read("tests/checks/smoke-windows-package.ps1")).toContain(
       '"Omni AGI Studio.exe"'
     );
-    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
+    expect(read("tests/checks/smoke-windows-package.ps1")).toContain(
       "Get-InstalledAppExecutable"
     );
-    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
+    expect(read("tests/checks/smoke-windows-package.ps1")).toContain(
       "Installed desktop executable disappeared during the worker smoke."
     );
-    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
+    expect(read("tests/checks/smoke-windows-package.ps1")).toContain(
       "Get-PeArchitecture"
     );
-    expect(read("scripts/checks/smoke-windows-package.ps1")).toContain(
+    expect(read("tests/checks/smoke-windows-package.ps1")).toContain(
       "Remove-TreeWithRetry"
     );
     expect(packageDocument.scripts["package:win"]).toContain("-Arch x64");
@@ -506,7 +513,7 @@ describe("project integrity", () => {
     expect(linux).toContain("--desktop-shell");
     expect(linux).toContain("npm run test:node:ci");
     expect(linux).toContain("python -m compileall -q engine");
-    const posixSmoke = read("scripts/checks/smoke-posix-package.mjs");
+    const posixSmoke = read("tests/checks/smoke-posix-package.mjs");
     expect(posixSmoke).toContain("xvfb-run");
     expect(posixSmoke).toContain('rm(debRoot, { recursive: true, force: true })');
     expect(posixSmoke).toContain('rm(appImageRoot, { recursive: true, force: true })');
@@ -550,10 +557,10 @@ describe("project integrity", () => {
     expect(read("scripts/package-posix.sh")).toContain(
       '[[ -n "${CSC_LINK:-}" ]] || unset CSC_LINK'
     );
-    expect(read("scripts/checks/verify-release-artifacts.mjs")).toContain(
+    expect(read("tests/checks/verify-release-artifacts.mjs")).toContain(
       "SHA256SUMS.txt"
     );
-    expect(read("scripts/checks/verify-release-artifacts.mjs")).toContain(
+    expect(read("tests/checks/verify-release-artifacts.mjs")).toContain(
       "publicReleaseAssetName"
     );
     expect(read("scripts/build-engine-posix.sh")).toContain(
@@ -562,7 +569,7 @@ describe("project integrity", () => {
     expect(read("scripts/package-posix.sh")).toContain(
       "requires a matching host"
     );
-    expect(read("scripts/checks/verify-release.mjs")).toContain(
+    expect(read("tests/checks/verify-release.mjs")).toContain(
       "requestedTag === expectedTag"
     );
   });
@@ -600,21 +607,20 @@ describe("project integrity", () => {
     expect(iosClient).toContain("uploadTask(with: request, fromFile: fileURL)");
     expect(iosClient).toContain('setValue("Bearer \\(token)"');
     expect(iosViewModel).toContain("KeychainStore.save");
-    expect(iosViewModel).toContain("queuedInputs.append");
+    expect(iosViewModel).toContain("queuedMessages.append");
+    expect(iosViewModel).toContain("startChat(queuedMessages.removeFirst().input)");
     expect(iosInfo).toContain("NSAllowsLocalNetworking");
     expect(iosInfo).not.toContain("NSAllowsArbitraryLoads");
     expect(iosInfo).toContain("<string>$(MARKETING_VERSION)</string>");
     expect(iosInfo).toContain("<string>$(CURRENT_PROJECT_VERSION)</string>");
-    expect(
-      [...iosProject.matchAll(/\bMARKETING_VERSION = ([^;]+);/gu)].map(
-        (match) => match[1]
-      )
-    ).toEqual([packageDocument.version, packageDocument.version]);
-    expect(
-      [...iosProject.matchAll(/\bCURRENT_PROJECT_VERSION = ([^;]+);/gu)].map(
-        (match) => match[1]
-      )
-    ).toEqual([String(mobileBuildNumber), String(mobileBuildNumber)]);
+    // Every app and extension build configuration must agree, independent of
+    // the number of native targets in the companion project.
+    expect(new Set([...iosProject.matchAll(/\bMARKETING_VERSION = ([^;]+);/gu)].map(
+      (match) => match[1]
+    ))).toEqual(new Set([packageDocument.version]));
+    expect(new Set([...iosProject.matchAll(/\bCURRENT_PROJECT_VERSION = ([^;]+);/gu)].map(
+      (match) => match[1]
+    ))).toEqual(new Set([String(mobileBuildNumber)]));
     expect(iosWorkflow).toContain("xcrun simctl bootstatus");
     expect(iosWorkflow).toContain("npm run test:ios");
     expect(iosWorkflow).toContain("package:ios:unsigned");

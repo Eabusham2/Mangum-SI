@@ -80,15 +80,15 @@ else
   STAGED_IPA="$TASK_TEMP/$(basename "$ARTIFACT")"
   (cd "$TASK_TEMP" && /usr/bin/zip -qry "$STAGED_IPA" Payload)
   if [[ "$MODE" == "signed" ]]; then
-    python3 -I "$REPO_ROOT/scripts/checks/inspect-ios-broadcast.py" "$STAGED_IPA" \
+    python3 -I "$REPO_ROOT/tests/checks/inspect-ios-broadcast.py" "$STAGED_IPA" \
       --signed-team "$OMNI_IOS_TEAM_ID" --host-entitlements "$TASK_TEMP/host-entitlements.plist" \
       --extension-entitlements "$TASK_TEMP/broadcast-entitlements.plist"
   else
-    python3 -I "$REPO_ROOT/scripts/checks/inspect-ios-broadcast.py" "$STAGED_IPA"
+    python3 -I "$REPO_ROOT/tests/checks/inspect-ios-broadcast.py" "$STAGED_IPA"
   fi
 fi
 
-node "$REPO_ROOT/scripts/checks/verify-packaged-compliance.mjs" \
+node "$REPO_ROOT/tests/checks/verify-packaged-compliance.mjs" \
   --repo-root "$REPO_ROOT" \
   --platform ios \
   --artifact "${STAGED_IPA:-$ARTIFACT}"

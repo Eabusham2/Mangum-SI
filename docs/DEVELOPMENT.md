@@ -62,7 +62,7 @@ When running locally, the main process also accepts `OMNI_GOOGLE_WORKSPACE_CLIEN
 | `mobile/android/`, `mobile/ios/` | Native companion apps |
 | `catalog/`, `tools/` | Catalog and tool declarations |
 | `tests/` | All test suites and their fixtures: desktop, engine, publisher, and mobile |
-| `scripts/checks/` | Test runners and packaging, smoke, and release checks |
+| `tests/checks/` | Test runners and packaging, smoke, and release checks |
 | `docs/` | Manuals and technical references |
 | `docs/development/` | Internal implementation and evidence boundaries |
 
@@ -80,7 +80,7 @@ The full Node and Python suites are available through `npm run test:node` and `n
 Desktop source/unit suites live directly in `tests/`, browser suites in
 `tests/e2e/`, Python engine suites in `tests/engine/`, and material-publisher
 checks in `tests/publisher/`. Android and iOS suites live in `tests/mobile/`;
-Gradle and Xcode reference those locations. Test runners are in `scripts/checks/`.
+Gradle and Xcode reference those locations. Test runners are in `tests/checks/`.
 Opt-in engine benchmarks and diagnostic probes are in `tests/engine/tools/`;
 they are not part of normal test discovery.
 

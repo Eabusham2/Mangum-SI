@@ -1,8 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
-import { verifyReleaseTagBinding } from "../release-tag-state.mjs";
-import { stableReleaseVersion } from "../release-version-policy.mjs";
-import { stableWindowsReleaseMode } from "../windows-arm64-release-mode.mjs";
+import { verifyReleaseTagBinding } from "../../scripts/release-tag-state.mjs";
+import { stableReleaseVersion } from "../../scripts/release-version-policy.mjs";
+import { stableWindowsReleaseMode } from "../../scripts/windows-arm64-release-mode.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));
@@ -161,19 +161,19 @@ try {
 }
 
 const packagedComplianceVerifier = await readFile(
-  "scripts/checks/verify-packaged-compliance.mjs",
+  "tests/checks/verify-packaged-compliance.mjs",
   "utf8"
 );
 const releaseArtifactVerifier = await readFile(
-  "scripts/checks/verify-release-artifacts.mjs",
+  "tests/checks/verify-release-artifacts.mjs",
   "utf8"
 );
 const posixPackageSmoke = await readFile(
-  "scripts/checks/smoke-posix-package.mjs",
+  "tests/checks/smoke-posix-package.mjs",
   "utf8"
 );
 const windowsPackageSmoke = await readFile(
-  "scripts/checks/smoke-windows-package.ps1",
+  "tests/checks/smoke-windows-package.ps1",
   "utf8"
 );
 const mobileReleaseRecorder = await readFile(
@@ -697,7 +697,7 @@ for (const [path, job] of [
   [".github/workflows/release.yml", "windows"]
 ]) {
   const gate = workflowStep(path, job, "Test native Windows encoded audio without a brain");
-  requireValue(gate.includes("run: python -I scripts/checks/run-windows-live-audio-tests.py") &&
+  requireValue(gate.includes("run: python -I tests/checks/run-windows-live-audio-tests.py") &&
     !/^\s+(?:if|continue-on-error):/mu.test(gate),
     `${path} ${job} must require the real Win32 encoded-audio gate for every Windows worker.`);
 }

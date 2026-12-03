@@ -91,7 +91,7 @@ jobs:
 
       - name: Test native Windows encoded audio without a brain
         timeout-minutes: 2
-        run: python -I scripts/checks/run-windows-live-audio-tests.py
+        run: python -I tests/checks/run-windows-live-audio-tests.py
 
       - name: Test desktop app
         run: npm run test:node:ci
@@ -118,7 +118,7 @@ jobs:
         if: matrix.worker_arch == 'x64'
         shell: pwsh
         run: |
-          ./scripts/checks/smoke-engine.ps1 `
+          ./tests/checks/smoke-engine.ps1 `
             -Executable ./engine-dist/omni-engine/omni-engine.exe `
             -BrainRoot "${{ runner.temp }}/omni-worker-${{ matrix.arch }}" `
             -HealthOnly
@@ -139,7 +139,7 @@ jobs:
           OMNI_EXPECT_SIGNED: "0"
         shell: pwsh
         run: |
-          ./scripts/checks/smoke-windows-package.ps1 `
+          ./tests/checks/smoke-windows-package.ps1 `
             -Arch "${{ matrix.arch }}" `
             -ExpectedWorkerArch "${{ matrix.worker_arch }}" `
             -ReleaseRoot ./release

@@ -22,7 +22,7 @@ describe("catalog JSON line endings versus exact policy evidence", () => {
 
   it("keeps exact policy-source restoration narrow and hashes parsed manifest in both verifiers", async () => {
     const [manifestSource, compliance, release, windows, attributes] = await Promise.all([
-      readFile("src/main/videoRuntimeManifest.ts", "utf8"), readFile("scripts/checks/verify-packaged-compliance.mjs", "utf8"),
+      readFile("src/main/videoRuntimeManifest.ts", "utf8"), readFile("tests/checks/verify-packaged-compliance.mjs", "utf8"),
       readFile(".github/workflows/release.yml", "utf8"), readFile(".github/workflows/windows.yml", "utf8"),
       readFile(".gitattributes", "utf8")
     ]);

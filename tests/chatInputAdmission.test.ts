@@ -40,13 +40,20 @@ describe("user chat input admission", () => {
 
   it("blocks Send, Queue and Steer before receipts while retaining the large draft", () => {
     const app = readFileSync(new URL("../src/renderer/src/App.tsx", import.meta.url), "utf8");
-    expect(app).toContain("disabled={!input.trim() || !window.omni || !draftCapacity.fits}");
-    expect(app.match(/disabled=\{!draftCapacity\.fits\}/g)?.length).toBe(2);
-    expect(app).toContain('id="chat-input-capacity-error"');
-    const steer = app.slice(app.indexOf("const steerCurrentTurn ="), app.indexOf("const queueCurrentTurn ="));
-    expect(steer.indexOf("chatInputCapacity(")).toBeLessThan(steer.indexOf("persistDeliveryReceipt("));
+    for (const [start, end, sideEffect] of [
+      ["const send = async (", "const approvePendingTool = async", "taskAttachmentDraft.take()"],
+      ["const steerCurrentTurn =", "const queueCurrentTurn =", "persistDeliveryReceipt("],
+      ["const queueCurrentTurn =", "const isLearnCommand =", "clearSubmittedChatDraft("]
+    ] as const) {
+      const handler = app.slice(app.indexOf(start), app.indexOf(end));
+      const admission = handler.indexOf("chatInputCapacity(");
+      expect(admission, `${start} must check capacity`).toBeGreaterThanOrEqual(0);
+      expect(handler.indexOf("!capacity.fits"), `${start} must reject before ${sideEffect}`).toBeGreaterThan(admission);
+      expect(handler.indexOf(sideEffect), `${start} must retain its draft until admission`).toBeGreaterThan(handler.indexOf("!capacity.fits"));
+    }
     const host = readFileSync(new URL("../src/main/brainService.ts", import.meta.url), "utf8");
     const chat = host.slice(host.indexOf("  async chat("), host.indexOf("  async chatUnlocked("));
+    expect(chat.indexOf("chatInputCapacity(")).toBeGreaterThanOrEqual(0);
     expect(chat.indexOf("chatInputCapacity(")).toBeLessThan(chat.indexOf("claimForeground"));
   });
 });

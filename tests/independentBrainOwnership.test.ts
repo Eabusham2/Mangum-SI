@@ -20,7 +20,7 @@ function fixture() {
     activeRuntimeEpoch: vi.fn(() => epoch), releaseActiveRuntime: vi.fn(),
     admitRuntime: vi.fn(async () => ({ epoch, previousBytes: null, selectedBytes: 1000 }))
   };
-  const repository = { root: "/inert-no-brain", brainDirectory: (id: string) => `/inert-no-brain/${id}`,
+  const repository = { root: "/inert-no-brain", configureUltraPortability: vi.fn(), brainDirectory: (id: string) => `/inert-no-brain/${id}`,
     get: vi.fn(async (id: string) => ({ id, config: DEFAULT_CONFIG })) };
   const service = new BrainService(repository as unknown as BrainRepository, engine as unknown as EngineSupervisor,
     undefined, undefined, registry as unknown as SharedResourceRegistry);
@@ -71,7 +71,7 @@ describe("independent brain host ownership", () => {
       .admitRuntimePlan("a", { ...DEFAULT_CONFIG, storagePoolBytes: 5000 }, plan);
     expect(f.engine.prepareBrainOwner).toHaveBeenCalledExactlyOnceWith("a");
     expect(f.registry.admitRuntime).toHaveBeenCalledWith("a", 5000, 1000, { mode: "auto", physicalCeilingBytes: 2000,
-      availableRamBytes: 900, minimumAdditionalBytes: 150, minimumBudgetBytes: 150, demandBytes: 520 });
+      availableRamBytes: 900, minimumAdditionalBytes: 150, minimumBudgetBytes: 150, demandBytes: 520 }, undefined, undefined);
     expect(f.engine.prepareBrainOwner.mock.invocationCallOrder[0]).toBeLessThan(f.registry.admitRuntime.mock.invocationCallOrder[0]!);
   });
   it("reads runtime health only from the requested brain, never the metadata worker", async () => {

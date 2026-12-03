@@ -1096,11 +1096,40 @@ describe("mobile companion gateway", () => {
         sampledTokens: 0, publishedTokens: 0, phase: "native-text-token-boundary", exactSupportedResume: true }
     };
     const checkpoint = await fetchStage("review checkpoint", resumeUrl, { headers: authorization });
-    expect(await checkpoint.json()).toEqual({ schemaVersion: 1, resume: { turnId: "saved-turn", checkpointId: "a".repeat(32) } });
+    const firstReview = await checkpoint.json();
+    expect(firstReview).toMatchObject({ schemaVersion: 1, resume: null, turnReview: {
+      page: 1, pageCount: expect.any(Number), disclosure: expect.stringContaining("Continue the saved turn")
+    } });
+    expect(firstReview.turnReview.pageCount).toBeGreaterThan(1);
     const postResume = (checkpointId: string) => fetchStage("resume checkpoint", resumeUrl, {
       method: "POST", headers: { ...authorization, "content-type": "application/json" },
       body: JSON.stringify({ turnId: "saved-turn", checkpointId })
     });
+    const reviewDisclosures: string[] = [];
+    const approveCheckpoint = async (initial?: typeof firstReview) => {
+      let preview = initial ?? await (await fetchStage("inspect exact saved turn", resumeUrl, { headers: authorization })).json();
+      const resumedBefore = resumed.length, sentBefore = actions.sent.length;
+      while (preview.turnReview) {
+        const page = preview.turnReview;
+        reviewDisclosures.push(page.disclosure);
+        const body = { reviewId: page.id, pageSha256: page.pageSha256, confirmed: true };
+        const confirm = () => fetchStage("confirm exact saved-turn page", `${resumeUrl}/review`, {
+          method: "POST", headers: { ...authorization, "content-type": "application/json" }, body: JSON.stringify(body)
+        });
+        const response = await confirm();
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ schemaVersion: 1, status: page.page < page.pageCount ? "more" : "approved" });
+        expect(resumed).toHaveLength(resumedBefore);
+        expect(actions.sent).toHaveLength(sentBefore);
+        expect((await confirm()).status).toBe(409);
+        preview = await (await fetchStage("inspect next exact saved-turn page", resumeUrl, { headers: authorization })).json();
+        if (page.page < page.pageCount) expect(preview.turnReview.page).toBe(page.page + 1);
+      }
+      return preview;
+    };
+    expect((await postResume("a".repeat(32))).status).toBe(409);
+    expect(await approveCheckpoint(firstReview)).toEqual({ schemaVersion: 1, resume: { turnId: "saved-turn", checkpointId: "a".repeat(32) } });
+    expect(reviewDisclosures.join("")).toContain("🧠 retained");
     expect((await postResume("c".repeat(32))).status).toBe(409);
     saved.hostAttached = true;
     expect((await postResume("a".repeat(32))).status).toBe(409);
@@ -1132,7 +1161,8 @@ describe("mobile companion gateway", () => {
       resumeCompatibility: { compatible: true }, inheritedExecutions: queue };
     saved = null;
     const exact = { turnId: inheritedTurn, checkpointId: inheritedCheckpoint, executionId };
-    expect(await (await inspectInherited()).json()).toEqual({ schemaVersion: 1, resume: exact });
+    expect((await requestInherited(exact)).status).toBe(409);
+    expect(await approveCheckpoint()).toEqual({ schemaVersion: 1, resume: exact });
     expect((await requestInherited({ ...exact, executionId: "1".repeat(64) })).status).toBe(409);
     expect((await requestInherited({ turnId: inheritedTurn, checkpointId: inheritedCheckpoint })).status).toBe(409);
     const secondEntry = { ...entry, id: "1".repeat(64), turnId: "other-ancestral-turn", publishedText: "Second retained prefix. " };
@@ -1153,7 +1183,10 @@ describe("mobile companion gateway", () => {
     const originalInherited = inheritedSaved;
     inheritedSaved = { ...originalInherited, priorActions: [{ kind: "tool", source: "brain", toolId: "fixture.external",
       action: "review", arguments: {} }] };
-    expect((await inspectInherited()).status).toBe(409);
+    const historicalActions = await inspectInherited();
+    expect(historicalActions.status).toBe(200);
+    expect(await historicalActions.json()).toMatchObject({ resume: null,
+      turnReview: { disclosure: expect.stringContaining("fixture.external") } });
     expect((await requestInherited(exact)).status).toBe(409);
     inheritedSaved = originalInherited;
     filesReviewedForInherited = false;
@@ -1168,6 +1201,8 @@ describe("mobile companion gateway", () => {
     expect(actions.sent).toHaveLength(beforeInheritedSend);
     replaceInheritedOnAdmission = false;
     const rechecked = { ...exact, checkpointId: "e".repeat(32) };
+    expect((await requestInherited(rechecked)).status).toBe(409);
+    expect(await approveCheckpoint()).toEqual({ schemaVersion: 1, resume: rechecked });
     const resumedInherited = (await (await requestInherited(rechecked)).text()).trim().split("\n").map(line => JSON.parse(line));
     expect(resumedInherited[0]).toMatchObject({ type: "resumed-prefix", turnId: inheritedTurn, reset: true, text: "Retained public prefix. " });
     expect(resumedInherited.at(-1)).toMatchObject({ type: "result", turnId: inheritedTurn });
@@ -1179,13 +1214,13 @@ describe("mobile companion gateway", () => {
     expect((await requestInherited(rechecked)).status).toBe(409);
     expect((await inspectInherited()).status).toBe(409);
     inheritedSaved = { ...inheritedSaved, companionResuspensionSha256: "3".repeat(64) };
-    expect(await (await inspectInherited()).json()).toEqual({ schemaVersion: 1, resume: secondExact });
+    expect(await approveCheckpoint()).toEqual({ schemaVersion: 1, resume: secondExact });
     replaceCompanionProofOnAdmission = true;
     const changedProof = (await (await requestInherited(secondExact)).text()).trim().split("\n").map(line => JSON.parse(line));
     expect(changedProof).toEqual([expect.objectContaining({ type: "error", turnId: secondExact.turnId })]);
     expect(actions.sent).toHaveLength(beforeInheritedSend + 1);
     replaceCompanionProofOnAdmission = false;
-    expect(await (await inspectInherited()).json()).toEqual({ schemaVersion: 1, resume: secondExact });
+    expect(await approveCheckpoint()).toEqual({ schemaVersion: 1, resume: secondExact });
     const nextInherited = (await (await requestInherited(secondExact)).text()).trim().split("\n").map(line => JSON.parse(line));
     expect(nextInherited[0]).toMatchObject({ type: "resumed-prefix", turnId: secondExact.turnId, text: "Second retained prefix. " });
     expect(nextInherited.at(-1)).toMatchObject({ type: "result", turnId: secondExact.turnId });

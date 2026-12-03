@@ -2514,6 +2514,15 @@ export class MainChatResultCustody {
     if (kind === "live-review") this.#reviewLifetimes.add(hold);
     return hold;
   }
+  /** Only this completed Core's exact already-ending review receipt may drain
+   * after Service retired its live owner. No source, copy or epoch is reopened. */
+  requireEndedReviewCleanup(hold: ChatOutputReviewHold, expectation: ChatOutputReceiveExpectation): void {
+    const held = reviewHoldRecords.get(hold);
+    if (!mainCustodians.has(this) || !this.#ended || !(hold instanceof ChatOutputReviewHold) || !held ||
+        held.kind !== "ending-cleanup" || held.originalCore.deref() !== this || this.input.expectation !== expectation ||
+        held.expectation.deref() !== expectation || held.originalResult.deref() !== this.#result)
+      throw new Error("Reply cleanup has no actual ended review cleanup receipt.");
+  }
   /** Exact same-hold ACK retry only: no source/lease/epoch read after resource
    * retirement. Live release awaits real finish; ending cleanup acknowledges
    * only its review receipt and never self-awaits the original writer waiter. */

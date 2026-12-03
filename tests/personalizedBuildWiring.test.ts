@@ -32,7 +32,7 @@ function plannerHarness() {
   const estimate = vi.fn(async () => ({ bytes: 73, revision: 7, sha256: "a".repeat(64) }));
   const plan = vi.fn(async (_request: WorkingMemoryPlanRequest, _options?: unknown) => ({ allowed: false, blockers: [STOP] } as WorkingMemoryResourcePlan));
   const repository = { get: vi.fn(), create: vi.fn(() => { throw new Error("No brain may be created in this suite"); }) };
-  const host = { repository, resourcePlanner: { plan }, personalizedBuildMaterials: { estimate }, requireRuntimeAdmissionOpen: vi.fn(),
+  const host = { repository, engine: { independentBrainWorkers: false }, resourcePlanner: { plan }, personalizedBuildMaterials: { estimate }, requireRuntimeAdmissionOpen: vi.fn(),
     buildPersistenceAttempts: new WeakSet(), sharedResources: { requireSynchronized: vi.fn() } } as unknown as BrainService;
   return { host, estimate, plan, repository };
 }
@@ -86,10 +86,11 @@ describe("current personalized Build host wiring without brain execution", () =>
     const materials = { validatePrepared: vi.fn(async () => null), stage: vi.fn(async () => material), retire: vi.fn(async () => undefined) };
     const initialization = { create: vi.fn(async (value: CreateBrainRequest) => { prepared = value; throw new Error(STOP); }) };
     const service = { requireRuntimeAdmissionOpen: vi.fn(), hasBuildPersistenceStarted: vi.fn(() => false) };
+    const buildSelections = { isMobileSelection: vi.fn(async () => false), get: vi.fn(async () => ({ state: "selected" })) };
     const request: CreateBrainRequest = { config: { ...DEFAULT_CONFIG, personalized: true }, personalized: true,
       initialResources: [{ kind: "selection", selectionId: "ordinary" }] };
-    const handler = ipcHandler("IPC.brain.create", { service, dependencies: { personalizedBuildMaterials: materials, buildSelections: { get: vi.fn(async () => ({ state: "selected" })) } },
-      initialization, isRecord: (value: unknown) => Boolean(value && typeof value === "object" && !Array.isArray(value)),
+    const handler = ipcHandler("IPC.brain.create", { service, dependencies: { personalizedBuildMaterials: materials, buildSelections },
+      buildSelections, initialization, isRecord: (value: unknown) => Boolean(value && typeof value === "object" && !Array.isArray(value)),
       personalizedBuildChoice, senderWindow: () => ({ isDestroyed: () => true }) });
     await expect(handler({}, request)).rejects.toThrow(STOP);
     expect(materials.validatePrepared).toHaveBeenCalledExactlyOnceWith({ personalized: false, initialResources: request.initialResources });
@@ -106,7 +107,7 @@ describe("current personalized Build host wiring without brain execution", () =>
     const jobs = { startBuildResource: vi.fn() }, symbols = { dependencies, buildSelections, jobs,
       requireId: (value: string) => value, isRecord: (value: unknown) => Boolean(value && typeof value === "object"), requireNewLearningRequestPolicy: vi.fn() };
     expect(await ipcHandler("IPC.data.listBuildResources", symbols)()).toEqual([ordinary]);
-    expect(() => ipcHandler("IPC.data.discardBuildResource", symbols)({}, privateId)).toThrow(/private personalized/i);
+    await expect(ipcHandler("IPC.data.discardBuildResource", symbols)({}, privateId)).rejects.toThrow(/private personalized/i);
     await expect(ipcHandler("IPC.data.startBuildResource", symbols)({}, { brainId: "not-a-real-brain", selectionId: privateId })).rejects.toThrow(/owned initial-learning Build/);
     expect(buildSelections.delete).not.toHaveBeenCalled(); expect(buildSelections.get).not.toHaveBeenCalled(); expect(jobs.startBuildResource).not.toHaveBeenCalled();
   });

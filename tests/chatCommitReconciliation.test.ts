@@ -7,6 +7,7 @@ import { BrainRepository } from "../src/main/brainRepository";
 import { BrainService } from "../src/main/brainService";
 import type { EngineSupervisor } from "../src/main/engineSupervisor";
 import { DEFAULT_CONFIG } from "../src/shared/types";
+import { loadFixtureInstance } from "./fixtures/loadedInstance";
 
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -208,6 +209,7 @@ describe("atomic neural chat commit reconciliation", () => {
     const requestStream = vi.fn(async () => { throw new Error("No new decode is permitted."); });
     const claimForeground = vi.fn();
     const service = new BrainService(repository, { request, requestStream, claimForeground } as unknown as EngineSupervisor);
+    await loadFixtureInstance(service, brain.id);
     const first = await service.chat(brain.id, input, undefined, undefined, turnId);
     const second = await service.chat(brain.id, input, undefined, undefined, turnId);
     expect(first.brainMessage.content).toBe(answer);
@@ -257,6 +259,7 @@ describe("atomic neural chat commit reconciliation", () => {
       } as unknown as EngineSupervisor
     );
 
+    await loadFixtureInstance(service, brain.id);
     const result = await service.chat(
       brain.id,
       input,
@@ -373,6 +376,7 @@ describe("atomic neural chat commit reconciliation", () => {
       } as unknown as EngineSupervisor
     );
 
+    await loadFixtureInstance(service, brain.id);
     const first = await service.chat(brain.id, input, undefined, undefined, turnId);
     const replay = await service.chat(brain.id, input, undefined, undefined, turnId);
 
@@ -412,6 +416,7 @@ describe("atomic neural chat commit reconciliation", () => {
       throw new Error(`Unexpected worker method: ${method}`);
     }), requestStream } as unknown as EngineSupervisor;
     const service = new BrainService(repository, engine);
+    await loadFixtureInstance(service, brain.id);
     for (const result of [await service.chat(brain.id, input, undefined, undefined, turnId),
       await service.chat(brain.id, input, undefined, undefined, turnId)]) {
       expect(result.generationEnd).toBe("no-reply");
@@ -438,6 +443,7 @@ describe("atomic neural chat commit reconciliation", () => {
       await writeFile(join(repository.brainDirectory(brain.id), "engine", "brain.json"), JSON.stringify(state), "utf8");
       throw new Error("simulated acknowledgement loss after atomic no-reply commit");
     }) } as unknown as EngineSupervisor);
+    await loadFixtureInstance(service, brain.id);
     const recovered = await service.chat(brain.id, input, undefined, undefined, turnId);
     expect(recovered).toMatchObject({ generationEnd: "no-reply", humanMessage: { content: input },
       brainMessage: { content: "", generationEnd: "no-reply" } });
@@ -452,7 +458,7 @@ describe("atomic neural chat commit reconciliation", () => {
     ]);
     expect((await repository.recentConversationEvidence(brain.id)).flatMap((entry) => entry.trace ? [entry.trace.id] : []))
       .toEqual([traceId]);
-    expect(request.mock.calls.map(([method]) => method)).toEqual(["load"]);
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("recovers an exact already-committed quiet-wait identity on open and restart (host metadata only)", async () => {
@@ -518,6 +524,7 @@ describe("atomic neural chat commit reconciliation", () => {
       } as unknown as EngineSupervisor
     );
 
+    await loadFixtureInstance(service, brain.id);
     await expect(
       service.chat(brain.id, input, controller.signal, undefined, turnId)
     ).rejects.toMatchObject({ name: "AbortError" });

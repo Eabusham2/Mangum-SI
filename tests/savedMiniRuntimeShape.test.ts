@@ -42,18 +42,19 @@ function safeTensor(metadata: Record<string, string>, fields: Record<string, num
 
 // Standalone journal-wire fixture: no app worker, real brain directory or learned tensor contents.
 async function fixture(coreNative = true, learnedMemory = false, context: {
-  born?: number; active?: number; generation?: number | string; generationDecimal?: boolean; retained?: number; ownedDirectory?: true;
+  born?: number; active?: number; generation?: number | string; generationDecimal?: boolean; retained?: number; ownedDirectory?: true; layers?: number;
 } = {}) {
-  const native = context.born === undefined ? descriptor : makeMiniNativeArchitecture({ ...shape, maxSequenceLength: context.born }, "micro");
+  const native = context.born === undefined && context.layers === undefined ? descriptor : makeMiniNativeArchitecture({ ...shape,
+    maxSequenceLength: context.born ?? shape.maxSequenceLength, layers: context.layers ?? shape.layers }, "micro");
   const repositoryRoot = await mkdtemp(join(tmpdir(), "omni-saved-mini-shape-")); roots.push(repositoryRoot);
   const root = context.ownedDirectory ? join(repositoryRoot, brainId) : repositoryRoot;
   const engine = join(root, "engine"), state = join(engine, "state"), rootPath = join(engine, "brain.json");
   await mkdir(join(state, "blobs"), { recursive: true });
-  const fields: Record<string, number> = { "forest.decoder.language_head.owner._mini_packed_weights": 34_392,
-    "forest.decoder.language_head.owner._mini_fp32_masters": 366_720, memory_topology: 2 };
+  const fields: Record<string, number> = { "forest.decoder.language_head.owner._mini_packed_weights": native.sizing.artifactPayloadBytes,
+    "forest.decoder.language_head.owner._mini_fp32_masters": native.sizing.trainingMasterBytes, memory_topology: 2 };
   if (learnedMemory) {
-    fields["memory.vectors.fixture._mini_fp16_values"] = 16;
-    fields["memory.vectors.fixture._mini_fp32_masters"] = 32;
+    fields["memory.vectors.0._mini_fp16_values"] = 16;
+    fields["memory.vectors.0._mini_fp32_masters"] = 32;
   }
   const coreFile = safeTensor({ format: coreNative ? "omni-mini-native-host-1" : "omni-mutable-state-blob",
     plan: digest(canonicalBasicData(native.constructorPlan)),
@@ -84,7 +85,7 @@ async function fixture(coreNative = true, learnedMemory = false, context: {
   await mkdir(join(state, "generations", generationId), { recursive: true });
   await writeFile(generationFile, manifestRaw);
   const content = { schema_version: 1, format: "omni-cortex-engine", release_format: "stable-1.0", brain_id: brainId,
-    config: { native_architecture: native, hardware_tier: "micro", d_model: 32, idea_dim: 32, n_layers: 1, d_ff: 64,
+    config: { native_architecture: native, hardware_tier: "micro", d_model: 32, idea_dim: 32, n_layers: native.shape.layers, d_ff: 64,
       n_heads: 4, vsa_dim: 64, router_neurons: 24, modality_channels: 8, image_size: 8, audio_samples: 64, video_frames: 2,
       working_memory_slots: 128, max_seq_len: context.active ?? native.shape.maxSequenceLength, vocab_size: 261,
       liquid_steps: 4, liquid_mode: "cfc", seed: 7 },
@@ -439,20 +440,24 @@ it("keeps the offline Extended preference separate from the older selected Mini 
 });
 
 it("prices explicitly enabled primary KV spill without paging Mini weights or learned working items", async () => {
-  const { root, repositoryRoot, rootPath, native } = await fixture(true, true, { born: 2048, ownedDirectory: true });
+  // Twelve attention layers make KV, not one live QAT operator, the limiting
+  // resident cost. This is a positive cold-KV case, not an underpriced graph.
+  const { root, repositoryRoot, rootPath, native } = await fixture(true, true, { born: 2048, ownedDirectory: true, layers: 12 });
+  const deviceResources = { version: 1 as const, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false };
   const config = { ...savedConfig, nativeArchitecture: native, contextWindowTokens: 2048,
-    systemRamMode: "manual" as const, systemRamSharePercent: 30 };
+    systemRamMode: "manual" as const, systemRamSharePercent: 30, deviceResources };
   const options = savedOptions(root, config), volumeId = (await stat(join(root, "engine"), { bigint: true })).dev.toString();
   const planner = new ResourcePlanner(repositoryRoot, {
     readResources: async () => ({ totalMemoryBytes: 16 * GIB, availableMemoryBytes: 12 * GIB, diskTotalBytes: 256 * GIB, diskFreeBytes: 32 * GIB }),
     benchmark: async () => ({ measuredAt: new Date(0).toISOString(), sampleBytes: 4096, memoryBytesPerSecond: 10 * GIB,
       storageBytesPerSecond: 300 * MIB, cacheHit: true, volumeId }),
   });
-  const resident = await planner.plan({ brainId, mode: "auto" }, options);
+  const resident = await planner.plan({ brainId, mode: "auto", deviceResources: { ...deviceResources, allowStorageSpill: false } }, options);
   const tokens = resident.context.maximumTokens + 4096;
   const request = { brainId, mode: "extended" as const, requestedContextTokens: String(tokens),
-    deviceResources: { version: 1 as const, allocations: [], storageDirectories: [], allowStorageSpill: true, autoIncreaseStorage: false } };
-  await expect(planner.plan(request, options)).resolves.toMatchObject({ allowed: false, context: { evidence: { contextOffloadBudgetBytes: 0 } } });
+    deviceResources };
+  await expect(planner.plan({ ...request, deviceResources: { ...deviceResources, allowStorageSpill: false } }, options))
+    .resolves.toMatchObject({ allowed: false, context: { evidence: { contextOffloadBudgetBytes: 0 } } });
   await expect(planner.planSavedMiniPrimaryKv({ ...request, deviceResources: { ...request.deviceResources, allowStorageSpill: false } }, options))
     .rejects.toThrow(/checked local storage preference/i);
   const proposal = await planner.planSavedMiniPrimaryKv(request, options);
@@ -478,7 +483,8 @@ it("prices explicitly enabled primary KV spill without paging Mini weights or le
     deviceResources: request.deviceResources, contextWindowTokens: tokens, memoryOffloadBytes: rawBytes, contextOffloadBudgetBytes: budget,
     storagePoolBytes: proposal.resources.sharedStoragePoolBytes };
   const exact = { brainId, mode: "manual" as const, requestedItems: "128", requestedContextTokens: String(tokens) };
-  await expect(planner.plan(exact, savedOptions(root, reviewed))).rejects.toThrow(/does not admit configured spill/i);
+  await expect(planner.plan(exact, savedOptions(root, reviewed))).resolves.toMatchObject({ allowed: true,
+    context: { selectedTokens: tokens, evidence: { contextOffloadBudgetBytes: budget } } });
   await expect(planner.planSavedMiniPrimaryKv(exact, savedOptions(root, reviewed))).resolves.toMatchObject({ allowed: true, mode: "extended",
     context: { selectedTokens: tokens, evidence: { contextOffloadBudgetBytes: budget } } });
   await expect(planner.planSavedMiniPrimaryKv(exact, savedOptions(root,
@@ -491,7 +497,7 @@ it("prices explicitly enabled primary KV spill without paging Mini weights or le
 });
 
 it("reviews an owner's configured volume for retained KV separately from the primary snapshot", async () => {
-  const { root, repositoryRoot, native } = await fixture(true, true, { born: 2048, ownedDirectory: true });
+  const { root, repositoryRoot, native } = await fixture(true, true, { born: 2048, ownedDirectory: true, layers: 12 });
   const volumeId = (await stat(join(root, "engine"), { bigint: true })).dev.toString();
   const topology: DeviceResourceTopology = { format: "omni-device-resource-topology", version: 1, measuredAt: new Date(0).toISOString(),
     platform: "fixture", architecture: "fixture", measurementRequested: false, neuralModelConstructed: false, devices: [], links: [], warnings: [] };
@@ -509,10 +515,13 @@ it("reviews an owner's configured volume for retained KV separately from the pri
       storageBytesPerSecond: 300 * MIB, cacheHit: true, volumeId }),
     deviceTopology: async () => { if (!present) throw new Error("The configured drive disappeared."); return topology; }, spillCapacity: readSpill
   });
-  const config = { ...savedConfig, nativeArchitecture: native, contextWindowTokens: 2048, systemRamMode: "manual" as const, systemRamSharePercent: 30 };
-  const options = savedOptions(root, config), resident = await planner.plan({ brainId, mode: "auto" }, options);
+  const deviceResources = { version: 1 as const, allocations: [], storageDirectories: [path], allowStorageSpill: true, autoIncreaseStorage: true };
+  const config = { ...savedConfig, nativeArchitecture: native, contextWindowTokens: 2048, systemRamMode: "manual" as const,
+    systemRamSharePercent: 30, deviceResources };
+  const options = savedOptions(root, config), resident = await planner.plan({ brainId, mode: "auto",
+    deviceResources: { ...deviceResources, storageDirectories: [], allowStorageSpill: false } }, options);
   const request = { brainId, mode: "extended" as const, requestedContextTokens: String(resident.context.maximumTokens + 4096),
-    deviceResources: { version: 1 as const, allocations: [], storageDirectories: [path], allowStorageSpill: true, autoIncreaseStorage: true } };
+    deviceResources };
   const selected = await planner.planSavedMiniPrimaryKv(request, options);
   expect(selected.blockers).toEqual([]);
   expect(selected).toMatchObject({ allowed: true, offload: { modelSpillBytes: 0, pagedMemoryItems: 0 },

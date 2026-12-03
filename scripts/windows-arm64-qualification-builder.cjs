@@ -6,8 +6,8 @@ const { dirname, join, resolve } = require("node:path");
 const { Arch } = require("builder-util");
 const afterPack = require("./portable-runtime-after-pack.cjs");
 const { build } = require("../package.json");
-const { checkSignedQualification } = require("./checks/windows-arm64-signed-qualification.cjs");
-const { checkNativeSourceBuild } = require("./checks/windows-arm64-source-build.cjs");
+const { checkSignedQualification } = require("../tests/checks/windows-arm64-signed-qualification.cjs");
+const { checkNativeSourceBuild } = require("../tests/checks/windows-arm64-source-build.cjs");
 
 function candidateResources(base, candidate) {
   for (const [to, from] of [["engine", "engine"], ["engine-runtime", "engine-dist/omni-engine"]]) {
@@ -96,7 +96,7 @@ module.exports = function windowsArm64QualificationConfig() {
         "--stage-desktop-package", packagedResources, "--staged-directory", resolve(nativeCudaStage), "--desktop-arch", "arm64"],
         { stdio: "inherit", timeout: 60_000 });
       verify(["--resources", packagedResources, ...(nativeCudaStage ? ["--native-cuda-stage", resolve(nativeCudaStage)] : [])]);
-      execFileSync(interpreter, ["-I", join(__dirname, "checks", "verify-mini-vulkan-package.py"), "--resources", packagedResources,
+      execFileSync(interpreter, ["-I", join(__dirname, "../tests/checks", "verify-mini-vulkan-package.py"), "--resources", packagedResources,
         "--platform", "windows", "--worker-arch", "arm64"], { stdio: "inherit", timeout: 30_000 });
       await afterPack(context, "arm64", sourceCommit ?? signedCommit);
     }

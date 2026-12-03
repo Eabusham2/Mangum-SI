@@ -144,7 +144,7 @@ Implementation:
   early main-process portable composition in `src/main/index.ts`.
 - `scripts/portable-runtime-after-pack.cjs`,
   `scripts/portable-runtime-receipt.mjs`,
-  `scripts/checks/verify-portable-runtime.mjs` and the Windows smoke receipt hook.
+  `tests/checks/verify-portable-runtime.mjs` and the Windows smoke receipt hook.
 
 ## Verification boundary
 

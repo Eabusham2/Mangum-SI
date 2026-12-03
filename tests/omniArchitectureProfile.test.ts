@@ -147,7 +147,9 @@ describe("ground-up OmniCortex architecture accounting", () => {
       Math.max(
         8 * 1024 ** 2,
         nativePlan.architecture!.residentInferenceStateBytes +
-          nativePlan.architecture!.packedUpdateScratchBytes
+          nativePlan.architecture!.packedUpdateScratchBytes +
+          (nativePlan.architecture!.packedForwardTensorReserveBytes ?? 0),
+        nativePlan.architecture!.minimumTrainingStateBytes
       )
     );
     const disk = nativePlan.diskSpace;

@@ -73,7 +73,9 @@ async function fixture() {
   const draft = await planner.plan({ architectureChoice: "mini", mode: "extended", hardwareTier: "micro",
     deviceResources: requested.config.deviceResources, systemRamMode: "manual", systemRamSharePercent: 30 }, { enforceContextFloor: true });
   expect(draft.allowed, draft.blockers.join(" ")).toBe(true);
-  expect(draft.context.evidence.contextOffloadBudgetBytes).toBeGreaterThan(0);
+  expect(draft.context.selectedTokens).toBeGreaterThanOrEqual(draft.context.floorTokens);
+  expect(planner.requireMiniTrainingSpillPlan(draft)).toBeDefined();
+  expect(draft.offload.modelOffloadScratchBytes).toBeGreaterThan(0);
   return { repository, planner, registry, engine, service, plans, coordinator, draft };
 }
 

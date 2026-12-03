@@ -10,6 +10,7 @@ import { DEFAULT_TOOL_PERMISSIONS } from "../src/main/brainRepository";
 import type { BrainDocument, ToolInvocation, ToolPermissionLevel } from "../src/shared/types";
 import { declaredStudioSettingsCapabilityPack } from "../src/main/studioSettingsCapabilityPack";
 import { initialCapabilityCurriculumPacks } from "../src/main/initialCapabilityCurriculum";
+import { DEFAULT_CONFIG } from "../src/shared/types";
 
 const brainId = "inert-settings-owner", at = "2026-11-15T00:00:00Z";
 const schema = { type: "object", required: ["expectedRevision", "palette"], additionalProperties: false,
@@ -150,7 +151,7 @@ describe("settings discovery and declared capability", () => {
   it("adds a distinct default-Ask permission and excludes it from neural capabilities when Off", () => {
     expect(DEFAULT_TOOL_PERMISSIONS.find(value => value.toolId === "studio.configure")).toMatchObject({ label: "Omni interface settings", level: "ask" });
     const service = { externalToolSchemas: new Map() } as unknown as BrainService;
-    const schemas = BrainService.prototype.neuralToolSchemas.call(service, { toolPermissions: [
+    const schemas = BrainService.prototype.neuralToolSchemas.call(service, { config: DEFAULT_CONFIG, toolPermissions: [
       { toolId: "studio.configure", label: "Settings", level: "off", updatedAt: at }
     ] } as BrainDocument);
     expect(schemas.some(value => value.id === "studio.configure")).toBe(false);

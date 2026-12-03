@@ -3,6 +3,7 @@ import catalog from "../tools/catalog.json";
 import { MODEL_TOOL_ACTIONS, modelToolActionSchemas } from "../src/shared/modelToolAuthoring";
 import { BrainService } from "../src/main/brainService";
 import { DEFAULT_TOOL_PERMISSIONS } from "../src/main/brainRepository";
+import { DEFAULT_CONFIG } from "../src/shared/types";
 
 describe("model tool maker current registry (no brain load)", () => {
   it("registers the three real actions with the existing default Ask tool permission", () => {
@@ -17,11 +18,13 @@ describe("model tool maker current registry (no brain load)", () => {
 
   it("exposes the full create schema through the metadata reader without loading a brain", async () => {
     const listToolPermissions = vi.fn(async () => [{ toolId: "studio.tools", label: "Tool maker", level: "ask" as const, updatedAt: "2030-01-01T00:00:00Z" }]);
-    const service = { listToolPermissions, externalToolSchemas: new Map(), engine: {
+    const get = vi.fn(async () => ({ id: "fixture", config: DEFAULT_CONFIG }));
+    const service = { repository: { get }, listToolPermissions, externalToolSchemas: new Map(), engine: {
       request() { throw new Error("No engine requests allowed"); }
     } };
     const result = await BrainService.prototype.describeTools.call(service as unknown as BrainService, "fixture");
     expect(listToolPermissions).toHaveBeenCalledExactlyOnceWith("fixture");
+    expect(get).toHaveBeenCalledExactlyOnceWith("fixture", false);
     expect(result.tools[0]).toMatchObject({ id: "studio.tools", source: "builtin", actions: [...MODEL_TOOL_ACTIONS],
       actionInputSchemas: modelToolActionSchemas() });
   });

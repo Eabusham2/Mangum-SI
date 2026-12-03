@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { isNapCommand, napOptionsFromJson, napStartRequest, napWaitsForCurrentWork, NapRunController, type NapStartOptions } from "../src/renderer/src/napControls";
 import { EvolutionWorkspace } from "../src/renderer/src/EvolutionWorkspace";
-import type { BrainDocument, EvolutionRun, EvolutionStartRequest } from "../src/shared/types";
+import { DEFAULT_CONFIG, type BrainDocument, type EvolutionRun, type EvolutionStartRequest } from "../src/shared/types";
 import { EMPTY_CHAT_WORKSPACE_ACTIVITY } from "../src/renderer/src/chatWorkspaceActivity";
 
 const hooks = vi.hoisted(() => ({ active: false, cursor: 0, values: undefined as Map<number, unknown> | undefined }));
@@ -208,7 +208,7 @@ describe("Nap runs through existing evolution only on request", () => {
 });
 
 describe("one existing-style Nap button and command wiring", () => {
-  const brain = { id: "brain-a", toolPermissions: [{ toolId: "source.self-modify", level: "ask" }] } as BrainDocument;
+  const brain = { id: "brain-a", config: DEFAULT_CONFIG, toolPermissions: [{ toolId: "source.self-modify", level: "ask" }] } as BrainDocument;
   it("renders and invokes the single explicit button without needing an invented focus or goal", async () => {
     const { controller, start } = fixture(); vi.stubGlobal("window", { omni: { evolution: { start } } });
     hooks.active = true;
@@ -289,7 +289,7 @@ describe("one existing-style Nap button and command wiring", () => {
   });
   it("intercepts Send/Queue/Steer before neural dispatch, navigates to the existing page, and preserves replacement drafts/files", () => {
     const app = readFileSync(new URL("../src/renderer/src/App.tsx", import.meta.url), "utf8");
-    for (const start of ["  const send = async (", "  const steerCurrentTurn = async (", "  const queueCurrentTurn = ()"]) {
+    for (const start of ["  const send = async (", "  const steerCurrentTurn = async (", "  const queueCurrentTurn = ("]) {
       const body = app.slice(app.indexOf(start), app.indexOf(start) + 1050);
       expect(body.indexOf("consumeNapCommand")).toBeGreaterThan(0);
       expect(body.indexOf("consumeNapCommand")).toBeLessThan(body.indexOf("if (allocationLock)"));

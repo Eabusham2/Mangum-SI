@@ -191,7 +191,7 @@ function Get-DesktopCompliance {
     [string]$Label
   )
   $Serialized = @(
-    & node (Join-Path $RepoRoot "scripts\checks\verify-packaged-compliance.mjs") `
+    & node (Join-Path $RepoRoot "tests\checks\verify-packaged-compliance.mjs") `
       --repo-root $RepoRoot `
       --desktop-dir $PackageRoot
   ) -join [Environment]::NewLine
@@ -215,7 +215,7 @@ function Get-PortableRuntimeRecord {
   param([Parameter(Mandatory = $true)][string]$PackageRoot)
   $ReceiptArguments = @("--directory", $PackageRoot)
   if ($VerifiedSourceCommit) { $ReceiptArguments += @("--source-commit", $VerifiedSourceCommit) }
-  $Serialized = @(& node (Join-Path $RepoRoot "scripts\checks\verify-portable-runtime.mjs") @ReceiptArguments) -join [Environment]::NewLine
+  $Serialized = @(& node (Join-Path $RepoRoot "tests\checks\verify-portable-runtime.mjs") @ReceiptArguments) -join [Environment]::NewLine
   if ($LASTEXITCODE -ne 0) { throw "Packaged portable runtime receipt verification failed." }
   $Record = $Serialized | ConvertFrom-Json
   if ($Record.portableProtocol -ne 1 -or $Record.sourceCommit -ne $VerifiedSourceCommit -or $Record.runtimeReceiptVerified -ne $true -or $Record.selectedInstanceTested -ne $false -or $Record.destinationReservationTested -ne $false -or $Record.neuralAcceptanceTested -ne $false) {

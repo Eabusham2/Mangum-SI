@@ -25,11 +25,12 @@ async function harness(level: "off" | "ask" | "auto" = "auto") {
   const root = await mkdtemp(join(tmpdir(), "omni-completed-controller-")); roots.push(root);
   const owner = join(root, "brain"); await mkdir(join(owner, "engine"), { recursive: true });
   const store = new CompletedActionEvidenceStore(join(owner, "engine"), "brain", async () => undefined);
-  const neural = deferred<ChatResult>(), retained = deferred<ActionEvent>(), offered = deferred<void>();
+  const neural = deferred<ChatResult>(), retained = deferred<ActionEvent>(), offered = deferred<void>(), chatStarted = deferred<void>();
   let stream!: (event: NeuralChatStreamEvent) => void;
   const service = { repository: { brainDirectory: () => owner },
     chat: vi.fn((_brain: string, _text: string, signal?: AbortSignal, listener?: (value: NeuralChatStreamEvent) => void) => {
-      stream = listener!; signal?.addEventListener("abort", () => neural.reject(new Error("actual fixture Stop")), { once: true }); return neural.promise;
+      stream = listener!; signal?.addEventListener("abort", () => neural.reject(new Error("actual fixture Stop")), { once: true });
+      chatStarted.resolve(); return neural.promise;
     }),
     queueCompletedActionEvidence: vi.fn(async (_brain: string, event: ActionEvent, output: unknown, route?: Parameters<CompletedActionEvidenceStore["stage"]>[2], turn?: string) => {
       const job = await store.stage(event, output, route, turn); retained.resolve(event); return job;
@@ -41,7 +42,7 @@ async function harness(level: "off" | "ask" | "auto" = "auto") {
   // Host method fixture only. No Electron app, runtime process, brain, model,
   // shell, network request or native forward is constructed or executed.
   const executor = Object.assign(Object.create(ToolExecutor.prototype), {
-    service: service as unknown as BrainService, activeExecutions: new Map(), approvals: new Map(),
+    service: service as unknown as BrainService, activeExecutions: new Map(), approvals: new Map(), agentParentOutputs: new Map(),
     permission: vi.fn(async () => ({ level, revision: "fixture-permission" })),
     dispatch: vi.fn(async () => ({ body: "actual stub tool output" })),
     audit: vi.fn(async () => undefined)
@@ -50,6 +51,7 @@ async function harness(level: "off" | "ask" | "auto" = "auto") {
   const controller = new ChatActionController(service, executor, { start: vi.fn() });
   const values: ChatStreamEvent[] = []; controller.on("stream", (event: ChatStreamEvent) => values.push(event));
   const reply = controller.send("brain", "actual human fixture input", undefined, turnId);
+  await chatStarted.promise;
   return { owner, store, service, controller, executor, privateExecutor, neural, retained, offered, reply, values,
     emit: (action: StructuredAction) => stream({ type: "chat-action", sequence: 0, actionId: action.actionId!, action }) };
 }

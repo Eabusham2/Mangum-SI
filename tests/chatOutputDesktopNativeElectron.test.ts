@@ -57,10 +57,14 @@ describe.skipIf(process.platform !== "darwin")("native desktop-output compositio
     expect(disk.bavail * disk.bsize).toBeGreaterThan(diskReserveBytes);
     const mainBundle = join(temporary, "main.cjs"), preloadBundle = join(temporary, "preload.cjs"), rendererBundle = join(temporary, "renderer.js");
     const html = join(temporary, "index.html"), reportPath = join(temporary, "app-report.json"), protocolLog = join(temporary, "source-protocol.log");
-    // Vite supplies the curriculum's ?raw text exports. The isolated bundle
-    // reads those same files as text; it does not execute the Python sources.
+    // Match Vite's query-specific raw imports without changing ordinary JS
+    // modules into text or executing the imported helper/Python sources.
     const common = { bundle: true, logLevel: "silent" as const, sourcemap: false, target: "node22",
-      loader: { ".md": "text" as const, ".py": "text" as const } };
+      loader: { ".md": "text" as const, ".py": "text" as const },
+      plugins: [{ name: "fixture-raw-text", setup(bundler: import("esbuild").PluginBuild) {
+        bundler.onResolve({ filter: /\?raw$/ }, args => ({ path: resolve(args.resolveDir, args.path.slice(0, -4)), namespace: "fixture-raw-text" }));
+        bundler.onLoad({ filter: /.*/, namespace: "fixture-raw-text" }, async args => ({ contents: await readFile(args.path, "utf8"), loader: "text" }));
+      } }] };
     await build({ ...common, entryPoints: [resolve(harnessFiles[0])], outfile: mainBundle, platform: "node", format: "cjs", external: ["electron"] });
     await build({ ...common, entryPoints: [resolve(harnessFiles[1])], outfile: preloadBundle, platform: "node", format: "cjs", external: ["electron"] });
     await build({ bundle: true, logLevel: "silent", sourcemap: false, target: "chrome142", entryPoints: [resolve(harnessFiles[2])],

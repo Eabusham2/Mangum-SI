@@ -111,7 +111,7 @@ import { FileToolService } from "./fileToolService";
 import { declaredFileCapabilityPack } from "./fileCapabilityPack";
 import { declaredWeightSpaceCapabilityPack, weightLessonFormat } from "./weightSpaceCapabilityPack";
 import { TaskContinuationAttachments } from "./taskContinuationAttachments";
-import { InheritedTaskFiles } from "./inheritedTaskFiles";
+import { InheritedTaskFiles, pairedInheritedTaskFileApproval } from "./inheritedTaskFiles";
 import { executeAssembly } from "./assemblyRuntime";
 import { createClockRuntime } from "./clockRuntime";
 import { declaredClockCapabilityPack } from "./clockCapabilityPack";
@@ -3082,14 +3082,9 @@ async function bootstrap(): Promise<void> {
     },
     {
       prepare: inheritedTaskFiles.prepare.bind(inheritedTaskFiles),
-      approve: (request, assertPairedReviewCurrent) => {
-        if (!assertPairedReviewCurrent) throw new Error("Exact paired retained-file review authority is required.");
-        service.requireRuntimeAdmissionOpen();
-        portableWorkspace.assertRuntimeAllowed();
-        return inheritedTaskFiles.approve(request, () => {
-          service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed(); assertPairedReviewCurrent();
-        });
-      }
+      approve: pairedInheritedTaskFileApproval(inheritedTaskFiles, () => {
+        service.requireRuntimeAdmissionOpen(); portableWorkspace.assertRuntimeAllowed();
+      })
     },
     {
       controller: evolution,

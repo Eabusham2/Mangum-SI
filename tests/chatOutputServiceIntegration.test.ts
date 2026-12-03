@@ -12,7 +12,7 @@ import { BrainActivityLedger } from "../src/main/brainActivityLedger";
 import { ConversationLedger } from "../src/main/conversationLedger";
 import { EngineSupervisor, type EngineRequestContext } from "../src/main/engineSupervisor";
 import { AdmittedChatOutputReceive, checkedChatOutputReceiveBegin } from "../src/main/chatOutputReceive";
-import { ChatOutputReceiveExpectation, chatOutputCustodyFor } from "../src/main/chatOutputCustody";
+import { ChatOutputReceiveExpectation, chatOutputCustodyFor, type ChatOutputReviewHold } from "../src/main/chatOutputCustody";
 import { ChatActionController } from "../src/main/chatActionController";
 import { acknowledgeDesktopChatCopy, publishDesktopChatResult, type ChatOutputDesktopEnvelope } from "../src/main/chatOutputDesktopSink";
 import { withBrainWrite } from "../src/main/brainWriteCoordinator";
@@ -66,11 +66,14 @@ async function fixture(mode: "body" | "finisher" | "read-pressure" = "body", opt
     owner: { settled: Promise<void> }; documentRead?: { close(): Promise<void> }; projectionLease?: { endAllocationPhase(): Promise<void> };
     source?: { target: ChatOutputDelivery }; core?: unknown; continuation?: ChatOutputPendingContinuation }>;
     requireInstanceLoaded(): void; preflightStart(): Promise<void>; waitUntilInstanceLoaded(): Promise<void>;
-    settleIdleForHuman(): Promise<void>; selectCompletedActionLearningOwner(): void; instanceLifecycle: {
+    settleIdleForHuman(brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal,
+      beforeSavedCursor?: () => void | Promise<void>): Promise<void>; selectCompletedActionLearningOwner(): void; instanceLifecycle: {
       isLoaded(): boolean; canRun(): boolean; completed(): void } };
   vi.spyOn(internal, "requireInstanceLoaded").mockImplementation(() => undefined);
   vi.spyOn(internal, "preflightStart").mockResolvedValue(); vi.spyOn(internal, "waitUntilInstanceLoaded").mockResolvedValue();
-  vi.spyOn(internal, "settleIdleForHuman").mockResolvedValue();
+  vi.spyOn(internal, "settleIdleForHuman").mockImplementation(async (_brainId, _turnId, _hash, _signal, beforeSavedCursor) => {
+    await beforeSavedCursor?.();
+  });
   vi.spyOn(internal.instanceLifecycle, "isLoaded").mockReturnValue(true); vi.spyOn(internal.instanceLifecycle, "canRun").mockReturnValue(false);
   vi.spyOn(internal.instanceLifecycle, "completed").mockImplementation(() => undefined);
   vi.spyOn(engine, "claimForeground").mockResolvedValue(); vi.spyOn(engine, "pidForBrain").mockReturnValue(f.child.pid);
@@ -436,6 +439,38 @@ describe("original Service output composition", () => {
     expect(update.mock.calls[0]![1]).toMatchObject({ brainId: "brain", config: { systemRamSharePercent: 90 } });
   });
 
+  it("retains a live review when the exact pending Service or turn registration is missing", async () => {
+    const x = await fixture(), result = await x.service.chat("brain", "hello", undefined, undefined, "logical-turn");
+    type ReviewStage = { coreReview?: { hold: ChatOutputReviewHold } };
+    const reviews = x.service as unknown as {
+      beginAgentParentOutputReview(expectation: ChatOutputReceiveExpectation): ReviewStage;
+      prepareAgentParentOutputReview(stage: ReviewStage): void;
+      acceptAgentParentOutputReview(stage: ReviewStage): void;
+      completeAgentParentOutputReview(expectation: ChatOutputReceiveExpectation): Promise<void>;
+      agentParentOutputReviewStages: Map<ChatOutputReceiveExpectation, ReviewStage>;
+    };
+    const stage = reviews.beginAgentParentOutputReview(x.expectation);
+    reviews.prepareAgentParentOutputReview(stage); reviews.acceptAgentParentOutputReview(stage);
+    expect(stage.coreReview!.hold.kind).toBe("live-review");
+    const pending = x.internal.pendingChatOutputs.get("brain")!, [turnKey, owner] = [...x.internal.liveChatTurns][0]!;
+    x.internal.pendingChatOutputs.delete("brain");
+    await expect(reviews.completeAgentParentOutputReview(x.expectation)).rejects.toThrow(/original pending header\/publication/);
+    expect(reviews.agentParentOutputReviewStages.get(x.expectation)).toBe(stage);
+    x.internal.pendingChatOutputs.set("brain", { ...pending });
+    await expect(reviews.completeAgentParentOutputReview(x.expectation)).rejects.toThrow(/original pending header\/publication/);
+    expect(reviews.agentParentOutputReviewStages.get(x.expectation)).toBe(stage);
+    x.internal.pendingChatOutputs.set("brain", pending); x.internal.liveChatTurns.delete(turnKey);
+    await expect(reviews.completeAgentParentOutputReview(x.expectation)).rejects.toThrow(/original Main turn owner/);
+    expect(reviews.agentParentOutputReviewStages.get(x.expectation)).toBe(stage);
+    chatOutputCustodyFor(result)!.requireResult(result);
+    x.internal.liveChatTurns.set(turnKey, owner);
+    await reviews.completeAgentParentOutputReview(x.expectation);
+    await consumeInternalChatOutput("clock", result, x.service, async () => ({ committed: true, detail: "original result retained" }));
+    expect(x.internal.pendingChatOutputs.size).toBe(0);
+    expect(() => chatOutputCustodyFor(result)!.requireEndedReviewCleanup(stage.coreReview!.hold, x.expectation))
+      .toThrow(/actual ended review cleanup/);
+  });
+
   it("retries only an exact retained non-desktop cleanup after an actual accepted RAM review", async () => {
     const reserve = vi.spyOn(diskSpace, "adaptiveDiskReserve").mockReturnValue(1024 ** 3);
     cleanups.push(async () => { reserve.mockRestore(); });
@@ -450,6 +485,9 @@ describe("original Service output composition", () => {
     await expect(consumeInternalChatOutput("clock", result, x.service, consume)).rejects.toThrow(/final configuration cleanup denied/);
     expect(consume).toHaveBeenCalledOnce(); expect(x.internal.pendingChatOutputs.size).toBe(1);
     core.requireBudgetResult(result, x.expectation); expect(core.outputBudgetNeedsWorker(x.expectation)).toBe(false);
+    const cleanupHold = core.holdReviewedOutput(x.expectation);
+    expect(cleanupHold.kind).toBe("ending-cleanup");
+    expect(() => core.requireEndedReviewCleanup(cleanupHold, x.expectation)).toThrow(/actual ended review cleanup/);
     vi.spyOn(x.engine, "instanceStatus").mockResolvedValue({ brainId: "brain", learnedRuntimeResident: true,
       minimumContextTokens: 0, reconnect: [] } as never);
     const query = vi.spyOn(x.engine, "queryChatOutputRamSource").mockRejectedValue(new Error("retired Worker body"));
@@ -470,6 +508,13 @@ describe("original Service output composition", () => {
     expect(saved.config.systemRamSharePercent).toBe(85); expect(consume).toHaveBeenCalledOnce();
     expect(applyPending).toHaveBeenCalledTimes(2); expect(update).toHaveBeenCalledOnce(); expect(query).not.toHaveBeenCalled();
     expect(x.internal.pendingChatOutputs.size).toBe(0); expect(x.internal.liveChatTurns.size).toBe(0);
+    core.requireEndedReviewCleanup(cleanupHold, x.expectation);
+    expect(() => core.requireEndedReviewCleanup({ kind: "ending-cleanup" } as ChatOutputReviewHold, x.expectation))
+      .toThrow(/actual ended review cleanup/);
+    expect(() => core.requireEndedReviewCleanup(cleanupHold, {} as ChatOutputReceiveExpectation))
+      .toThrow(/actual ended review cleanup/);
+    await core.releaseReviewedOutput(cleanupHold); await core.releaseReviewedOutput(cleanupHold);
+    expect((x.service as unknown as { agentParentOutputReviewStages: Map<unknown, unknown> }).agentParentOutputReviewStages.size).toBe(0);
     expect(x.f.db.prepare("SELECT COUNT(*) AS n FROM leases WHERE kind='ram'").get()!.n).toBe(0);
     expect(x.f.db.prepare("SELECT COUNT(*) AS n FROM host_chat_results").get()!.n).toBe(1);
     expect(x.stream).toHaveBeenCalledOnce(); expect(x.ack).toHaveBeenCalledOnce();

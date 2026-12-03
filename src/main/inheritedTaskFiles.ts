@@ -1,5 +1,6 @@
 import { randomUUID, createHash } from "node:crypto";
-import { join } from "node:path";
+import { lstatSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { InheritedTaskFileAdoptionReceipt, InheritedTaskFileReadResult, InheritedTaskFileReference,
   InheritedTaskFileReview, InheritedTaskFileReviewBody } from "../shared/inheritedTaskFiles";
@@ -36,6 +37,35 @@ function publicHandle(row: InheritedTaskFilePrivate["row"]): ChatTaskAttachmentH
     displayName: row.display_name, kind: row.kind, mimeType: row.mime_type, contentSha256: row.content_sha256,
     manifestSha256: row.manifest_sha256, bytes: row.bytes, state: "retired", createdAt: row.created_at, updatedAt: row.updated_at,
     ingestionStarted: false, parametersChanged: false };
+}
+
+/** Keep sealed source identities current across the final async queue check.
+ * No byte reads or awaits separate these checks from receipt publication. */
+function assertAdoptionSourceCurrent(root: string, closure: InheritedTaskFileClosure): void {
+  const changed = () => new Error("Inherited task source closure changed before adoption publication.");
+  const rootInfo = lstatSync(root);
+  if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw changed();
+  for (const guard of [...closure.guards, ...closure.files.map(file => file.sourceGuard)]) {
+    const parts = relative(root, guard.path).split(sep);
+    if (parts.some(part => !part || part === "." || part === "..")) throw changed();
+    let path = root;
+    for (let index = 0; index < parts.length; index++) {
+      path = join(path, parts[index]!);
+      const info = lstatSync(path, { bigint: true }), file = index === parts.length - 1;
+      if (info.isSymbolicLink() || (file ? !info.isFile() : !info.isDirectory()) || file &&
+          [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].map(String).join(":") !== guard.identity) throw changed();
+    }
+  }
+}
+
+/** Preserve the production paired-review guards through host adapter layers. */
+export function pairedInheritedTaskFileApproval(files: Pick<InheritedTaskFiles, "approve">,
+  assertWritable: () => void): InheritedTaskFiles["approve"] {
+  return (request, assertPairedReviewCurrent, verifyCurrent) => {
+    if (!assertPairedReviewCurrent || !verifyCurrent) throw new Error("Exact paired retained-file review authority is required.");
+    assertWritable();
+    return files.approve(request, () => { assertWritable(); assertPairedReviewCurrent(); }, verifyCurrent);
+  };
 }
 
 /** Explicit current-main review, not an inherited grant or a synthetic bound attachment. */
@@ -81,11 +111,18 @@ export class InheritedTaskFiles {
     return { ...structuredClone(body), reviewSha256: inheritedTaskFileHash(body), state: "review-required" };
   }
 
-  async approve(request: { brainId: string; reviewId: string; reviewSha256: string }, assertCurrent?: () => void): Promise<InheritedTaskFileAdoptionReceipt> {
+  async approve(request: { brainId: string; reviewId: string; reviewSha256: string }, assertCurrent?: () => void,
+    verifyCurrent?: () => Promise<void>): Promise<InheritedTaskFileAdoptionReceipt> {
     const pending = this.pending.get(request.reviewId) ?? this.store(request.brainId).approvedById(request.reviewId, request.reviewSha256)?.body;
     if (!pending || pending.brainId !== request.brainId || inheritedTaskFileHash(pending) !== request.reviewSha256) throw new Error("This review is unavailable or changed; prepare the current inherited task again.");
     const current = await this.proposal(await this.options.context(request.brainId, pending.executionId));
     if (!current || inheritedTaskReviewFingerprint(current.body) !== inheritedTaskReviewFingerprint(pending)) throw new Error("The inherited source, exact frontier, files, epoch, or current access changed while review was open.");
+    // Queue/turn metadata can change while exact retained files are verified.
+    // This guard does not read the files again or issue a native admission.
+    if (verifyCurrent) {
+      await verifyCurrent();
+      assertAdoptionSourceCurrent(this.options.root(request.brainId), current.closure);
+    }
     // Network/Studio authority must still hold after the last asynchronous
     // file check and in the same event-loop turn as receipt publication.
     assertCurrent?.();

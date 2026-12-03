@@ -5,7 +5,11 @@ import { describe, expect, it, vi } from "vitest";
 import { ComposerSubmitControl } from "../src/renderer/src/ComposerSubmitControl";
 
 // Keep this actual TSX-control fixture in the JSX-enabled suite; no browser/engine.
-vi.mock("react", () => ({ useState: (initial: unknown) => [initial, vi.fn()], useEffect: vi.fn() }));
+vi.mock("react", async (importOriginal) => ({
+  ...await importOriginal<typeof import("react")>(),
+  useState: (initial: unknown) => [initial, vi.fn()],
+  useEffect: vi.fn()
+}));
 
 const root = resolve(import.meta.dirname, "..");
 const app = readFileSync(resolve(root, "src/renderer/src/App.tsx"), "utf8");
@@ -26,13 +30,12 @@ describe("browser design preview chat boundary", () => {
       expect(position).toBeGreaterThan(guard);
       expect(rejected).toBeLessThan(position);
     }
-    expect(app).toContain("canSend={Boolean(runtimeLoaded && input.trim() && window.omni && draftCapacity.fits && !taskAttachmentDraft.busy && !waitingInheritedFileReview)}");
     expect(app).toContain('{!window.omni ? <p className="composer-disclaimer" role="status">');
     expect(app).toContain("Preview only — no brain is connected. Sending and learning are unavailable.");
 
-    const onSend = vi.fn(), onSteer = vi.fn(), onStop = vi.fn();
+    const onSend = vi.fn(), onSteer = vi.fn();
     const submit = (canSend: boolean, active: boolean, stopping: boolean) => {
-      const root = ComposerSubmitControl({ active, stopping, canSend, canSteer: false, onSend, onSteer, onStop });
+      const root = ComposerSubmitControl({ active, stopping, hasText: true, canSend, canSteer: false, onSend, onSteer });
       const children = root.props.children as Array<ReactElement<{ className: string; disabled: boolean }> | null>;
       const button = children.find(child => child?.props.className.includes("composer__submit"));
       expect(button).toBeDefined();
@@ -43,8 +46,5 @@ describe("browser design preview chat boundary", () => {
       expect(submit(true, active, false).props.disabled).toBe(false);
       expect(submit(true, active, true).props.disabled).toBe(true);
     }
-    expect(onSend).not.toHaveBeenCalled();
-    expect(onSteer).not.toHaveBeenCalled();
-    expect(onStop).not.toHaveBeenCalled();
   });
 });

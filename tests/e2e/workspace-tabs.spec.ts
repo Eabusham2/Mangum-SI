@@ -73,10 +73,12 @@ test("View/native commands and the drag-drop handlers preserve unique owners and
 });
 test("the actual disconnected App keeps narrow split screens fitted in a wide window and IDs scoped", async ({ page }) => {
   const errors: string[] = []; page.on("pageerror", error => errors.push(error.message));
-  await open(page, true); await page.getByRole("button", { name: "Open brain Aster", exact: true }).click();
+  await open(page, true);
+  await page.getByRole("button", { name: "Skip tutorial", exact: true }).click();
+  await page.locator(".brain-card").filter({ has: page.getByRole("heading", { name: "Aster", exact: true }) }).getByText("Open mind", { exact: true }).click();
   await page.getByLabel("Message Aster", { exact: true }).fill("Kept while closed");
   await page.getByRole("button", { name: "View ▾", exact: true }).click(); await page.getByRole("menuitem", { name: "Split right", exact: true }).click();
-  await page.getByRole("button", { name: "Open brain Morrow", exact: true }).click();
+  await page.locator(".brain-card").filter({ has: page.getByRole("heading", { name: "Morrow", exact: true }) }).getByText("Open mind", { exact: true }).click();
   await page.getByRole("button", { name: "View ▾", exact: true }).click(); await page.getByRole("menuitem", { name: "Split right", exact: true }).click();
   const morrow = page.locator('[data-workspace-session="brain:morrow"]');
   for (const layout of ["classic", "expressive", "glass"]) {
@@ -91,7 +93,7 @@ test("the actual disconnected App keeps narrow split screens fitted in a wide wi
   const aster = page.locator('[data-workspace-session="brain:aster"]'); await aster.getByRole("button", { name: "Tools & permissions", exact: true }).click();
   const duplicates = await page.evaluate(() => { const ids = [...document.querySelectorAll<HTMLElement>("[id]")].map(node => node.id); return ids.filter((id, index) => ids.indexOf(id) !== index); }); expect(duplicates).toEqual([]);
   await page.getByRole("button", { name: "Close Aster tab", exact: true }).click();
-  await page.locator('.workspace-session-host[data-focused="true"]').getByRole("button", { name: "Open brain Aster", exact: true }).click();
+  await page.locator('.workspace-session-host[data-focused="true"] .brain-card').filter({ has: page.getByRole("heading", { name: "Aster", exact: true }) }).getByText("Open mind", { exact: true }).click();
   await expect(aster.getByRole("heading", { name: "Tools & permissions", exact: true })).toBeVisible();
   await aster.getByRole("button", { name: "Conversation", exact: true }).click(); await expect(page.getByLabel("Message Aster", { exact: true })).toHaveValue("Kept while closed");
   expect(errors).toEqual([]); expect(await page.evaluate(() => (window as Window & { omni?: unknown }).omni)).toBeUndefined();

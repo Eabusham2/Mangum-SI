@@ -126,7 +126,7 @@ jobs:
         run: npm run test:python:ci:contracts
       - name: Test native Windows encoded audio without a brain
         timeout-minutes: 2
-        run: python -I scripts/checks/run-windows-live-audio-tests.py
+        run: python -I tests/checks/run-windows-live-audio-tests.py
       - run: npm run test:node:ci
 
       - name: Build direct Mini CUDA worker sidecar
@@ -155,7 +155,7 @@ jobs:
           OMNI_EXPECT_SIGNED: ${{ secrets.WINDOWS_CSC_LINK != '' && '1' || '0' }}
         shell: pwsh
         run: |
-          ./scripts/checks/smoke-windows-package.ps1 `
+          ./tests/checks/smoke-windows-package.ps1 `
             -Arch "${{ matrix.arch }}" `
             -ExpectedWorkerArch "${{ matrix.worker_arch }}" `
             -SourceCommit "${{ needs.verify.outputs.commit }}" `
@@ -278,7 +278,7 @@ jobs:
           OMNI_EXPECT_SIGNED: ${{ secrets.MACOS_CSC_LINK != '' && '1' || '0' }}
           OMNI_EXPECT_NOTARIZED: ${{ secrets.MACOS_CSC_LINK != '' && ((secrets.APPLE_ID != '' && secrets.APPLE_APP_SPECIFIC_PASSWORD != '' && secrets.APPLE_TEAM_ID != '') || (secrets.APPLE_API_KEY != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER != '')) && '1' || '0' }}
         run: >-
-          node scripts/checks/smoke-posix-package.mjs
+          node tests/checks/smoke-posix-package.mjs
           --platform mac
           --arch ${{ matrix.arch }}
           --release-root release
@@ -373,7 +373,7 @@ jobs:
           OMNI_EXPECT_SIGNED: "0"
           OMNI_EXPECT_NOTARIZED: "0"
         run: >-
-          node scripts/checks/smoke-posix-package.mjs
+          node tests/checks/smoke-posix-package.mjs
           --platform linux
           --arch ${{ matrix.arch }}
           --release-root release
@@ -483,7 +483,7 @@ jobs:
 
       - name: Run same-brain gateway emulator smoke
         run: |
-          python3 mobile/android/ci/fake_gateway.py 41837 > "$RUNNER_TEMP/omni-fake-gateway.log" 2>&1 &
+          python3 tests/mobile/android/ci/fake_gateway.py 41837 > "$RUNNER_TEMP/omni-fake-gateway.log" 2>&1 &
           for attempt in {1..30}; do
             if curl --silent --output /dev/null http://127.0.0.1:41837/v1/health; then break; fi
             sleep 1
@@ -588,7 +588,7 @@ jobs:
 
       - name: Start host-backed same-brain gateway
         run: |
-          python3 mobile/android/ci/fake_gateway.py 41838 > "$RUNNER_TEMP/omni-ios-fake-gateway.log" 2>&1 &
+          python3 tests/mobile/android/ci/fake_gateway.py 41838 > "$RUNNER_TEMP/omni-ios-fake-gateway.log" 2>&1 &
           for attempt in {1..30}; do
             if curl --silent --output /dev/null http://127.0.0.1:41838/v1/health; then break; fi
             sleep 1
@@ -673,7 +673,7 @@ jobs:
             --incoming "$RUNNER_TEMP/omni-raw-native-arm64" \
             --destination "$RUNNER_TEMP/omni-verified-native-arm64" \
             --approval-sha256 "$APPROVAL_SHA"
-          node scripts/checks/verify-native-windows-arm64-release-intake.mjs \
+          node tests/checks/verify-native-windows-arm64-release-intake.mjs \
             "$RUNNER_TEMP/omni-verified-native-arm64" "$SOURCE_COMMIT" "$APPROVAL_SHA"
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -734,7 +734,7 @@ jobs:
             promotion+=(--windows-arm64-native-promotion "$RUNNER_TEMP/omni-native-evidence/windows-arm64-release-promotion.json"
                         --windows-arm64-native-promotion-sha256 "$APPROVAL_SHA")
           fi
-          node scripts/checks/verify-release-artifacts.mjs \
+          node tests/checks/verify-release-artifacts.mjs \
             --directory artifacts \
             --source-commit "$OMNI_RELEASE_COMMIT" "${promotion[@]}"
           (cd artifacts && sha256sum --check SHA256SUMS.txt)

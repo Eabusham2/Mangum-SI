@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
-import { verifyWindowsPortableRuntimeReceipt } from "../portable-runtime-receipt.mjs";
+import { verifyWindowsPortableRuntimeReceipt } from "../../scripts/portable-runtime-receipt.mjs";
 const index = process.argv.indexOf("--directory");
 if (index < 0 || !process.argv[index + 1]) throw new Error("--directory must be an explicitly selected Windows package root.");
 const sourceIndex = process.argv.indexOf("--source-commit");

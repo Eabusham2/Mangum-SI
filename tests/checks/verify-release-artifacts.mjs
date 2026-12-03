@@ -4,13 +4,13 @@ import { readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { inspectIosBroadcastPackage } from "./ios-broadcast-release-evidence.mjs";
-import { supportsMiniCudaDesktopSidecar } from "../mini-cuda-desktop-target.cjs";
+import { supportsMiniCudaDesktopSidecar } from "../../scripts/mini-cuda-desktop-target.cjs";
 import { loadWindowsArm64Promotion, parseWindowsPackageSmoke, verifyWindowsArm64Promotion,
-  NATIVE_WINDOWS_ARM64_SOURCE_SMOKE_SCOPE, verifyWindowsArm64SourceBuild } from "../windows-arm64-native-promotion.mjs";
+  NATIVE_WINDOWS_ARM64_SOURCE_SMOKE_SCOPE, verifyWindowsArm64SourceBuild } from "../../scripts/windows-arm64-native-promotion.mjs";
 import {
   publicReleaseAssetName,
   releaseArtifactName
-} from "../release-artifact-names.mjs";
+} from "../../scripts/release-artifact-names.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));

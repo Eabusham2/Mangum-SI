@@ -5036,8 +5036,21 @@ export class BrainService {
     if (!stage || stage.phase !== "accepted") return;
     if (stage.releaseMode !== undefined) { await this.releaseAgentParentOutputReview(stage); return; }
     const pending = this.pendingChatOutputs.get(stage.brainId);
-    if (!pending || pending.expectation !== expectation || pending.headerRefresh)
-      throw new Error("Parent RAM review still owns its original pending header/publication.");
+    if (pending) {
+      if (pending.expectation !== expectation || pending.headerRefresh || stage.coreReview &&
+          (stage.coreReview.pending !== pending || pending.core !== stage.coreReview.core))
+        throw new Error("Parent RAM review still owns its original pending header/publication.");
+      this.requirePendingChatOutput(pending);
+    } else {
+      // An already-ending review never extended Core's live lifetime. Its
+      // accepted non-desktop cleanup may have completed and retired both
+      // Service maps; only that exact completed Core/hold may release now.
+      const retained = stage.coreReview;
+      if (!retained || retained.pending.phase !== "finished" || retained.pending.expectation !== expectation ||
+          retained.pending.core !== retained.core || retained.pending.headerRefresh)
+        throw new Error("Parent RAM review still owns its original pending header/publication.");
+      retained.core.requireEndedReviewCleanup(retained.hold, expectation);
+    }
     await this.releaseAgentParentOutputReview(stage);
   }
   private async settleAgentParentOutputReviewPreparation(brainId: string): Promise<void> {
@@ -10274,8 +10287,9 @@ export class BrainService {
       } else this.instanceLifecycle.noteInheritedFrontier(id, current.inheritedExecutions, composerPaused);
     };
     try {
-      if (!initialResume) await this.settleIdleForHuman(id, turnId, inputSha256, signal);
-      await this.engine.claimForeground?.(id);
+      if (!initialResume) await this.settleIdleForHuman(id, turnId, inputSha256, signal,
+        () => this.engine.claimForeground?.(id));
+      else await this.engine.claimForeground?.(id);
       signal?.throwIfAborted();
       while (true) {
         await this.nativeUnlearningChatBoundary?.waitUntilIdle(id, signal);
@@ -10494,7 +10508,8 @@ export class BrainService {
   }
 
   /** Let the same resident brain commit idle work before admitting a human. */
-  private async settleIdleForHuman(brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal): Promise<void> {
+  private async settleIdleForHuman(brainId: string, turnId: string, inputSha256: string, signal?: AbortSignal,
+    beforeSavedCursor?: () => void | Promise<void>): Promise<void> {
     if (this.pendingIdleDeliveries?.has(brainId)) {
       // Receive/confirm only the original committed output before permitting a
       // new human mutation. This path cannot start fresh idle cognition.
@@ -10520,6 +10535,11 @@ export class BrainService {
       })();
       await flight.handoff;
     }
+    signal?.throwIfAborted();
+    // Preserve the active idle pass's own commit/handoff first. Other
+    // background writers must then yield before the saved-cursor read joins
+    // their queue, or foreground admission could wait on its own preemption.
+    await beforeSavedCursor?.();
     signal?.throwIfAborted();
     // A saved idle cursor is a separate exact source, even when no main idle
     // RPC remains attached. Resume only to its steering boundary, never start

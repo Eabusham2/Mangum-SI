@@ -183,7 +183,7 @@ done < <(
     ! -name '*.py' ! -name '*.pyc' ! -name '*.pyo' \
     ! -name '*.md' ! -name '*.txt' -print0
 )
-node "${REPO_ROOT}/scripts/checks/verify-packaged-compliance.mjs" \
+node "${REPO_ROOT}/tests/checks/verify-packaged-compliance.mjs" \
   --repo-root "${REPO_ROOT}" \
   --engine-dir "${DIST_ROOT}/omni-engine"
 

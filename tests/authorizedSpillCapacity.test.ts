@@ -8,12 +8,13 @@ const snapshot = (): AuthorizedSpillStorageSnapshot => ({ authorized: true,
   groups: ["a", "b"].map((physicalGroup) => ({ physicalGroup, ceilingBytes: 8 * GIB,
     availableBytes: 10 * GIB, allocatedBytes: 0, pendingBytes: 0, unmaterializedPromiseBytes: 0,
     ownerBytes: 0, primaryVolume: false, allocationUnitBytes: 4096 })) });
-const plan = (spillStorage?: AuthorizedSpillStorageSnapshot, allowStorageSpill = true) => planWorkingMemory({
-  request: { mode: "manual", requestedContextTokens: "8192", systemRamMode: "manual", systemRamSharePercent: 65 },
+const plan = (spillStorage?: AuthorizedSpillStorageSnapshot, allowStorageSpill = true, requestedContextTokens = "8192") => planWorkingMemory({
+  request: { mode: "manual", requestedContextTokens, systemRamMode: "manual", systemRamSharePercent: 65 },
   resources: { totalMemoryBytes: 16 * GIB, availableMemoryBytes: 14 * GIB, diskTotalBytes: 256 * GIB, diskFreeBytes: 25 * GIB },
   benchmark: { measuredAt: "2026-10-07T00:00:00Z", sampleBytes: 4096, memoryBytesPerSecond: 20 * GIB, storageBytesPerSecond: GIB, cacheHit: true },
   hardwareTier: "personal", modelBytes: 256 * MIB, modelHiddenSize: 256, modelLayers: 8,
-  modelWorkspaceSlots: 8, fixedWorkingMemoryItems: 8, spillStorage, allowStorageSpill, enforceContextFloor: false
+  modelWorkspaceSlots: 8, fixedWorkingMemoryItems: 8, spillStorage, allowStorageSpill, enforceContextFloor: false,
+  admissionScope: "existing-runtime"
 });
 
 describe("actual selected-drive capacity admission", () => {
@@ -49,9 +50,12 @@ describe("actual selected-drive capacity admission", () => {
     expect(after.diskSpace.maximumWorkingMemorySpillBytes).toBe(0);
   });
   it("temporary occupied drives pause without changing configured context or theoretical limit", () => {
-    const pools = snapshot(), before = plan(pools);
+    // 500,000 tokens exceed the resident envelope and require these drives.
+    const pools = snapshot(), before = plan(pools, true, "500000");
+    expect(before.allowed, before.blockers.join(" ")).toBe(true);
+    expect(before.context.evidence.contextOffloadBudgetBytes).toBeGreaterThan(0);
     pools.groups.forEach((group) => { group.availableBytes = 0; });
-    const after = plan(pools);
+    const after = plan(pools, true, "500000");
     expect(after.context.maximumTokens).toBe(before.context.maximumTokens);
     expect(after.context.selectedTokens).toBe(before.context.selectedTokens);
     expect(after.allowed).toBe(false);
@@ -66,8 +70,10 @@ describe("actual selected-drive capacity admission", () => {
     const input = { request: { mode: "auto" as const }, resources: { totalMemoryBytes: 16 * GIB, availableMemoryBytes: 14 * GIB,
       diskTotalBytes: 500 * GIB, diskFreeBytes: 300 * GIB }, benchmark: { measuredAt: "2026-10-07T00:00:00Z", sampleBytes: 4096,
       memoryBytesPerSecond: 20 * GIB, storageBytesPerSecond: GIB, cacheHit: true }, hardwareTier: "personal" as const };
-    expect(planWorkingMemory({ ...input, modelBytes: 256 * MIB }).resources.systemRamSharePercent).toBe(65);
-    expect(planWorkingMemory({ ...input, modelBytes: 32 * GIB }).resources.systemRamSharePercent).toBe(65);
-    expect(planWorkingMemory({ ...input, modelBytes: 32 * GIB, benchmark: { ...input.benchmark, storageBytesPerSecond: 0 } }).resources.systemRamSharePercent).toBe(65);
+    // 16 GiB is one of the three capacity doublings from 8 to 64 GiB.
+    const expectedShare = 75 - 45 / 3;
+    expect(planWorkingMemory({ ...input, modelBytes: 256 * MIB }).resources.systemRamSharePercent).toBe(expectedShare);
+    expect(planWorkingMemory({ ...input, modelBytes: 32 * GIB }).resources.systemRamSharePercent).toBe(expectedShare);
+    expect(planWorkingMemory({ ...input, modelBytes: 32 * GIB, benchmark: { ...input.benchmark, storageBytesPerSecond: 0 } }).resources.systemRamSharePercent).toBe(expectedShare);
   });
 });

@@ -30,7 +30,8 @@ describe("loaded native candidate dispatch", () => {
       controller.signal, { ...context, beforeDispatch: guard });
     expect(state.rawRequest).not.toHaveBeenCalled(); release(); await work;
     expect(guard).toHaveBeenCalledOnce();
-    expect(state.rawRequest).toHaveBeenCalledWith("weight_inspect", { brainId: "fixture", count: 1 }, expect.any(Number), expect.anything(), false, undefined, undefined, undefined);
+    expect(state.rawRequest).toHaveBeenCalledWith("weight_inspect", { brainId: "fixture", count: 1 }, 120_000,
+      controller.signal, false, undefined, undefined, undefined, undefined, undefined, undefined, undefined);
     expect(state.start).not.toHaveBeenCalled(); expect(state.claimForegroundWorker).not.toHaveBeenCalled();
   });
   it("awaits the current async guard inside the serial slot and preserves a real late ACK", async () => {

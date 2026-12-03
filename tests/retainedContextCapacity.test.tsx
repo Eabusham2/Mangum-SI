@@ -80,7 +80,8 @@ describe("actual retained-context capacity contracts, not hardware speed evidenc
       deviceTopology: async () => topology(gpu())
     });
     const options = { modelBytes: 512 * 1024 ** 2, maximumPackedOwnerBytes: 65536, nonpackedControlBytes: 0, modelHiddenSize: 64,
-      modelLayers: 2, modelWorkspaceSlots: 8, fixedWorkingMemoryItems: 8, modelContextLimitTokens: 10000000 };
+      modelLayers: 2, modelWorkspaceSlots: 8, fixedWorkingMemoryItems: 8, modelContextLimitTokens: 10000000,
+      admissionScope: "existing-runtime" as const };
     const without = await planner.plan({ mode: "manual", requestedContextTokens: "8192", deviceResources: settings(false) }, options);
     const withGpu = await planner.plan({ mode: "manual", requestedContextTokens: "8192", deviceResources: settings(true) }, options);
     expect(withGpu.context.maximumTokens).toBeGreaterThan(without.context.maximumTokens);
@@ -118,7 +119,8 @@ describe("actual retained-context capacity contracts, not hardware speed evidenc
           ownerBytes: 0, primaryVolume: alias, allocationUnitBytes: 4096 }] })
     });
     const options = { modelBytes: 128 * 1024 ** 2, maximumPackedOwnerBytes: 65536, nonpackedControlBytes: 0,
-      modelHiddenSize: 512, modelLayers: 2, modelWorkspaceSlots: 8, fixedWorkingMemoryItems: 8, modelContextLimitTokens: 10000000 };
+      modelHiddenSize: 512, modelLayers: 2, modelWorkspaceSlots: 8, fixedWorkingMemoryItems: 8, modelContextLimitTokens: 10000000,
+      admissionScope: "existing-runtime" as const };
     const request = { mode: "manual" as const, requestedContextTokens: "5000000", deviceResources: selected };
     const plan = await planner.plan(request, options);
     expect(plan.context.selectedTokens).toBe(5000000);

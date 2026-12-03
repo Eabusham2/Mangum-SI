@@ -11,7 +11,7 @@ import type { McpClientService } from "./mcpClient";
 import { isCompanionMcpLabel } from "./mcpRegistry";
 import { reviewedAgentFamilySettings, type MobileAgentFamilyChange, type MobileAgentFamilySource } from "./mobileBrainSettings";
 import { validateExternalAdviceConfiguration, type ExternalAdviceService } from "./externalAdviceService";
-import { MODEL_PROVIDERS, modelProvider } from "../shared/modelProviders";
+import { MODEL_PROVIDERS, modelProvider, modelProviderEndpoint } from "../shared/modelProviders";
 import { canonicalPluginPackage } from "./pluginCatalog";
 import type { PluginService } from "./pluginService";
 import { CompanionExactReviews } from "./companionExactReview";
@@ -340,6 +340,9 @@ export class CompanionAccess {
     if (!definition || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < (removing ? 1 : 0) ||
         !removing && (typeof credential !== "string" || !credential.trim() || credential.length > 8192 || /[\r\n\0]/.test(credential))) throw invalid();
     if (endpoint !== undefined && typeof endpoint !== "string") throw invalid();
+    // Reject malformed/missing custom scopes and fixed-provider overrides
+    // before creating any review, using the same endpoint rules as storage.
+    try { modelProviderEndpoint(definition.id, endpoint); } catch { throw invalid(); }
     const current = (await service.credentialStatus(false)).find(row => row.provider === definition.id && row.endpoint === endpoint);
     if ((current?.revision ?? 0) !== revision || removing && !current?.configured) throw stale();
     const endpointLabel = endpoint ?? ("defaultEndpoint" in definition ? definition.defaultEndpoint : "the selected provider endpoint");

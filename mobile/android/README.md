@@ -47,7 +47,7 @@ Queue entries belong to their original brain. Stop requests wait for the host's 
 
 The retained suites live under [`tests/mobile/android/`](../../tests/mobile/android/): JVM tests in `unit/`, emulator/device tests in `instrumented/`, and the gateway contract suite in `ci/`. Gradle uses these source directories for its existing test tasks.
 
-`CompanionProtocolTest` and `CompanionSmokeTest` require the Android SDK and an emulator or device. The local fixture gateway in `ci/fake_gateway.py` supplies deterministic protocol responses without running a brain. Its tests cover transport and client behavior; model learning and real-device acceptance are separate checks.
+`CompanionProtocolTest` and `CompanionSmokeTest` require the Android SDK and an emulator or device. The local fixture gateway in `../../tests/mobile/android/ci/fake_gateway.py` supplies deterministic protocol responses without running a brain. Its tests cover transport and client behavior; model learning and real-device acceptance are separate checks.
 
 Run the pure gateway contract suite from the repository root:
 

@@ -12,7 +12,7 @@ const signer = require("../scripts/mac-native-kernel-sign.cjs") as {
   }>;
   finalizeAppNativeKernels(app: string, execute: (...args: unknown[]) => Promise<{ stdout: string }>): Promise<unknown>;
 };
-const health = await import(pathToFileURL(resolve("scripts/checks/packaged-worker-health.mjs")).href) as {
+const health = await import(pathToFileURL(resolve("tests/checks/packaged-worker-health.mjs")).href) as {
   packagedWorkerHealthDiagnostic(value: unknown, platform: string): Record<string, unknown>;
 };
 const app = resolve("work/Kernel fixture.app");
@@ -236,7 +236,7 @@ describe("native macOS kernel package custody", () => {
     expect(source).toContain('await import("@electron/osx-sign")');
     expect(source).toContain("{ retries: 3, interval: 5000, backoff: 5000 }");
     expect(source).not.toContain("signIgnore");
-    const smoke = readFileSync(resolve("scripts/checks/smoke-engine.mjs"), "utf8");
+    const smoke = readFileSync(resolve("tests/checks/smoke-engine.mjs"), "utf8");
     expect(smoke).toContain("healthOnly && health?.loadedBrains !== 0");
     expect(smoke).toContain("packagedWorkerHealthDiagnostic(health, process.platform)");
   });

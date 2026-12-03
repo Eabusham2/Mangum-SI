@@ -6,7 +6,7 @@ import { zipSync } from "fflate";
 import { afterEach, describe, expect, it } from "vitest";
 
 const repository = resolve(process.cwd());
-const verifier = join(repository, "scripts", "checks", "verify-packaged-compliance.mjs");
+const verifier = join(repository, "tests", "checks", "verify-packaged-compliance.mjs");
 const temporaryRoots: string[] = [];
 const legalFileCount = 3 + (await readdir(join(repository, "licenses"))).length;
 

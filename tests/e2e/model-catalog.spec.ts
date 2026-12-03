@@ -19,6 +19,7 @@ test.afterAll(async () => { await server?.close(); if (cache) await rm(cache, { 
 test.beforeEach(async ({ page }) => {
   await page.route("**/*", route => route.request().url().startsWith(`${base}/`) ? route.continue() : route.abort());
   await page.goto(`${base}/tests/e2e/model-catalog-fixture.html`);
+  await page.getByText(/^Saved model catalog/).click();
   await expect(page.getByRole("combobox", { name: "Saved models", exact: true })).toBeVisible();
 });
 
@@ -71,10 +72,12 @@ test("late reads cannot replace another owner or endpoint; failed live discovery
   await page.getByRole("button", { name: "Hold next catalog read", exact: true }).click();
   await page.getByRole("button", { name: "Reload saved catalog", exact: true }).click();
   await page.getByRole("button", { name: "Switch owner", exact: true }).click();
+  await page.getByText(/^Saved model catalog/).click();
   await expect(page.getByRole("combobox", { name: "Saved models", exact: true }).locator("option[value='synthetic-owner-b-8080']")).toHaveCount(1);
   await page.getByRole("button", { name: "Release old catalog read", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "Saved models", exact: true }).locator("option[value='synthetic-owner-a-8080']")).toHaveCount(0);
   await page.getByRole("button", { name: "Switch endpoint", exact: true }).click();
+  await page.getByText(/^Saved model catalog/).click();
   await expect(page.getByRole("combobox", { name: "Saved models", exact: true }).locator("option[value='synthetic-owner-b-8081']")).toHaveCount(1);
   await page.getByRole("button", { name: "Switch provider", exact: true }).click();
   await page.getByText(/^Saved model catalog/).click();

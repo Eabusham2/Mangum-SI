@@ -42,7 +42,7 @@ jobs:
 
       - name: Start host-backed same-brain gateway
         run: |
-          python3 mobile/android/ci/fake_gateway.py 41838 > "$RUNNER_TEMP/omni-ios-fake-gateway.log" 2>&1 &
+          python3 tests/mobile/android/ci/fake_gateway.py 41838 > "$RUNNER_TEMP/omni-ios-fake-gateway.log" 2>&1 &
           echo $! > "$RUNNER_TEMP/omni-ios-fake-gateway.pid"
           for attempt in {1..30}; do
             if curl --silent --output /dev/null http://127.0.0.1:41838/v1/health; then break; fi
