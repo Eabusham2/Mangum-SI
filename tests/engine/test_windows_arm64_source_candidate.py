@@ -29,6 +29,52 @@ WORKER_PE_FILES = (
     "_internal/pyarrow/_parquet.cp311-win_arm64.pyd", "_internal/pyarrow/arrow.dll",
     "_internal/pyarrow/parquet.dll", "_internal/_soundfile_data/libsndfile_arm64.dll",
 )
+# Exact build_bzip2 macro from the SHA-512-pinned Apache Arrow 26.0.1 source.
+BZIP2_UPSTREAM_MACRO = '''macro(build_bzip2)
+  message(STATUS "Building BZip2 from source")
+  set(BZIP2_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/bzip2_ep-install")
+  set(BZIP2_STATIC_LIB
+      "${BZIP2_PREFIX}/lib/${CMAKE_STATIC_LIBRARY_PREFIX}bz2${CMAKE_STATIC_LIBRARY_SUFFIX}"
+  )
+
+  set(BZIP2_EXTRA_ARGS "CC=${CMAKE_C_COMPILER}" "CFLAGS=${EP_C_FLAGS}")
+
+  if(CMAKE_OSX_SYSROOT)
+    list(APPEND BZIP2_EXTRA_ARGS "SDKROOT=${CMAKE_OSX_SYSROOT}")
+  endif()
+
+  if(CMAKE_AR)
+    list(APPEND BZIP2_EXTRA_ARGS AR=${CMAKE_AR})
+  endif()
+
+  if(CMAKE_RANLIB)
+    list(APPEND BZIP2_EXTRA_ARGS RANLIB=${CMAKE_RANLIB})
+  endif()
+
+  externalproject_add(bzip2_ep
+                      ${EP_COMMON_OPTIONS}
+                      CONFIGURE_COMMAND ""
+                      BUILD_IN_SOURCE 1
+                      BUILD_COMMAND ${MAKE} libbz2.a ${MAKE_BUILD_ARGS}
+                                    ${BZIP2_EXTRA_ARGS}
+                      INSTALL_COMMAND ${MAKE} install -j1 PREFIX=${BZIP2_PREFIX}
+                                      ${BZIP2_EXTRA_ARGS}
+                      INSTALL_DIR ${BZIP2_PREFIX}
+                      URL ${ARROW_BZIP2_SOURCE_URL}
+                      URL_HASH "SHA256=${ARROW_BZIP2_BUILD_SHA256_CHECKSUM}"
+                      BUILD_BYPRODUCTS "${BZIP2_STATIC_LIB}")
+
+  file(MAKE_DIRECTORY "${BZIP2_PREFIX}/include")
+  add_library(BZip2::BZip2 STATIC IMPORTED)
+  set_target_properties(BZip2::BZip2 PROPERTIES IMPORTED_LOCATION "${BZIP2_STATIC_LIB}")
+  target_include_directories(BZip2::BZip2 BEFORE INTERFACE "${BZIP2_PREFIX}/include")
+  set(BZIP2_INCLUDE_DIR "${BZIP2_PREFIX}/include")
+
+  add_dependencies(BZip2::BZip2 bzip2_ep)
+
+  list(PREPEND ARROW_BUNDLED_STATIC_LIBS BZip2::BZip2)
+endmacro()
+'''
 
 
 def pe(machine):
@@ -215,6 +261,68 @@ class WindowsArm64SourceCandidateTests(unittest.TestCase):
     def candidate(self):
         self.assertTrue(SCRIPT.is_file(), "Native dependency candidate builder is missing")
         return runpy.run_path(str(SCRIPT))
+
+    def test_bzip2_adaptation_refuses_unreviewed_source_without_writing(self):
+        script = self.candidate()
+        self.assertIn("adapt_arrow_bzip2", script)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            path = source / "cpp/cmake_modules/ThirdpartyToolchain.cmake"
+            changed = BZIP2_UPSTREAM_MACRO.replace("libbz2.a", "unreviewed.a")
+            put(source, path.relative_to(source), changed.encode())
+            with self.assertRaisesRegex(ValueError, "pinned Arrow.*bzip2"):
+                script["adapt_arrow_bzip2"](source)
+            self.assertEqual(path.read_text(), changed)
+
+    @unittest.skipUnless(shutil.which("cmake"), "CMake is needed for the no-compiler command boundary fixture")
+    def test_bzip2_uses_native_nmake_msvc_library_and_keeps_source_hash(self):
+        script = self.candidate()
+        self.assertIn("adapt_arrow_bzip2", script)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory).resolve()
+            path = source / "cpp/cmake_modules/ThirdpartyToolchain.cmake"
+            put(source, path.relative_to(source), BZIP2_UPSTREAM_MACRO.encode())
+            evidence = script["adapt_arrow_bzip2"](source)
+            self.assertEqual(evidence["upstreamMacroSha256"], "9f0406ec64d3f72cbcd3733145fa7fb8a701617ac59e88aed5a803b03ff14f98")
+            self.assertEqual(evidence["adaptedMacroSha256"], sha256(path.read_bytes()).hexdigest())
+            native = source / "native tools"
+            put(native, "nmake.exe", b"not executed by this fixture")
+            (native / "nmake.exe").chmod(0o755)
+            driver = source / "fixture.cmake"
+            driver.write_text('''
+set(CMAKE_C_COMPILER "''' + (native / "cl.exe").as_posix() + '''")
+set(EP_C_FLAGS "/DWIN32 /D_WINDOWS")
+set(EP_C_FLAGS_RELEASE "/O2 /MD /DNDEBUG")
+set(CMAKE_STATIC_LIBRARY_SUFFIX ".lib")
+set(ARROW_BZIP2_SOURCE_URL "https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz")
+set(ARROW_BZIP2_BUILD_SHA256_CHECKSUM "ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269")
+function(externalproject_add)
+  cmake_parse_arguments(EP "" "CONFIGURE_COMMAND;BUILD_IN_SOURCE;INSTALL_DIR;URL_HASH"
+    "BUILD_COMMAND;INSTALL_COMMAND;URL;BUILD_BYPRODUCTS" ${ARGN})
+  foreach(field BUILD_COMMAND INSTALL_COMMAND URL URL_HASH BUILD_BYPRODUCTS)
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${field}.txt" "${EP_${field}}")
+  endforeach()
+endfunction()
+foreach(operation add_library set_target_properties target_include_directories add_dependencies)
+  cmake_language(EVAL CODE "function(${operation})\nendfunction()")
+endforeach()
+function(target_compile_definitions)
+  file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/definitions.txt" "${ARGN}")
+endfunction()
+include("''' + path.as_posix() + '''")
+build_bzip2()
+''', encoding="utf-8")
+            subprocess.run([shutil.which("cmake"), "-P", driver], cwd=source, check=True, capture_output=True, text=True, timeout=15)
+            command = (source / "BUILD_COMMAND.txt").read_text().split(";")
+            self.assertEqual(command, [(native / "nmake.exe").as_posix(), "/nologo", "/f", "makefile.msc", "lib",
+                                       'CC="' + (native / "cl.exe").as_posix() + '"',
+                                       "CFLAGS=/DWIN32 /D_WINDOWS /O2 /MD /DNDEBUG -DBZ_EXPORT -D_FILE_OFFSET_BITS=64"])
+            install = (source / "INSTALL_COMMAND.txt").read_text().split(";")
+            self.assertIn("<SOURCE_DIR>/libbz2.lib", install)
+            self.assertIn((source / "bzip2_ep-install/lib/bz2.lib").as_posix(), install)
+            self.assertIn("<SOURCE_DIR>/bzlib.h", install)
+            self.assertEqual((source / "URL_HASH.txt").read_text(), "SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269")
+            self.assertEqual((source / "definitions.txt").read_text(), "BZip2::BZip2;INTERFACE;BZ_EXPORT")
 
     def test_official_runtime_candidates_keep_the_same_package_closure(self):
         script = self.candidate()

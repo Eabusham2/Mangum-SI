@@ -27,6 +27,7 @@ PYTHON_VERSION = (3, 11, 9)
 ARROW_VERSION = "26.0.1"
 ARROW_SOURCE = f"apache-arrow-{ARROW_VERSION}"
 ARROW_SHA512 = "2ee7efc6ae5b1a2d2c4f2daa52110d16d2e64c02f27f341b462459341528bdcdc796c043c4834baa80dbcb4bac0219d1c705741485973e9207656124f83e74dd"
+ARROW_BZIP2_MACRO_SHA256 = "9f0406ec64d3f72cbcd3733145fa7fb8a701617ac59e88aed5a803b03ff14f98"
 ARROW_WHEEL = f"pyarrow-{ARROW_VERSION}-cp311-cp311-win_arm64.whl"
 YAML_VERSION = "6.0.4"
 YAML_SOURCE = f"pyyaml-{YAML_VERSION}"
@@ -135,6 +136,52 @@ def extract_source(archive, destination):
     if not (source / "cpp" / "CMakeLists.txt").is_file() or not (source / "python" / "pyproject.toml").is_file():
         raise ValueError("The verified ASF source archive did not expose Arrow C++ and PyArrow.")
     return source
+
+
+def adapt_arrow_bzip2(source):
+    """Adapt only the sealed private Arrow copy's Unix-only bzip2 recipe."""
+    path = source / "cpp/cmake_modules/ThirdpartyToolchain.cmake"
+    if source.resolve().is_relative_to(ROOT) or path.is_symlink():
+        raise ValueError("Adapt bzip2 only in the private extracted Arrow source.")
+    original = path.read_text(encoding="utf-8")
+    matches = list(re.finditer(r"(?ms)^macro\(build_bzip2\)\n.*?^endmacro\(\)\n", original))
+    if len(matches) != 1 or hashlib.sha256(matches[0][0].encode()).hexdigest() != ARROW_BZIP2_MACRO_SHA256:
+        raise ValueError("The pinned Arrow source's bzip2 macro differs from the reviewed MSVC adaptation.")
+    match = matches[0]
+    macro = match[0]
+    start = macro.index("  externalproject_add(bzip2_ep")
+    end = macro.index('\n\n  file(MAKE_DIRECTORY', start)
+    # bzip2 1.0.8's native makefile.msc builds libbz2.lib, not libbz2.a.
+    # Keep Arrow's source URLs/hash, release CRT flags and expected bz2.lib path.
+    recipe = r'''  get_filename_component(BZIP2_MSVC_BIN "${CMAKE_C_COMPILER}" DIRECTORY)
+  find_program(BZIP2_NMAKE NAMES nmake.exe PATHS "${BZIP2_MSVC_BIN}"
+               NO_DEFAULT_PATH REQUIRED)
+  externalproject_add(bzip2_ep
+                      ${EP_COMMON_OPTIONS}
+                      CONFIGURE_COMMAND ""
+                      BUILD_IN_SOURCE 1
+                      BUILD_COMMAND "${BZIP2_NMAKE}" /nologo /f makefile.msc lib
+                                    "CC=\"${CMAKE_C_COMPILER}\""
+                                    "CFLAGS=${EP_C_FLAGS} ${EP_C_FLAGS_RELEASE} -DBZ_EXPORT -D_FILE_OFFSET_BITS=64"
+                      INSTALL_COMMAND "${CMAKE_COMMAND}" -E make_directory
+                                      "${BZIP2_PREFIX}/lib" "${BZIP2_PREFIX}/include"
+                              COMMAND "${CMAKE_COMMAND}" -E copy
+                                      "<SOURCE_DIR>/libbz2.lib" "${BZIP2_STATIC_LIB}"
+                              COMMAND "${CMAKE_COMMAND}" -E copy
+                                      "<SOURCE_DIR>/bzlib.h" "${BZIP2_PREFIX}/include/bzlib.h"
+                      INSTALL_DIR ${BZIP2_PREFIX}
+                      URL ${ARROW_BZIP2_SOURCE_URL}
+                      URL_HASH "SHA256=${ARROW_BZIP2_BUILD_SHA256_CHECKSUM}"
+                      BUILD_BYPRODUCTS "${BZIP2_STATIC_LIB}")'''
+    adapted = (macro[:start] + recipe + macro[end:]).replace(
+        '  set(BZIP2_INCLUDE_DIR',
+        '  target_compile_definitions(BZip2::BZip2 INTERFACE BZ_EXPORT)\n  set(BZIP2_INCLUDE_DIR',
+    )
+    with path.open("w", encoding="utf-8", newline="\n") as stream:
+        stream.write(original[:match.start()] + adapted + original[match.end():])
+    print("Adapted pinned Arrow bzip2 to native MSVC nmake (codec and source hash unchanged).", flush=True)
+    return {"id": "arrow-26.0.1-native-msvc-bzip2-v1", "upstreamMacroSha256": ARROW_BZIP2_MACRO_SHA256,
+            "adaptedMacroSha256": hashlib.sha256(adapted.encode()).hexdigest()}
 
 
 def pe_machine(stream, size):
@@ -368,6 +415,7 @@ def main():
     require_wheelhouse(wheelhouse, runtime | build)
     output.mkdir()
     source = extract_source(arrow_archive, output / "source")
+    bzip2_adaptation = adapt_arrow_bzip2(source)
     yaml_root = output / "yaml-source"
     unpack_verified(yaml_archive, yaml_root, algorithm="sha256", digest=YAML_SHA256, label="Build-only PyYAML source SHA-256")
     wheel, yaml_hash = build_arrow(source, yaml_root / YAML_SOURCE, output, wheelhouse, compiler, environment)
@@ -397,6 +445,7 @@ def main():
         },
         "msvcToolset": args.msvc_toolset, "windowsSdk": args.windows_sdk,
         "builderSourceSha256": file_digest(Path(__file__)),
+        "sourceAdaptations": [bzip2_adaptation],
         "buildWheelLockSha256": file_digest(BUILD_LOCK),
         "buildOnlyPyYaml": {"version": YAML_VERSION, "sourceSha256": YAML_SHA256, "wheelSha256": yaml_hash},
         "runtimeWheelLockSha256": file_digest(runtime_lock),

@@ -232,6 +232,7 @@ class EngineSourceContractTests(unittest.TestCase):
             spec.loader.exec_module(module)
         self.assertFalse(hasattr(module, "module_collection_mode"))
         self.assertFalse(hasattr(module, "hiddenimports"))
+        self.assertIn("omni_core._native_draft_copy", getattr(module, "excludedimports", []))
         self.assertEqual(module.datas[-1][1], ".")
         self.assertTrue((self.root / "hook-work" / C.MANIFEST_NAME).is_file())
 

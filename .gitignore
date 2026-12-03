@@ -10,6 +10,8 @@ playwright-report/
 .engine-build/
 engine-dist/
 engine/omni_core/native/
+# Qualified CPython draft-copy binaries are staged by the worker build.
+engine/omni_core/_native_draft_copy*.so
 __pycache__/
 .pytest_cache/
 *.py[cod]

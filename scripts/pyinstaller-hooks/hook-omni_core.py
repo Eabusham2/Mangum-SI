@@ -13,6 +13,10 @@ _contract = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_contract)
 datas = _contract.collect_source_data(_scripts.parent / "engine", Path(CONF["workpath"]) / _contract.MANIFEST_NAME)
 
+# Never discover a local CPython/architecture-specific draft-copy binary.
+# The POSIX builder explicitly adds the freshly built, qualified extension.
+excludedimports = ["omni_core._native_draft_copy"]
+
 # The pinned upstream PyArrow hook collects DLLs under pyarrow/, but not
 # delvewheel's adjacent pyarrow.libs directory and its loader order file.
 if sys.platform == "win32" and os.environ.get("OMNI_BUILD_WINDOWS_ARM64_FROZEN_CANDIDATE") == "1":
