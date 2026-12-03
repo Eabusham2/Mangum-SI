@@ -133,6 +133,20 @@ requireValue(
   ),
   `The MCP client version must match ${packageDocument.version}.`
 );
+const mcpApps = await readFile("src/main/mcpApps.ts", "utf8");
+requireValue(
+  mcpApps.includes(
+    `hostInfo: { name: "Omni AGI Studio", version: "${packageDocument.version}" }`
+  ),
+  `The MCP App host version must match ${packageDocument.version}.`
+);
+const cliModelClient = await readFile("src/main/cliModelClient.ts", "utf8");
+requireValue(
+  cliModelClient.includes(
+    `clientInfo: { name: "omni_agi_studio", title: "Omni AGI Studio", version: "${packageDocument.version}" }`
+  ),
+  `The private CLI client version must match ${packageDocument.version}.`
+);
 const engineRequirements = await readFile("engine/requirements.txt", "utf8");
 for (const constraint of [
   'torch==2.2.2; platform_system == "Darwin" and platform_machine == "x86_64"',

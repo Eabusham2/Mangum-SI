@@ -1,4 +1,4 @@
-# Omni AGI Studio v2
+# Omni AGI Studio v3
 
 Build a personal AI, teach it from your own material, and keep working with it in one continuous conversation.
 
