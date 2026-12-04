@@ -71,7 +71,8 @@ def _read(path):
     before = path.lstat()
     if not _ordinary(before):
         raise ValueError("Engine source contract requires regular input bytes")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    # Windows CRT text mode otherwise rewrites CRLF and treats Ctrl-Z as EOF.
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
     try:
         if _stamp(os.fstat(fd)) != _stamp(before):
             raise ValueError("Engine source changed before its build read")

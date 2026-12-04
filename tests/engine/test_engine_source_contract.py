@@ -2,6 +2,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -174,6 +175,34 @@ class EngineSourceContractTests(unittest.TestCase):
         self.put("omni_core/model.py", "# changed after analysis\n")
         with self.assertRaisesRegex(ValueError, "captured normal-build input"):
             C.verify_source_data(self.engine, self.worker)
+
+    def test_guarded_read_preserves_crlf_and_ctrl_z_in_windows_binary_mode(self):
+        path = self.engine / "dependency-qualification.json"
+        original = b'{\r\n  "qualified": true\r\n}\r\n\x1aafter-control-z\r\n'
+        path.write_bytes(original)
+        native_binary = getattr(os, "O_BINARY", 0)
+        binary_flag = native_binary or 0x8000
+        native_open, native_read = os.open, os.read
+        text_handles = set()
+
+        def windows_open(selected, flags):
+            # Keep real descriptors/stat checks; emulate only CRT translation
+            # on hosts without Windows' O_BINARY flag.
+            fd = native_open(selected, flags if native_binary else flags & ~binary_flag)
+            if not flags & binary_flag:
+                text_handles.add(fd)
+            return fd
+
+        def windows_read(fd, size):
+            body = native_read(fd, size)
+            return body.split(b"\x1a", 1)[0].replace(b"\r\n", b"\n") if fd in text_handles else body
+
+        with patch.object(os, "O_BINARY", binary_flag, create=True), \
+                patch.object(os, "open", side_effect=windows_open), \
+                patch.object(os, "read", side_effect=windows_read):
+            captured = C._read(path)
+        self.assertEqual(captured, original)
+        self.assertEqual(hashlib.sha256(captured).hexdigest(), hashlib.sha256(path.read_bytes()).hexdigest())
 
     def test_missing_kernel_or_readiness_closure_is_not_masked_by_python_data(self):
         _data, internal = self.package()
