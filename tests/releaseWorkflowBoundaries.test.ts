@@ -51,7 +51,7 @@ it("refuses to package a Linux ARM64 CI build without its staged CUDA artifact",
   const absent = spawnSync(process.execPath, ["-e",
     "const { Arch } = require('builder-util'); require('./scripts/portable-runtime-after-pack.cjs')({ electronPlatformName: 'linux', arch: Arch.arm64 });"
   ], { cwd: resolve("."), encoding: "utf8", timeout: 15_000,
-    env: { ...process.env, GITHUB_ACTIONS: "true", OMNI_MINI_CUDA_SIDECAR_STAGE: "" } });
+    env: { ...process.env, GITHUB_ACTIONS: "true", OMNI_MINI_CUDA_SIDECAR_STAGE: "", OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE: "" } });
   expect(absent.status).not.toBe(0);
   expect(absent.stderr).toContain("The linux-arm64 CI package needs its compiled Mini CUDA sidecar stage.");
 });

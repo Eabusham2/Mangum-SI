@@ -27,7 +27,7 @@ async function fixture(portable: boolean) {
 }
 describe("portable Windows build receipts (owned inert files only)", () => {
   beforeEach(() => {
-    for (const key of ["GITHUB_ACTIONS", "OMNI_MINI_CUDA_SIDECAR_STAGE", "OMNI_RELEASE_COMMIT"]) vi.stubEnv(key, "");
+    for (const key of ["GITHUB_ACTIONS", "OMNI_MINI_CUDA_SIDECAR_STAGE", "OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE", "OMNI_RELEASE_COMMIT"]) vi.stubEnv(key, "");
   });
   afterEach(() => vi.unstubAllEnvs());
   it("refuses an unqualified ARM64 worker on the normal Windows package route", async () => {
