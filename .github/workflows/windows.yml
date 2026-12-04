@@ -127,6 +127,11 @@ jobs:
         if: matrix.arch == 'x64'
         uses: ./.github/actions/stage-mini-cuda-sidecar
 
+      - name: Report native ARM64 checkout changes
+        if: always() && matrix.worker_arch == 'arm64'
+        shell: pwsh
+        run: git status --porcelain=v1 --untracked-files=all
+
       - name: Package unsigned signed-ready Windows installer and archive
         env:
           OMNI_SKIP_BUILD_DEPENDENCY_INSTALL: "1"

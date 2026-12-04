@@ -6,8 +6,10 @@ import json
 import shutil
 import struct
 import subprocess
+import sys
 import sysconfig
 import tempfile
+from time import monotonic
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -140,15 +142,19 @@ int main() {
             root = Path(directory)
             path = root / "cuda-device-guards.cpp"
             path.write_text(fixture + guards + checks, encoding="utf-8")
+            deadline = monotonic() + 60
             for version, windows in ((13040, True), (13040, False), (12080, False)):
                 with self.subTest(cuda=version, windows=windows):
-                    binary = root / "guards"
+                    binary = root / ("guards.exe" if sys.platform == "win32" else "guards")
                     command = [compiler, "-std=c++17", f"-DCUDART_VERSION={version}"]
                     if windows:
                         command.append("-DWINDOWS_FIXTURE")
-                    compiled = subprocess.run([*command, str(path), "-o", str(binary)], capture_output=True, text=True, timeout=15)
+                    # Keep compiler/linker byproducts in the owned fixture tree.
+                    # Allow bounded startup without consuming the 120s suite cap.
+                    compiled = subprocess.run([*command, str(path), "-o", str(binary)], cwd=root,
+                                              capture_output=True, text=True, timeout=min(45, max(0.1, deadline - monotonic())))
                     self.assertEqual(compiled.returncode, 0, compiled.stderr)
-                    subprocess.run([str(binary)], check=True, timeout=5)
+                    subprocess.run([str(binary)], cwd=root, check=True, timeout=5)
 
     def test_windows_x64_python_selects_x64_lock_when_os_reports_arm64(self):
         with patch.object(INSTALLER.sys, "platform", "win32"), \
