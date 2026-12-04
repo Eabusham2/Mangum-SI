@@ -23,8 +23,10 @@ function checkNativeSourceBuild({ env, root }) {
   if (git("rev-parse", "--verify", "HEAD^{commit}") !== commit ||
       git("ls-files", "-v", "-z").split("\0").some(row => /^[a-zS] /u.test(row)))
     throw new Error("Native ARM64 source packaging requires the exact source commit without masked paths.");
-  if ((env.GITHUB_ACTIONS === "true" || env.OMNI_RELEASE_COMMIT) && git("status", "--porcelain=v1", "--untracked-files=normal"))
-    throw new Error("Native ARM64 release packaging requires a clean source checkout.");
+  if (env.GITHUB_ACTIONS === "true" || env.OMNI_RELEASE_COMMIT) {
+    const dirty = git("status", "--porcelain=v1", "--untracked-files=normal");
+    if (dirty) throw new Error("Native ARM64 release packaging requires a clean source checkout.\n" + dirty);
+  }
   return commit;
 }
 

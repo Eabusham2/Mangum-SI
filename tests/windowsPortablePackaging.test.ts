@@ -133,6 +133,29 @@ describe("portable Windows build receipts (owned inert files only)", () => {
     expect(await reader.verifyWindowsPortableRuntimeReceipt({ directory: root, version: "1.1.1", sourceCommit: commit }))
       .toMatchObject({ sourceCommit: commit, workerArchitecture: "arm64" });
   });
+  it("identifies dirty source paths when refusing a native ARM64 release package", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-native-source-preflight-")); roots.push(root);
+    const checkout = join(root, "checkout"), stage = join(root, "stage");
+    await mkdir(checkout); await mkdir(stage);
+    const git = (...args: string[]) => execFileSync("git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q"); await writeFile(join(checkout, "source.txt"), "original source"); git("add", "source.txt");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
+    const commit = git("rev-parse", "HEAD"), selected = await realpath(stage);
+    await writeFile(join(selected, "receipt.json"), "{}"); await writeFile(join(selected, "runtime.lock"), "fixture lock");
+    await mkdir(join(selected, "cuda"));
+    const env = { GITHUB_ACTIONS: "true", OMNI_WINDOWS_ARM64_SOURCE_BUILD: "1", OMNI_NATIVE_ARM64_SOURCE_COMMIT: commit,
+      OMNI_NATIVE_ARM64_WORKER_RECEIPT: join(selected, "receipt.json"), OMNI_NATIVE_ARM64_DEPENDENCY_LOCK: join(selected, "runtime.lock"),
+      OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE: join(selected, "cuda") };
+    const { checkNativeSourceBuild: check } = require(join(process.cwd(), "tests/checks/windows-arm64-source-build.cjs")) as {
+      checkNativeSourceBuild(options: { env: Record<string, string>; root: string }): string
+    };
+    expect(check({ env, root: checkout })).toBe(commit);
+    await writeFile(join(checkout, "source.txt"), "changed source");
+    expect(() => check({ env, root: checkout })).toThrow(/source\.txt/);
+    await writeFile(join(checkout, "source.txt"), "original source");
+    await writeFile(join(checkout, "untracked-output.tmp"), "generated output");
+    expect(() => check({ env, root: checkout })).toThrow(/untracked-output\.tmp/);
+  });
   it("afterPack uses the installed builder's real Arch enum, verifies compiled source presence and records only actual package-byte evidence", async () => {
     const root = await fixture(true), hook = require(join(process.cwd(), "scripts", "portable-runtime-after-pack.cjs")) as (context: unknown) => Promise<void>;
     await hook({ electronPlatformName: "freebsd" }); // No file lookup or receipt for unsupported platforms.
