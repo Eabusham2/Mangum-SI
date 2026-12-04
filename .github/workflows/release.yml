@@ -145,7 +145,8 @@ jobs:
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WINDOWS_CSC_KEY_PASSWORD }}
           OMNI_SKIP_BUILD_DEPENDENCY_INSTALL: "1"
           OMNI_RELEASE_COMMIT: ${{ needs.verify.outputs.commit }}
-        run: npm run ${{ matrix.package_script }}
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Arch "${{ matrix.arch }}"
 
       - name: Test desktop UI contracts
         run: npm run test:ui:contract
