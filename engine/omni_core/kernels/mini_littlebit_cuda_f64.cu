@@ -82,6 +82,14 @@ struct MiniDirect {
 constexpr size_t direct_max = 8u * 1024u * 1024u;
 size_t aligned8(size_t n) { return (n + 7) & ~size_t(7); }
 
+bool device_compute_allowed(int index) {
+    // CUDA 13 removed cudaDeviceProp::computeMode; the attribute API is
+    // shared with CUDA 12. Refuse an unavailable or prohibited reading.
+    int mode = cudaComputeModeProhibited;
+    return cudaDeviceGetAttribute(&mode, cudaDevAttrComputeMode, index) == cudaSuccess
+        && mode != cudaComputeModeProhibited;
+}
+
 #if defined(OMNI_MINI_WINDOWS_UNIFIED_CUDA)
 constexpr int windows_arm_cuda_min = 13040;
 constexpr uint64_t windows_arm_cold = uint64_t(384) * 1024 * 1024;
@@ -92,7 +100,7 @@ bool read_windows_unified(int index, const char* expected, char* uuid, windows_b
     if (cudaRuntimeGetVersion(&runtime) != cudaSuccess || runtime < windows_arm_cuda_min
             || cudaDriverGetVersion(&driver) != cudaSuccess || driver < windows_arm_cuda_min) return false;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, index) != cudaSuccess || prop.computeMode == cudaComputeModeProhibited
+    if (cudaGetDeviceProperties(&prop, index) != cudaSuccess || !device_compute_allowed(index)
             || prop.integrated != 1 || prop.tccDriver != 0 || prop.major < 6) return false;
     static_assert(sizeof(prop.uuid.bytes) == 16 && sizeof(prop.luid) == 8);
     const char zero[16]{};
@@ -115,7 +123,7 @@ MINI_CUDA_EXPORT int omni_mini_cuda_direct_devices() {
 MINI_CUDA_EXPORT int omni_mini_cuda_direct_uuid(int index, char* output) {
     cudaDeviceProp prop{};
     if (!output || index < 0 || cudaGetDeviceProperties(&prop, index) != cudaSuccess ||
-            prop.computeMode == cudaComputeModeProhibited || prop.integrated || prop.major < 6) return 1;
+            !device_compute_allowed(index) || prop.integrated || prop.major < 6) return 1;
     std::memcpy(output, prop.uuid.bytes, 16);
     return 0;
 }
@@ -160,7 +168,7 @@ MINI_CUDA_EXPORT int omni_mini_cuda_direct_unified_uuid(int index, char* output)
 #if defined(__linux__)
     cudaDeviceProp prop{};
     if (!output || index < 0 || cudaGetDeviceProperties(&prop, index) != cudaSuccess ||
-            prop.computeMode == cudaComputeModeProhibited || prop.integrated != 1 || prop.major < 6) return 1;
+            !device_compute_allowed(index) || prop.integrated != 1 || prop.major < 6) return 1;
     std::memcpy(output, prop.uuid.bytes, 16);
     return 0;
 #elif defined(OMNI_MINI_WINDOWS_UNIFIED_CUDA)

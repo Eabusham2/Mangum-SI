@@ -5,6 +5,7 @@ import hashlib
 import json
 import shutil
 import struct
+import subprocess
 import sysconfig
 import tempfile
 import unittest
@@ -66,6 +67,89 @@ def pe_fixture(machine, *, dll):
 
 
 class EngineSchemaLockContractFixtures(unittest.TestCase):
+    def test_cuda_device_guards_compile_without_legacy_properties_and_refuse_query_failures(self):
+        compiler = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
+        if not compiler:
+            self.skipTest("host CUDA guard fixture needs a C++17 compiler")
+        source = (CUDA_BUILD.KERNELS / "mini_littlebit_cuda_f64.cu").read_text(encoding="utf-8")
+        start = source.index("namespace {", source.index("#ifdef OMNI_MINI_DIRECT_CUDA"))
+        guards = source[start:source.index("MINI_CUDA_EXPORT int omni_mini_cuda_direct_open(")]
+        start = source.index("MINI_CUDA_EXPORT int omni_mini_cuda_direct_unified_uuid(")
+        guards += source[start:source.index("MINI_CUDA_EXPORT int omni_mini_cuda_direct_open_unified(")]
+        fixture = r'''
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#define MINI_CUDA_EXPORT extern "C"
+#ifdef WINDOWS_FIXTURE
+#undef __linux__
+#define _WIN32
+#define OMNI_MINI_WINDOWS_UNIFIED_CUDA
+#else
+#undef _WIN32
+#define __linux__
+#endif
+constexpr int cudaSuccess = 0, cudaComputeModeProhibited = 2, cudaDevAttrComputeMode = 20;
+struct cudaDeviceProp {
+    struct { char bytes[16]; } uuid;
+    char luid[8]; unsigned luidDeviceNodeMask = 1;
+    int integrated = 0, tccDriver = 0, major = 12;
+#if CUDART_VERSION < 13000
+    int computeMode = 0;
+#endif
+};
+int mode = 0, query_error = 0;
+cudaDeviceProp physical{};
+int cudaDeviceGetAttribute(int* output, int attribute, int index) {
+    if (attribute != cudaDevAttrComputeMode || index != 3) return 1;
+    *output = mode; return query_error;
+}
+int cudaGetDeviceProperties(cudaDeviceProp* output, int) {
+    *output = physical;
+#if CUDART_VERSION < 13000
+    output->computeMode = mode;
+#endif
+    return 0;
+}
+int cudaRuntimeGetVersion(int* output) { *output = CUDART_VERSION; return 0; }
+int cudaDriverGetVersion(int* output) { *output = CUDART_VERSION; return 0; }
+int cudaGetDeviceCount(int* output) { *output = 4; return 0; }
+namespace windows_budget {
+struct Reading { uint64_t budget = 100, used = 0; };
+bool native_arm64_host() { return true; }
+bool read_local_budget(const char*, unsigned, Reading&) { return true; }
+}
+'''
+        checks = r'''
+int main() {
+    std::memset(physical.uuid.bytes, 1, 16);
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        mode = scenario == 1 ? cudaComputeModeProhibited : 0;
+        query_error = scenario == 2;
+        char output[16]; std::memset(output, 7, 16);
+        physical.integrated = 0;
+        if ((omni_mini_cuda_direct_uuid(3, output) == 0) != (scenario == 0)) return 1;
+        if (output[0] != (scenario == 0 ? 1 : 7)) return 2;
+        physical.integrated = 1; std::memset(output, 7, 16);
+        if ((omni_mini_cuda_direct_unified_uuid(3, output) == 0) != (scenario == 0)) return 3;
+        if (output[0] != (scenario == 0 ? 1 : 7)) return 4;
+    }
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "cuda-device-guards.cpp"
+            path.write_text(fixture + guards + checks, encoding="utf-8")
+            for version, windows in ((13040, True), (13040, False), (12080, False)):
+                with self.subTest(cuda=version, windows=windows):
+                    binary = root / "guards"
+                    command = [compiler, "-std=c++17", f"-DCUDART_VERSION={version}"]
+                    if windows:
+                        command.append("-DWINDOWS_FIXTURE")
+                    compiled = subprocess.run([*command, str(path), "-o", str(binary)], capture_output=True, text=True, timeout=15)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                    subprocess.run([str(binary)], check=True, timeout=5)
+
     def test_windows_x64_python_selects_x64_lock_when_os_reports_arm64(self):
         with patch.object(INSTALLER.sys, "platform", "win32"), \
                 patch.object(INSTALLER.platform, "machine", return_value="ARM64"), \
