@@ -2675,6 +2675,57 @@ class AdaptiveBrain:
                     named[name] = tensor
         return named
 
+    def _native_core_parameter_checksums(self) -> Dict[str, str]:
+        """Read origin receipt state through each representation's authority.
+
+        Ultra's packed26 projections, recurrent contacts and cortical controls
+        are byte authorities, not legacy packed16 Tensor buffers. Hash their
+        complete registered learned closure without unpacking or inventing a
+        Tensor alias. Existing Mini streams and Basic/Standard Tensor receipt
+        names retain their original format.
+        """
+
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_core_stream_checksums
+            return mini_core_stream_checksums(self)
+        roots = tuple((name, getattr(self, name)) for name in
+                      ("decoder", "memory_bridge", "idea_adapter", "router", "liquid", "modalities"))
+        if any(any(name in root.__dict__ for name in ("_ultra_native_owner_registry",
+                "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry",
+                "_ultra_native_substrate_registry")) for _prefix, root in roots):
+            return {prefix + ".native_learned_state": self._module_parameter_checksum(
+                (root,), reserve=self._reserve_core_diagnostic_state) for prefix, root in roots}
+        return {name: tensor_checksum([parameter])
+                for name, parameter in self._named_native_core_tensors().items()}
+
+    def _native_core_parameter_names(self) -> set[str]:
+        """Inventory receipt names without rehashing retained core weights."""
+
+        if getattr(self, "_mini_native_host", None) is not None:
+            from .mini_application_checkpoint import mini_core_stream_checksums
+            return set(mini_core_stream_checksums(self))
+        roots = tuple((name, getattr(self, name)) for name in
+                      ("decoder", "memory_bridge", "idea_adapter", "router", "liquid", "modalities"))
+        if any(any(name in root.__dict__ for name in ("_ultra_native_owner_registry",
+                "_ultra_native_recurrence_registry", "_ultra_native_cortical_registry",
+                "_ultra_native_substrate_registry")) for _prefix, root in roots):
+            return {prefix + ".native_learned_state" for prefix, _root in roots}
+        return set(self._named_native_core_tensors())
+
+    def _origin_sparse_recurrent_parameter_count(self) -> int:
+        """Count contacts allocated after sparse recurrent factory birth."""
+
+        from .ultra_spiking import UltraSTDPSynapses
+        seen: set[int] = set()
+        count = 0
+        for root in self._trainable_modules():
+            for module in root.modules():
+                if (type(module) is UltraSTDPSynapses or
+                        isinstance(module, STDPSynapses) and hasattr(module, "_sparse_state")) and id(module) not in seen:
+                    seen.add(id(module))
+                    count += int(module.logical_ternary_parameter_count)
+        return count
+
     def _sync_stability_state(self) -> None:
         """Keep legacy floating anchors aligned if any remain.
 
@@ -3120,7 +3171,6 @@ class AdaptiveBrain:
         mini_native = getattr(self, "_mini_native_host", None) is not None
         if mini_native:
             from .mini_adaptive_application import MINI_INITIALIZATION
-            from .mini_application_checkpoint import mini_core_stream_checksums
             initialized_core_parameters = self.config.native_architecture["sizing"]["logicalWeightCount"]
         # A fresh sparse router has zero allocated recurrent contacts. The
         # curriculum may allocate blocks (and repeat layers) before this
@@ -3129,16 +3179,7 @@ class AdaptiveBrain:
         # contacts here only; their signs/strengths remain in the exact live
         # checksum and named-tensor checks below. Do not count potential N²
         # connectivity or exempt any learned tensor from those checks.
-        seen_recurrent_owners: set[int] = set()
-        for root in self._trainable_modules():
-            for module in root.modules():
-                if (isinstance(module, STDPSynapses)
-                        and hasattr(module, "_sparse_state")
-                        and id(module) not in seen_recurrent_owners):
-                    seen_recurrent_owners.add(id(module))
-                    initialized_core_parameters -= int(
-                        module.logical_ternary_parameter_count
-                    )
+        initialized_core_parameters -= self._origin_sparse_recurrent_parameter_count()
         initialization = validated.get("randomInitialization")
         architecture = validated.get("architectureScale")
         if self.config.native_architecture is not None and (
@@ -3157,7 +3198,7 @@ class AdaptiveBrain:
             "assemblies": len(self.memory.assemblies),
             "synapses": len(self.memory.synapses),
         }
-        native_names = set(mini_core_stream_checksums(self) if mini_native else self._named_native_core_tensors())
+        native_names = self._native_core_parameter_names()
         initialization_algorithm = (MINI_INITIALIZATION if mini_native else BASIC_INITIALIZATION
                                     if basic_birth is not None else "torch-seeded-module-initialization-v1")
         changed_names = receipt.get("changedNativeCoreTensorNames")
@@ -5421,11 +5462,7 @@ class AdaptiveBrain:
         mini_native = getattr(self, "_mini_native_host", None) is not None
         if mini_native:
             from .mini_adaptive_application import MINI_INITIALIZATION
-            from .mini_application_checkpoint import mini_core_stream_checksums
-            parameter_checksums_before = mini_core_stream_checksums(self)
-        else:
-            parameter_checksums_before = {name: tensor_checksum([parameter])
-                for name, parameter in self._named_native_core_tensors().items()}
+        parameter_checksums_before = self._native_core_parameter_checksums()
         substrate_before = {
             "neurons": len(self.memory.neurons),
             "assemblies": len(self.memory.assemblies),
@@ -5485,8 +5522,7 @@ class AdaptiveBrain:
             "rlhf": False,
         }
         transient_reset = self._clear_ground_up_transient_state()
-        parameter_checksums_after = (mini_core_stream_checksums(self) if mini_native else
-            {name: tensor_checksum([parameter]) for name, parameter in self._named_native_core_tensors().items()})
+        parameter_checksums_after = self._native_core_parameter_checksums()
         changed_tensors = sorted(
             name
             for name, checksum in parameter_checksums_after.items()

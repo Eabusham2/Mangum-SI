@@ -53,6 +53,61 @@ class BrainBoundary:
 
 
 class FingerprintCases(unittest.TestCase):
+    def test_origin_receipt_reads_packed26_core_without_legacy_tensor_adapter(self):
+        brain_module = importlib.import_module(PACKAGE + ".brain")
+        brain = object.__new__(brain_module.AdaptiveBrain)
+        brain._reserve_core_diagnostic_state = lambda _size: None
+        names = ("decoder", "memory_bridge", "idea_adapter", "router", "liquid", "modalities")
+        for name in names:
+            root, _owner = self.fixture(name="projection:" + name)
+            setattr(brain, name, root)
+        router, _owner, recurrent = self.recurrent_fixture()
+        brain.router = router
+        with patch.object(type(recurrent), "authoritative_packed_tensors",
+                          side_effect=AssertionError("legacy16 tensor adapter forbidden")):
+            before = brain._native_core_parameter_checksums()
+            self.assertEqual(set(before), {name + ".native_learned_state" for name in names})
+            with patch.object(brain, "_module_parameter_checksum", side_effect=AssertionError("inventory must not rehash")):
+                self.assertEqual(brain._native_core_parameter_names(), set(before))
+            recurrent.step(torch.tensor([1.0, 0]), torch.zeros(2))
+            recurrent.step(torch.zeros(2), torch.tensor([0.0, 1]))
+            after = brain._native_core_parameter_checksums()
+        self.assertNotEqual(before["router.native_learned_state"], after["router.native_learned_state"])
+        self.assertEqual({name for name in before if before[name] != after[name]},
+                         {"router.native_learned_state"})
+
+    def test_origin_receipt_preserves_existing_basic_standard_and_mini_checksums(self):
+        brain_module = importlib.import_module(PACKAGE + ".brain")
+        brain = object.__new__(brain_module.AdaptiveBrain)
+        parameter = torch.tensor([1, 2, 3], dtype=torch.uint8)
+        brain._named_native_core_tensors = lambda: {"decoder.packed_synapses": parameter}
+        for name in ("decoder", "memory_bridge", "idea_adapter", "router", "liquid", "modalities"):
+            setattr(brain, name, nn.Module())
+        for tier in ("basic", "personal"):
+            brain.config = types.SimpleNamespace(hardware_tier=tier)
+            self.assertEqual(brain._native_core_parameter_checksums(),
+                             {"decoder.packed_synapses": N.tensor_checksum([parameter])})
+            with patch.object(brain_module, "tensor_checksum", side_effect=AssertionError("inventory must not rehash")):
+                self.assertEqual(brain._native_core_parameter_names(), {"decoder.packed_synapses"})
+        brain._mini_native_host = object()
+        checkpoint = importlib.import_module(PACKAGE + ".mini_application_checkpoint")
+        with patch.object(checkpoint, "mini_core_stream_checksums", return_value={"decoder.native": "stream-digest"}):
+            self.assertEqual(brain._native_core_parameter_checksums(), {"decoder.native": "stream-digest"})
+
+    def test_origin_sparse_recurrent_count_includes_ultra_and_standard_allocations_once(self):
+        brain_module = importlib.import_module(PACKAGE + ".brain")
+        spiking = importlib.import_module(PACKAGE + ".spiking")
+        root, _owner, ultra = self.recurrent_fixture()
+        standard = spiking.STDPSynapses(2, 2, learning_rate=1)
+        root.standard = standard
+        brain = object.__new__(brain_module.AdaptiveBrain)
+        brain._trainable_modules = lambda: (root, root)
+        self.assertEqual(brain._origin_sparse_recurrent_parameter_count(), 0)
+        for recurrence in (ultra, standard):
+            recurrence.step(torch.tensor([1.0, 0]), torch.zeros(2))
+            recurrence.step(torch.zeros(2), torch.tensor([0.0, 1]))
+        self.assertEqual(brain._origin_sparse_recurrent_parameter_count(), 8)
+
     def test_actual_whole_brain_aggregate_includes_plain_memory_only_for_ultra(self):
         brain_module = importlib.import_module(PACKAGE + ".brain")
         root, _owner = self.fixture()
