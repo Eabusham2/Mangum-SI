@@ -6,12 +6,13 @@ import { isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 import type { DesktopUpdateCandidate } from "./desktopUpdates";
 import type { PortableBootstrap } from "./portableBootstrap";
-import { PORTABLE_RUNTIME_CONTROL, portableLinuxLauncher } from "./portableRuntimeNative.mjs";
+import { PORTABLE_RUNTIME_CONTROL, portableLinuxLauncher, portableProductIdentity } from "./portableRuntimeNative.mjs";
 import type { PortableRuntimeTransition } from "./portableRuntimeTransition";
 import { portableContains, portableDirectoryIdentity, portableOwnsDirectory } from "./portableWorkspaceFiles";
 import type { PortableWorkspaceService } from "./portableWorkspaceService";
 
 export interface PosixDesktopUpdateInput {
+  productName?: string;
   mode: "mac" | "linux-appimage" | "linux-portable";
   archive: string;
   executable: string;
@@ -28,6 +29,7 @@ export interface PreparedPosixDesktopUpdate {
 }
 
 export interface PortableWorkspaceUpdateInput {
+  productName?: string;
   mode: "mac" | "linux-portable";
   archive: string;
   archiveIdentity: string;
@@ -43,6 +45,7 @@ interface StagedPortableWorkspaceRuntime {
 }
 type PosixRun = (executable: string, args: string[], options?: { scratch?: string; signal?: AbortSignal }) => Promise<{ stdout: string; stderr: string }>;
 interface PortableRuntimeExchangeInput {
+  productName?: string;
   root: string; deviceDataRoot: string; locationSha256: string; nativeExchange?: string;
   transition: PortableRuntimeTransition; previousJournalSha256?: string; incoming?: string; launcher?: string;
   executable: string; parentPid: number; helperPath: string;
@@ -70,7 +73,7 @@ interface PosixHelper {
     relaunch?: (executable: string, mode: PosixDesktopUpdateInput["mode"]) => Promise<void>;
     run?: PosixRun;
   }): Promise<void>;
-  relaunchPosix(executable: string, mode: PosixDesktopUpdateInput["mode"]): Promise<void>;
+  relaunchPosix(executable: string, mode: PosixDesktopUpdateInput["mode"], restored?: boolean, productName?: string): Promise<void>;
 }
 
 const requireHelper = createRequire(import.meta.url);
@@ -103,7 +106,7 @@ export async function inspectSealedPortableRuntimeRecovery(input: {
   const helper = requireHelper(join(resources, "tools", "desktop-update-posix.cjs")) as PosixHelper;
   const signal = AbortSignal.any([input.signal, AbortSignal.timeout(180_000)]);
   return helper.inspectPortableRuntimeRecovery({ mode, archive, archiveIdentity, version: candidate.version,
-    arch: candidate.arch, sourceCommit: candidate.sourceCommit, signal });
+    arch: candidate.arch, sourceCommit: candidate.sourceCommit, signal, productName: candidate.productName });
 }
 
 export async function copyStagedPortableRuntime(source: string, target: string, platform: "darwin" | "linux"): Promise<void> {
@@ -123,10 +126,12 @@ export async function prepareSealedPortableRuntimeUpdate(input: {
   workspace: Pick<PortableWorkspaceService, "sealRuntimeUpdate">;
 }): Promise<PreparedPosixDesktopUpdate> {
   const { bootstrap, candidate, resources } = input, mac = bootstrap.platform === "darwin";
+  const product = portableProductIdentity(candidate.productName);
   if (bootstrap.platform === "win32" || candidate.mode !== (mac ? "mac-portable-workspace" : "linux-portable-workspace") ||
-      bootstrap.platform !== process.platform || resources !== process.resourcesPath) throw new Error("The portable update belongs to a different application.");
+      bootstrap.platform !== process.platform || resources !== process.resourcesPath ||
+      portableProductIdentity(bootstrap.productName).productName !== product.productName) throw new Error("The portable update belongs to a different application.");
   const root = await realpath(bootstrap.root), control = join(root, PORTABLE_RUNTIME_CONTROL);
-  const active = mac ? join(root, "Omni AGI Studio.app") : join(root, "omni-agi-studio");
+  const active = mac ? join(root, product.macApp) : join(root, product.linuxExe);
   const fold = (path: string) => mac ? path.toLowerCase() : path;
   for (const protectedRoot of input.protectedRoots) {
     const protectedPath = await realpath(protectedRoot).catch(error => {
@@ -146,7 +151,8 @@ export async function prepareSealedPortableRuntimeUpdate(input: {
   const token = randomUUID(), slot = mac ? null : `slot-${token}`, leaf = mac ? `.omni-next-${token}.app` : undefined;
   const destination = mac ? join(root, leaf!) : join(control, slot!);
   const staged = await stagePortableWorkspaceRuntime({ mode: mac ? "mac" : "linux-portable", archive: input.archive,
-    archiveIdentity: input.archiveIdentity, executable: process.execPath, version: candidate.version, arch: candidate.arch }, resources);
+    archiveIdentity: input.archiveIdentity, executable: process.execPath, version: candidate.version, arch: candidate.arch,
+    productName: product.productName }, resources);
   let owner: Awaited<ReturnType<typeof portableDirectoryIdentity>> | undefined;
   const clean = async () => { if (owner && await portableOwnsDirectory(destination, owner).catch(() => false)) await rm(destination, { recursive: true, force: true }); };
   try {
@@ -158,7 +164,8 @@ export async function prepareSealedPortableRuntimeUpdate(input: {
     const helper = requireHelper(helperPath) as PosixHelper;
     const prepared = await helper.preparePortableRuntimeExchange({ ...plan, root, deviceDataRoot: bootstrap.deviceDataRoot,
       locationSha256: bootstrap.locationSha256, nativeExchange: mac ? join(resources, "tools", "omni-portable-exchange") : undefined,
-      executable: process.execPath, parentPid: process.pid, helperPath, incoming: leaf, launcher: slot ? portableLinuxLauncher(slot) : undefined });
+      executable: process.execPath, parentPid: process.pid, helperPath, incoming: leaf, productName: product.productName,
+      launcher: slot ? portableLinuxLauncher(slot, product.productName) : undefined });
     return { launch: prepared.launch, discard: async () => { try { await prepared.discard(); } finally { await clean(); } } };
   } catch (error) { await clean().catch(() => {}); throw error; }
   finally { await staged.discard().catch(() => {}); }

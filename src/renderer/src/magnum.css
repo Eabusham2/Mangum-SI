@@ -65,11 +65,6 @@
 .magnum-rail-more[open] { border-top: 1px solid var(--border); margin-top: 6px; }
 .magnum-rail-more button { width: 100%; }
 .app-shell .workspace-header__activity { display: none; }
-.app-shell .chat-layout { grid-template-columns: minmax(0, 1fr) !important; }
-.app-shell .chat-layout .conversation { grid-column: 1 !important; grid-row: 1 !important; }
-.app-shell .chat-layout .cortex-panel { display: none; }
-.app-shell .workspace-inspector-toggle { display: inline-grid; }
-.app-shell .workspace-body--inspector-open .cortex-panel { display: block; position: absolute; z-index: 70; top: 49px; right: 0; bottom: 0; width: min(390px, 90%); background: var(--panel-raised); }
 .app-shell .runtime-label { display: none; }
 .magnum-chat-options { position: relative; }
 .magnum-chat-options > summary { cursor: pointer; list-style: none; padding: 8px 12px; color: var(--text-2); border: 1px solid var(--border); border-radius: 9px; font-size: 12px; }

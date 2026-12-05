@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { _electron as electron, expect, test } from "@playwright/test";
+import { productUi, revealChatOptions, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const inheritedEnvironment = Object.fromEntries(
@@ -44,11 +45,13 @@ test("offline preview keeps imagination recording in chat without claiming persi
     const draft = "Keep this draft while inspecting chat recording controls";
     await composer.fill(draft);
     const navigation = page.getByRole("navigation", { name: "Workspace", exact: true });
+    await revealWorkspaceControls(page);
     await expect(navigation.getByRole("button")).toHaveCount(5);
-    for (const label of ["Conversation", "Training & Evolution", "Brain map", "Tools & permissions", "Settings"]) {
+    for (const label of productUi.routes) {
       await expect(navigation.getByRole("button", { name: label, exact: true })).toBeVisible();
     }
     await expect(navigation.getByRole("button", { name: "Imagination", exact: true })).toHaveCount(0);
+    await revealChatOptions(page);
     const record = page.getByRole("button", { name: "Record", exact: true });
     await record.click();
     const panel = page.locator(".chat-capture-panel");
@@ -61,7 +64,7 @@ test("offline preview keeps imagination recording in chat without claiming persi
     await record.click();
     await expect(record).toHaveAttribute("aria-expanded", "false");
     await expect(panel).toBeHidden();
-    await navigation.getByRole("button", { name: "Training & Evolution", exact: true }).click();
+    await navigation.getByRole("button", { name: productUi.learningRoute, exact: true }).click();
     await page.getByRole("button", { name: "Back to conversation", exact: true }).click();
     await expect(composer).toHaveValue(draft);
     await expect(page.getByLabel("Send message")).toBeDisabled();

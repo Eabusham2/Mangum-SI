@@ -4,9 +4,8 @@ $stage = [IO.Path]::GetFullPath($env:OMNI_DESKTOP_UPDATE_STAGE)
 $nonce = $env:OMNI_DESKTOP_UPDATE_NONCE
 [Environment]::SetEnvironmentVariable('OMNI_DESKTOP_UPDATE_STAGE', $null)
 [Environment]::SetEnvironmentVariable('OMNI_DESKTOP_UPDATE_NONCE', $null)
-$exe = 'Omni AGI Studio.exe'
 $directories = @('locales', 'resources')
-$files = @($exe, 'chrome_100_percent.pak', 'chrome_200_percent.pak', 'chrome_crashpad_handler.exe',
+$files = @('chrome_100_percent.pak', 'chrome_200_percent.pak', 'chrome_crashpad_handler.exe',
   'd3dcompiler_47.dll', 'dxcompiler.dll', 'dxil.dll', 'ffmpeg.dll', 'icudtl.dat', 'libEGL.dll', 'libGLESv2.dll', 'resources.pak',
   'snapshot_blob.bin', 'v8_context_snapshot.bin', 'vk_swiftshader.dll', 'vk_swiftshader_icd.json', 'vulkan-1.dll', 'LICENSE', 'LICENSES.chromium.html')
 $incoming = [IO.Path]::Combine($stage, 'incoming')
@@ -91,6 +90,11 @@ try {
   }
   $plan = [IO.File]::ReadAllText($planPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
   if ($plan.version -ne 1 -or $plan.nonce -cne $nonce -or $plan.target -cnotmatch '^\d+\.\d+\.\d+$' -or $plan.parentPid -lt 1) { throw 'Invalid Windows update handoff.' }
+  if ($null -eq $plan.productName -or $plan.productName -ceq 'Omni AGI Studio') { $productName = 'Omni AGI Studio' }
+  elseif ($plan.productName -ceq 'Magnum AI') { $productName = 'Magnum AI' }
+  else { throw 'Unsupported Windows update product identity.' }
+  $exe = "$productName.exe"
+  $files = @($exe) + $files
   $root = [IO.Path]::GetFullPath($plan.root)
   $stageParent = [IO.Path]::GetDirectoryName($stage)
   if ($stageParent -ne $root -and $stageParent -ne [IO.Path]::GetDirectoryName($root)) { throw 'The Windows update stage is outside the installation volume boundary.' }
@@ -165,7 +169,7 @@ try {
     if ($orderlyExit) {
       try {
         Add-Type -AssemblyName PresentationFramework
-        $null = [Windows.MessageBox]::Show("Studio could not apply the update.`n$detail`n`nRecovery files: $stage", 'Omni AGI Studio update')
+        $null = [Windows.MessageBox]::Show("Studio could not apply the update.`n$detail`n`nRecovery files: $stage", "$productName update")
       } catch { }
     }
   }

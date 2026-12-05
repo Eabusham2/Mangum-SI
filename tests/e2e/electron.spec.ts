@@ -3,6 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { OmniApi } from "../../src/shared/types";
+import { productUi } from "./product-ui-contract";
 import {
   _electron as electron,
   expect,
@@ -88,7 +89,7 @@ function environment(dataDirectory: string, installed: boolean): Record<string, 
     ...inherited,
     NODE_ENV: "test",
     OMNI_E2E_CHAT_DELAY_MS: "3000",
-    OMNI_AGI_DATA_DIR: dataDirectory,
+    [productUi.dataEnvironmentVariable]: dataDirectory,
     OMNI_PACKAGED_ENGINE_REQUIRED: installed ? "1" : "",
     OMNI_PYTHON: installed
       ? ""

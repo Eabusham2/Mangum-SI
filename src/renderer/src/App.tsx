@@ -10841,7 +10841,12 @@ export function App() {
   const home = useCallback((): void => {
     const state = tabsRef.current;
     const existing = Object.values(state.sessions).find(session => session.kind === "home" && paneForTab(state, session.id));
-    if (existing) dispatchTabs({ type: "focus-tab", tabId: existing.id });
+    if (existing) {
+      const request: WorkspaceNavigationRequest = { sequence: ++navigationSequence.current,
+        location: { sessionId: existing.id, page: "library" } };
+      setNavigationRequests(current => ({ ...current, [existing.id]: request }));
+      dispatchTabs({ type: "focus-tab", tabId: existing.id });
+    }
     else dispatchTabs({ type: "new-home" });
   }, []);
   useEffect(() => window.omni?.appSettings?.onInterfaceCommand?.(value => {

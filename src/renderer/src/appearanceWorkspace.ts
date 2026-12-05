@@ -1,4 +1,5 @@
 import type { AppearancePreferences } from "../../shared/types";
+import { MAGNUM_EDITION } from "../../shared/productBrand";
 import {
   APPEARANCE_LAYOUTS,
   APPEARANCE_PALETTES,
@@ -13,7 +14,7 @@ export { WORKSPACE_ARRANGEMENTS, type WorkspaceArrangement, type AppearanceProfi
 
 export const DEFAULT_APPEARANCE_WORKSPACE: AppearanceWorkspacePreferences = {
   schemaVersion: 1,
-  arrangement: "split",
+  arrangement: MAGNUM_EDITION ? "focus" : "split",
   notificationsEnabled: false,
   profiles: []
 };

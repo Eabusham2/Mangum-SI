@@ -11,6 +11,15 @@ the system installer. If you're running a portable copy, see
 [Update a portable workspace](portable-workspaces.md#update-a-portable-workspace)
 for the in-place and separate-folder options.
 
+Magnum AI uses only its independent
+[Magnum-AI stable release source](https://github.com/Eabusham2/Magnum-AI/releases).
+It never falls back to Omni-AGI releases. Public package names begin with
+`Magnum.AI-`; the release manifest must identify Magnum AI and the exact source
+commit behind its tag. Package sizes and SHA-256 hashes must agree with both
+GitHub's asset metadata and the verified manifest before installation.
+If no stable Magnum release is published yet, checking reports that the release
+service could not provide it; it does not select an Omni package instead.
+
 ## Acceleration
 
 In **Appearance → Performance**, **Acceleration** is an installation-wide

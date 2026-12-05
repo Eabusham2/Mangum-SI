@@ -770,9 +770,11 @@ jobs:
           notes=()
           if test -f "docs/releases/$RELEASE_TAG.md"; then
             notes=(--notes-file "docs/releases/$RELEASE_TAG.md")
+          else
+            notes=(--generate-notes)
           fi
+          RELEASE_PRODUCT="$(node -p "require('./package.json').build.productName")"
           gh release create "$RELEASE_TAG" "${assets[@]}" \
             --verify-tag \
-            --title "Omni AGI Studio $RELEASE_TAG" \
-            "${notes[@]}" \
-            --generate-notes
+            --title "$RELEASE_PRODUCT $RELEASE_TAG" \
+            "${notes[@]}"

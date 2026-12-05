@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
+import { PRODUCT_SHORT_NAME } from "../../shared/productBrand";
 import { USER_PROFILE_FIELDS, USER_PROFILE_TEXT_LIMIT, localProfileDate, normalizeUserProfile, type UserProfile, type UserProfileApi, type UserProfileAttachment, type UserProfileSnapshot } from "../../shared/userProfile";
 import { LinkedVaultControls } from "./LinkedVaultAccess";
 import { PersonalizationMaterials } from "./PersonalizationMaterials";
@@ -259,7 +260,7 @@ export function OnboardingProfileStep({ api, preview = false, showTutorialHints 
     <div className="onboarding-profile__notice">
       <strong>{preview ? "Preview profile · simulated local state" : "Optional private profile · real settings"}</strong>
       <p>{preview ? "This preview uses an in-memory demo adapter. No personal details are written to the app, browser storage or a brain."
-        : "Saved on this device in Omni’s private app data, not browser storage. Only the fields you choose to save are kept."}</p>
+        : `Saved on this device in ${PRODUCT_SHORT_NAME}’s private app data, not browser storage. Only the fields you choose to save are kept.`}</p>
     </div>
     <form onSubmit={event => void save(event)} onFocusCapture={() => onInteract?.()} aria-describedby={`${id}-privacy`}>
       <fieldset disabled={loading || saving || !api || !snapshot} className="onboarding-profile__fields"><legend>About you · all fields optional</legend>

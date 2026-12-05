@@ -13,9 +13,6 @@ const { createGunzip } = require("node:zlib");
 const exec = promisify(execFile);
 const STAGE = ".omni-desktop-update-";
 const STABLE = /^[1-9]\d{0,8}\.(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})$/u;
-const PRODUCT = "Omni AGI Studio";
-const LINUX_EXE = "omni-agi-studio";
-const APP_ID = "ai.omniagi.studio";
 const PORTABLE_CONTROL = ".omni-portable-runtime";
 const PORTABLE_TX = "transaction-";
 const PORTABLE_UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -23,12 +20,21 @@ const SHA256 = /^[a-f0-9]{64}$/u;
 const PORTABLE_RECEIPT_BYTES = 4096;
 const PORTABLE_EXCLUDED = new Set(["data", "portable", "omni-portable.json", "portable-workspace.json", PORTABLE_CONTROL]);
 const MAX_BYTES = 8n * 1024n ** 3n;
-const LINUX_TOP = new Set([LINUX_EXE, "LICENSE", "LICENSE.electron.txt", "LICENSES.chromium.html", "chrome-sandbox", "chrome_crashpad_handler",
+const LINUX_TOP = new Set(["LICENSE", "LICENSE.electron.txt", "LICENSES.chromium.html", "chrome-sandbox", "chrome_crashpad_handler",
   "chrome_100_percent.pak", "chrome_200_percent.pak", "icudtl.dat", "libEGL.so", "libGLESv2.so", "libffmpeg.so", "libvk_swiftshader.so",
   "libvulkan.so.1", "locales", "resources", "resources.pak", "snapshot_blob.bin", "v8_context_snapshot.bin", "vk_swiftshader_icd.json"]);
 const LINUX_RESOURCES = new Set(["app.asar", "app.asar.unpacked", "app-update.yml", "catalog", "engine", "engine-runtime", "licenses", "tools", "desktop-update-posix.cjs", "desktop-update"]);
 
 function fail(message) { throw new Error(message); }
+// The detached helper cannot import the application after its bundle moves.
+// Keep the same two exact recognized identities as portableProductIdentity;
+// never accept arbitrary executable, bundle or application identifier inputs.
+function updateProduct(productName = "Omni AGI Studio") {
+  if (productName !== "Omni AGI Studio" && productName !== "Magnum AI") fail("Unsupported desktop update product identity.");
+  return { productName, linuxExe: productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio",
+    appId: productName === "Magnum AI" ? "ai.magnum.studio" : "ai.omniagi.studio",
+    releasePattern: productName === "Magnum AI" ? "Magnum[ .]AI" : "Omni[ .]AGI[ .]Studio" };
+}
 const uid = () => process.getuid?.();
 const lstat = path => fs.lstat(path, { bigint: true });
 const id = ({ dev, ino, size, ctimeNs, mtimeNs }) => [dev, ino, size, ctimeNs, mtimeNs].map(String).join(":");
@@ -149,17 +155,19 @@ async function checkTree(root) {
   }
 }
 
-async function macBundleIdentity(bundle, run) {
-  const info = join(bundle, "Contents", "Info.plist"), executable = join(bundle, "Contents", "MacOS", PRODUCT);
+async function macBundleIdentity(bundle, run, productName) {
+  const product = updateProduct(productName);
+  const info = join(bundle, "Contents", "Info.plist"), executable = join(bundle, "Contents", "MacOS", product.productName);
   await checkPath(info, "file"); await checkPath(executable, "file", { executable: true });
   if (!(inside(bundle, await fs.realpath(info))) || !(inside(bundle, await fs.realpath(executable)))) fail("The macOS bundle redirects its executable or identity outside itself.");
   const from = async field => (await run("/usr/bin/plutil", ["-extract", field, "raw", "-o", "-", info])).stdout.trim();
   const [identifier, appExecutable, version] = await Promise.all([from("CFBundleIdentifier"), from("CFBundleExecutable"), from("CFBundleShortVersionString")]);
-  if (identifier !== APP_ID || appExecutable !== PRODUCT) fail("The macOS bundle is not the Omni AGI Studio application.");
+  if (identifier !== product.appId || appExecutable !== product.productName) fail("The macOS bundle does not match the selected desktop product identity.");
   return { executable, version };
 }
 
-async function macSigningTeam(bundle, run, installed = false) {
+async function macSigningTeam(bundle, run, installed = false, productName) {
+  const product = updateProduct(productName);
   let result;
   try { result = await run("/usr/bin/codesign", ["--display", "--verbose=4", bundle]); }
   catch (error) {
@@ -169,18 +177,18 @@ async function macSigningTeam(bundle, run, installed = false) {
   const display = `${result.stdout}\n${result.stderr}`;
   const identifier = /^Identifier=(.*)$/mu.exec(display)?.[1];
   const team = /^TeamIdentifier=([A-Z0-9]{10})$/mu.exec(display)?.[1] ?? null;
-  if ((!installed || team) && identifier !== APP_ID) fail("The macOS code signature does not identify Omni AGI Studio.");
+  if ((!installed || team) && identifier !== product.appId) fail("The macOS code signature does not identify the selected desktop product.");
   if (installed && team) await run("/usr/bin/codesign", ["--verify", "--strict", bundle]);
   return team;
 }
 
 async function checkMacCandidate(candidate, input, host, installedTeam) {
   const run = host.run ?? runNative;
-  const { executable, version } = await macBundleIdentity(candidate, run);
+  const { executable, version } = await macBundleIdentity(candidate, run, input.productName);
   if (version !== input.version) fail("The staged macOS bundle version differs from the update version.");
   await run("/usr/bin/lipo", ["-verify_arch", input.arch === "x64" ? "x86_64" : "arm64", executable]);
   await run("/usr/bin/codesign", ["--verify", "--deep", "--strict", candidate]);
-  const team = await macSigningTeam(candidate, run);
+  const team = await macSigningTeam(candidate, run, false, input.productName);
   if (!team || (installedTeam && team !== installedTeam)) fail("The staged macOS bundle lacks the expected Apple signing team. Install it manually after verifying the publisher.");
   try {
     const status = await run("/usr/sbin/spctl", ["--status"]);
@@ -191,9 +199,9 @@ async function checkMacCandidate(candidate, input, host, installedTeam) {
 }
 
 async function stageMac(input, host, archive, stage, target) {
-  const run = host.run ?? runNative;
-  await macBundleIdentity(target, run);
-  const team = await macSigningTeam(target, run, true);
+  const run = host.run ?? runNative, product = updateProduct(input.productName);
+  await macBundleIdentity(target, run, product.productName);
+  const team = await macSigningTeam(target, run, true, product.productName);
   const { stdout } = await run("/usr/bin/zipinfo", ["-t", archive], { signal: input.signal });
   const expanded = /\b([0-9]+) bytes uncompressed\b/u.exec(stdout)?.[1];
   if (!expanded) fail("The macOS archive does not report a bounded extracted size.");
@@ -205,8 +213,8 @@ async function stageMac(input, host, archive, stage, target) {
   const profile = '(version 1)(allow default)(deny file-write*)(allow file-write* (subpath (param "OMNI_UPDATE_ROOT")))';
   await run("/usr/bin/sandbox-exec", ["-D", `OMNI_UPDATE_ROOT=${stage}`, "-p", profile, "/usr/bin/ditto", "-x", "-k", archive, extracted], { scratch: stage, signal: input.signal });
   const entries = await fs.readdir(extracted);
-  const bundle = join(extracted, `${PRODUCT}.app`);
-  if (!entries.includes(`${PRODUCT}.app`) || entries.some(name => ![`${PRODUCT}.app`, "__MACOSX"].includes(name))) fail("The macOS archive must contain just one Omni AGI Studio application bundle.");
+  const bundle = join(extracted, `${product.productName}.app`);
+  if (!entries.includes(`${product.productName}.app`) || entries.some(name => ![`${product.productName}.app`, "__MACOSX"].includes(name))) fail("The macOS archive must contain just one application bundle for the selected desktop product.");
   const candidate = candidatePath(stage, "mac");
   await checkTree(bundle);
   await checkMacCandidate(bundle, input, host, team);
@@ -233,17 +241,19 @@ async function asarIdentity(path) {
   } finally { await file.close(); }
 }
 
-async function checkLinuxProduct(target, arch, version, forPortableCopy = false) {
-  const resources = join(target, "resources"), executable = join(target, LINUX_EXE);
+async function checkLinuxProduct(target, arch, version, forPortableCopy = false, productName) {
+  const product = updateProduct(productName), resources = join(target, "resources"), executable = join(target, product.linuxExe);
   await checkPath(resources, "dir", { owned: true });
-  if ((await fs.readdir(target)).some(name => !LINUX_TOP.has(name) && !(forPortableCopy && name === "version")) ||
-      (await fs.readdir(resources)).some(name => !LINUX_RESOURCES.has(name) && !(forPortableCopy && ["apparmor-profile", "package-type"].includes(name)))) {
+  if ((await fs.readdir(target)).some(name => name !== product.linuxExe && !LINUX_TOP.has(name) && !(forPortableCopy && name === "version")) ||
+      (await fs.readdir(resources)).some(name => !LINUX_RESOURCES.has(name) && !(product.productName === "Magnum AI" && name === "magnum-icon.svg") &&
+        !(forPortableCopy && ["apparmor-profile", "package-type"].includes(name)))) {
     fail("The Linux application folder contains unexpected files; only a dedicated release folder can be used.");
   }
   await checkPath(executable, "file", { executable: true });
   await checkElf(executable, arch);
   const identity = await asarIdentity(join(resources, "app.asar"));
-  if (identity.name !== LINUX_EXE || !STABLE.test(identity.version) || (version !== undefined && identity.version !== version)) fail("The Linux archive package identity or version does not match the desktop update.");
+  if (identity.name !== product.linuxExe || !STABLE.test(identity.version) || (version !== undefined && identity.version !== version) ||
+      identity.build !== undefined && (identity.build?.productName !== product.productName || identity.build?.appId !== product.appId)) fail("The Linux archive package identity or version does not match the desktop update.");
 }
 
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -405,15 +415,15 @@ async function unpackLinuxArchive(archive, candidate, expectedRoot, signal, meta
 }
 
 async function stageLinuxPayload(input, archive, stage, forPortableCopy = false) {
-  const folder = `${PRODUCT}-${input.version}-Linux-${input.arch}`;
+  const product = updateProduct(input.productName), folder = `${product.productName}-${input.version}-Linux-${input.arch}`;
   const candidate = join(stage, "candidate");
   await unpackLinuxArchive(archive, candidate, folder, input.signal);
   await checkTree(candidate);
-  await checkLinuxProduct(candidate, input.arch, input.version, forPortableCopy);
+  await checkLinuxProduct(candidate, input.arch, input.version, forPortableCopy, product.productName);
 }
 
 async function stageLinux(input, host, archive, stage, target) {
-  await checkLinuxProduct(target, input.arch);
+  await checkLinuxProduct(target, input.arch, undefined, false, input.productName);
   await checkTree(target);
   await stageLinuxPayload(input, archive, stage);
 }
@@ -447,31 +457,32 @@ async function checkLinuxManagedPath(target, host) {
 }
 
 async function installTarget(input, host) {
+  const product = updateProduct(input.productName);
   const executable = await canonical(input.executable);
   const executableStat = await checkPath(executable, "file", { executable: true });
   if (input.mode === "linux-appimage") {
     const dir = host.appDir ?? process.env.APPDIR;
     const mounted = dir ? await fs.realpath(dir) : "";
     if (!mounted || !/^(?:\.mount_.+|appimage_extracted_[a-f0-9]{32})$/u.test(basename(mounted)) ||
-        basename(executable) !== LINUX_EXE || !inside(mounted, executable)) fail("The running executable is not in the current AppImage mount.");
+        basename(executable) !== product.linuxExe || !inside(mounted, executable)) fail("The running executable is not in the current AppImage mount.");
     const target = await canonical(input.appImage);
     const suffix = input.arch === "x64" ? "x86_64" : "arm64";
-    if (!new RegExp(`^Omni[ .]AGI[ .]Studio-[0-9]+\\.[0-9]+\\.[0-9]+-Linux-${suffix}\\.AppImage$`, "u").test(basename(target)) || !await checkLinuxManagedPath(target, host)) {
-      fail("This AppImage is not an identified, user-managed Omni AGI release file; update it manually.");
+    if (!new RegExp(`^${product.releasePattern}-[0-9]+\\.[0-9]+\\.[0-9]+-Linux-${suffix}\\.AppImage$`, "u").test(basename(target)) || !await checkLinuxManagedPath(target, host)) {
+      fail("This AppImage is not an identified, user-managed release file for this product; update it manually.");
     }
     return { target, executable, executableStat };
   }
   if (input.mode === "mac") {
     const target = dirname(dirname(dirname(executable)));
-    if (!basename(target).endsWith(".app") || executable !== join(target, "Contents", "MacOS", PRODUCT) || target.startsWith("/Volumes/") || target.includes("/AppTranslocation/")) {
-      fail("Open the installed Omni AGI Studio app, not a mounted or translocated copy, to apply an update.");
+    if (!basename(target).endsWith(".app") || executable !== join(target, "Contents", "MacOS", product.productName) || target.startsWith("/Volumes/") || target.includes("/AppTranslocation/")) {
+      fail("Open the installed desktop app, not a mounted, translocated or different-product copy, to apply an update.");
     }
     return { target, executable, executableStat };
   }
   const target = dirname(executable);
-  const portableName = /^Omni[ .]AGI[ .]Studio-[0-9]+\.[0-9]+\.[0-9]+-Linux-(?:x64|arm64)$/u;
-  if (!portableName.test(basename(target)) || basename(executable) !== LINUX_EXE || !await checkLinuxManagedPath(target, host)) {
-    fail("Only a dedicated, user-managed Omni AGI tar.gz release folder can be replaced here; use your package manager or update manually.");
+  const portableName = new RegExp(`^${product.releasePattern}-[0-9]+\\.[0-9]+\\.[0-9]+-Linux-(?:x64|arm64)$`, "u");
+  if (!portableName.test(basename(target)) || basename(executable) !== product.linuxExe || !await checkLinuxManagedPath(target, host)) {
+    fail("Only a dedicated, user-managed tar.gz release folder for this desktop product can be replaced here; use your package manager or update manually.");
   }
   return { target, executable, executableStat };
 }
@@ -483,6 +494,7 @@ async function checkSpace(path, bytes) {
 }
 
 async function verifiedPortableArchive(input, host) {
+  updateProduct(input.productName);
   if (input.mode !== "mac" && input.mode !== "linux-portable") fail("This is not a portable desktop update package.");
   checkMode(input.mode, host.platform ?? process.platform);
   checkVersionArch(input.version, input.arch);
@@ -496,8 +508,8 @@ async function verifiedPortableArchive(input, host) {
   return { archive, parent, archiveStat, parentStat };
 }
 
-async function readMacRecoveryReceipt(archive, signal) {
-  const name = `${PRODUCT}.app/Contents/Resources/portable-runtime.json`;
+async function readMacRecoveryReceipt(archive, signal, productName) {
+  const name = `${updateProduct(productName).productName}.app/Contents/Resources/portable-runtime.json`;
   const options = { signal, maxBuffer: PORTABLE_RECEIPT_BYTES * 2 };
   // Ask for the fixed path, not an archive-controlled glob. Require one
   // regular entry with a bounded size; stdout extraction writes no files.
@@ -509,14 +521,15 @@ async function readMacRecoveryReceipt(archive, signal) {
 }
 
 async function inspectPortableRuntimeRecovery(input, host = {}) {
+  const product = updateProduct(input.productName);
   const { archive, parent, archiveStat, parentStat } = await verifiedPortableArchive(input, host);
   const file = await fs.open(archive, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const mac = input.mode === "mac", resources = mac ? "Contents/Resources" : "resources";
   try {
     if (id(await file.stat({ bigint: true })) !== input.archiveIdentity) fail("The package is not the verified download in private staging.");
     try {
-      const receipt = mac ? await readMacRecoveryReceipt(archive, input.signal)
-        : await unpackLinuxArchive(archive, join(parent, "candidate"), `${PRODUCT}-${input.version}-Linux-${input.arch}`, input.signal,
+      const receipt = mac ? await readMacRecoveryReceipt(archive, input.signal, product.productName)
+        : await unpackLinuxArchive(archive, join(parent, "candidate"), `${product.productName}-${input.version}-Linux-${input.arch}`, input.signal,
           { file, name: "resources/tools/portable-runtime.json" });
       input.signal?.throwIfAborted();
       const row = JSON.parse(typeof receipt === "string" ? receipt : decoder.decode(receipt));
@@ -524,7 +537,7 @@ async function inspectPortableRuntimeRecovery(input, host = {}) {
         row.runtimeLayout === "portable-posix-native-v1" && row.runtimeTransitionProtocol === 1 && row.platform === (mac ? "darwin" : "linux") &&
         row.appVersion === input.version && typeof input.sourceCommit === "string" && /^[a-f0-9]{40}$/u.exec(input.sourceCommit)?.[0] === input.sourceCommit &&
         row.sourceCommit === input.sourceCommit && row.architecture === input.arch && row.workerArchitecture === input.arch &&
-        row.executable === (mac ? `Contents/MacOS/${PRODUCT}` : LINUX_EXE) && row.appAsar?.path === `${resources}/app.asar` &&
+        row.executable === (mac ? `Contents/MacOS/${product.productName}` : product.linuxExe) && row.appAsar?.path === `${resources}/app.asar` &&
         Number.isSafeInteger(row.appAsar.bytes) && row.appAsar.bytes > 0 &&
         typeof row.appAsar.sha256 === "string" && SHA256.exec(row.appAsar.sha256)?.[0] === row.appAsar.sha256;
     } catch (error) {
@@ -543,6 +556,7 @@ async function inspectPortableRuntimeRecovery(input, host = {}) {
 // Extraction only. A marked workspace owns its seal and saved files; the
 // updater never renames that workspace or arms the detached swap helper.
 async function stagePortableWorkspaceRuntime(input, host = {}) {
+  const product = updateProduct(input.productName);
   const { archive, parent, archiveStat, parentStat } = await verifiedPortableArchive(input, host);
   await checkSpace(parent, archiveStat.size);
   const stage = await fs.mkdtemp(join(parent, STAGE));
@@ -551,7 +565,7 @@ async function stagePortableWorkspaceRuntime(input, host = {}) {
     if (directoryId(await checkPath(parent, "dir", { owned: true })) !== directoryId(parentStat)) fail("The update download folder changed.");
     if (input.mode === "mac") {
       const executable = await canonical(input.executable), installed = dirname(dirname(dirname(executable)));
-      if (executable !== join(installed, "Contents", "MacOS", PRODUCT)) fail("The running macOS bundle could not be identified.");
+      if (executable !== join(installed, "Contents", "MacOS", product.productName)) fail("The running macOS bundle could not be identified.");
       await stageMac(input, host, archive, stage, installed);
     } else await stageLinuxPayload(input, archive, stage, true);
     input.signal?.throwIfAborted();
@@ -566,6 +580,7 @@ async function stagePortableWorkspaceRuntime(input, host = {}) {
 }
 
 async function preparePosixUpdate(input, host = {}) {
+  const product = updateProduct(input.productName);
   checkMode(input.mode, host.platform ?? process.platform);
   checkVersionArch(input.version, input.arch);
   if (!Number.isSafeInteger(input.parentPid) || input.parentPid <= 1) fail("The original application process could not be identified.");
@@ -593,7 +608,8 @@ async function preparePosixUpdate(input, host = {}) {
         id(await lstat(executable)) !== id(executableStat)) fail("The download or current application changed while the update was prepared.");
     const candidate = await checkPath(candidatePath(stage, input.mode), isImage ? "file" : "dir", { owned: true, executable: isImage });
     const plan = { mode: input.mode, target, parentId: directoryId(parentStat), originalId: id(original), candidateId: id(candidate), stageId: directoryId(stageStat),
-      executable, executableId: id(executableStat), parentPid: input.parentPid, version: input.version, arch: input.arch, checks: checks ?? null };
+      executable, executableId: id(executableStat), parentPid: input.parentPid, version: input.version, arch: input.arch,
+      productName: product.productName, checks: checks ?? null };
     await fs.copyFile(helperPath, join(stage, "helper.cjs"), constants.COPYFILE_EXCL);
     await fs.chmod(join(stage, "helper.cjs"), 0o600);
     await fs.writeFile(join(stage, "plan.json"), JSON.stringify(plan), { flag: "wx", mode: 0o600 });
@@ -654,13 +670,14 @@ async function waitForExit(pid) {
   fail("Update cancelled: the original desktop process did not exit normally.");
 }
 
-async function relaunch(path, mode, portableUpdateRestored = false) {
+async function relaunch(path, mode, portableUpdateRestored = false, productName) {
+  const product = updateProduct(productName);
   const notice = portableUpdateRestored === true ? ["--omni-portable-update-restored"] : [];
   if (mode === "mac") {
     await runNative("/usr/bin/open", ["-n", "-a", path, ...(notice.length ? ["--args", ...notice] : [])]);
     return;
   }
-  const original = mode === "linux-appimage" ? path : join(path, LINUX_EXE);
+  const original = mode === "linux-appimage" ? path : join(path, product.linuxExe);
   await new Promise((accept, reject) => {
     const child = spawn(original, notice, { cwd: dirname(path), env: cleanEnvironment(), detached: true, stdio: "ignore" });
     child.once("error", reject);
@@ -677,6 +694,7 @@ async function readPlan(stage, host) {
   const info = await checkPath(manifest, "file", { owned: true, singleLink: true });
   if (info.size > 16_384n) fail("Invalid desktop update plan size.");
   const plan = JSON.parse(await fs.readFile(manifest, "utf8"));
+  updateProduct(plan.productName);
   checkMode(plan.mode, host.platform ?? process.platform);
   checkVersionArch(plan.version, plan.arch);
   if (plan.stageId !== directoryId(stat) || !Number.isSafeInteger(plan.parentPid) || plan.parentPid <= 1 ||
@@ -713,9 +731,10 @@ async function digestFile(path, sync = false) {
   } finally { await file.close(); }
 }
 
-async function verifyPortableSeal(directory, seal, platform, sync = false, legacy = false) {
-  const files = seal?.runtime?.files, prefix = platform === "darwin" ? `${PRODUCT}.app/` : "";
+async function verifyPortableSeal(directory, seal, platform, sync = false, legacy = false, productName) {
+  const product = updateProduct(productName), files = seal?.runtime?.files, prefix = platform === "darwin" ? `${product.productName}.app/` : "";
   if (!Array.isArray(files) || !files.length || files.length > 100_000 || seal.runtime.platform !== platform ||
+      seal.runtime.executable !== (platform === "darwin" ? `${prefix}Contents/MacOS/${product.productName}` : product.linuxExe) ||
       !SHA256.test(seal.receiptSha256)) fail("Invalid portable file receipt.");
   const expected = new Map();
   for (const file of files) {
@@ -752,17 +771,19 @@ async function verifyPortableSeal(directory, seal, platform, sync = false, legac
   if (expected.size) fail("A portable runtime file is missing before publication.");
 }
 
-function portableRuntimeLocations(root, platform, seal, incoming) {
-  if (platform === "darwin") return join(root, incoming ?? `${PRODUCT}.app`);
+function portableRuntimeLocations(root, platform, seal, incoming, productName) {
+  const product = updateProduct(productName);
+  if (platform === "darwin") return join(root, incoming ?? `${product.productName}.app`);
   if (seal.slot === null) return root;
   if (typeof seal.slot !== "string" || !seal.slot.startsWith("slot-") || !PORTABLE_UUID.test(seal.slot.slice(5))) fail("Invalid portable runtime slot.");
   return join(root, PORTABLE_CONTROL, seal.slot);
 }
 
-function linuxLauncherForSlot(slot) {
+function linuxLauncherForSlot(slot, productName) {
+  const product = updateProduct(productName);
   if (typeof slot !== "string" || !slot.startsWith("slot-") || !PORTABLE_UUID.test(slot.slice(5))) fail("Invalid portable launcher slot.");
   return '#!/bin/sh\nset -eu\nlauncher=$(/usr/bin/readlink -f -- "$0")\n' +
-    'exec "${launcher%/*}/' + PORTABLE_CONTROL + '/' + slot + '/' + LINUX_EXE + '" "$@"\n';
+    'exec "${launcher%/*}/' + PORTABLE_CONTROL + '/' + slot + '/' + product.linuxExe + '" "$@"\n';
 }
 
 async function portableWriter(control, workspaceId) {
@@ -792,7 +813,7 @@ async function portableWriter(control, workspaceId) {
 }
 
 async function preparePortableRuntimeExchange(input, host = {}) {
-  const { transition } = input, root = await canonical(input.root), platform = transition.platform;
+  const product = updateProduct(input.productName), { transition } = input, root = await canonical(input.root), platform = transition.platform;
   checkMode(platform === "darwin" ? "mac" : "linux-portable", host.platform ?? process.platform);
   const control = join(root, PORTABLE_CONTROL), rootStat = await checkPath(root, "dir", { owned: true });
   const controlStat = await checkPath(control, "dir", { owned: true });
@@ -800,9 +821,9 @@ async function preparePortableRuntimeExchange(input, host = {}) {
       !PORTABLE_UUID.test(transition.workspaceId) || !SHA256.test(transition.manifestSha256) ||
       !Number.isSafeInteger(input.parentPid) || input.parentPid <= 1 ||
       platform === "darwin" && !/^\.omni-next-[a-f0-9-]+\.app$/u.test(input.incoming)) fail("The portable update does not own this workspace.");
-  const candidate = portableRuntimeLocations(root, platform, transition.replacement, input.incoming);
+  const candidate = portableRuntimeLocations(root, platform, transition.replacement, input.incoming, product.productName);
   const candidateStat = await checkPath(candidate, "dir", { owned: true });
-  const active = platform === "darwin" ? join(root, `${PRODUCT}.app`) : join(root, LINUX_EXE);
+  const active = platform === "darwin" ? join(root, `${product.productName}.app`) : join(root, product.linuxExe);
   const activeStat = await checkPath(active, platform === "darwin" ? "dir" : "file", { owned: true });
   if (candidateStat.dev !== rootStat.dev || activeStat.dev !== rootStat.dev) fail("Portable in-place updates require one filesystem.");
   const stage = await fs.mkdtemp(join(control, PORTABLE_TX)), owner = directoryId(await lstat(stage));
@@ -814,7 +835,7 @@ async function preparePortableRuntimeExchange(input, host = {}) {
       await fs.chmod(join(stage, "exchange"), 0o700);
     } else {
       await checkPath("/usr/bin/readlink", "file", { executable: true });
-      if (input.launcher !== linuxLauncherForSlot(transition.replacement.slot)) fail("The portable launcher is not bound to the verified slot.");
+      if (input.launcher !== linuxLauncherForSlot(transition.replacement.slot, product.productName)) fail("The portable launcher is not bound to the verified slot.");
       await durablePortableWrite(join(stage, "launcher.next"), input.launcher);
       await fs.chmod(join(stage, "launcher.next"), 0o755);
       await syncPath(join(stage, "launcher.next"));
@@ -825,7 +846,7 @@ async function preparePortableRuntimeExchange(input, host = {}) {
     if (deviceRoot === root || inside(root, deviceRoot) || inside(deviceRoot, root) || !SHA256.test(input.locationSha256) ||
         basename(deviceRoot) !== input.locationSha256 || basename(dirname(deviceRoot)) !== transition.workspaceId ||
         basename(dirname(dirname(deviceRoot))) !== "portable-devices") fail("The portable update authority does not belong to this device location.");
-    const plan = { platform, root, rootId: directoryId(rootStat), stageId: owner, activeId: directoryId(activeStat),
+    const plan = { platform, productName: product.productName, root, rootId: directoryId(rootStat), stageId: owner, activeId: directoryId(activeStat),
       candidateId: directoryId(candidateStat), incoming: input.incoming ?? null, parentPid: input.parentPid, transition,
       deviceRoot, deviceId: directoryId(device), locationSha256: input.locationSha256, previousJournalSha256: input.previousJournalSha256 ?? null,
       nextLauncherId: platform === "linux" ? directoryId(await lstat(join(stage, "launcher.next"))) : null,
@@ -872,14 +893,15 @@ async function runPortableRuntimeExchange(path, host = {}) {
   const info = await checkPath(join(stage, "plan.json"), "file", { owned: true, singleLink: true });
   if (!basename(stage).startsWith(PORTABLE_TX) || basename(control) !== PORTABLE_CONTROL || info.size > 32n * 1024n * 1024n) fail("Invalid private portable update staging.");
   const plan = JSON.parse(await fs.readFile(join(stage, "plan.json"), "utf8")), transition = plan.transition, platform = transition.platform;
+  const product = updateProduct(plan.productName);
   checkMode(platform === "darwin" ? "mac" : "linux-portable", host.platform ?? process.platform);
   if (root !== plan.root || plan.stageId !== directoryId(stageStat) || !PORTABLE_UUID.test(transition.workspaceId) ||
       !SHA256.test(transition.manifestSha256) || platform === "darwin" && !/^\.omni-next-[a-f0-9-]+\.app$/u.test(plan.incoming)) fail("Invalid portable update handoff identity.");
   const releaseWriter = await portableWriter(control, transition.workspaceId);
-  const active = platform === "darwin" ? join(root, `${PRODUCT}.app`) : join(root, LINUX_EXE);
-  const oldRuntime = portableRuntimeLocations(root, platform, transition.previous);
-  const incoming = portableRuntimeLocations(root, platform, transition.replacement, plan.incoming);
-  const start = host.relaunch ?? relaunch, mode = platform === "darwin" ? "mac" : "linux-portable";
+  const active = platform === "darwin" ? join(root, `${product.productName}.app`) : join(root, product.linuxExe);
+  const oldRuntime = portableRuntimeLocations(root, platform, transition.previous, undefined, product.productName);
+  const incoming = portableRuntimeLocations(root, platform, transition.replacement, plan.incoming, product.productName);
+  const start = host.relaunch ?? ((path, mode, restored) => relaunch(path, mode, restored, product.productName)), mode = platform === "darwin" ? "mac" : "linux-portable";
   const exchange = (oldInode, newInode) => (host.run ?? runNative)(join(stage, "exchange"),
     [root, basename(active), basename(incoming), ...plan.rootId.split(":"), oldInode, newInode]);
   const activeId = () => lstat(active).then(directoryId);
@@ -893,7 +915,7 @@ async function runPortableRuntimeExchange(path, host = {}) {
     const marker = JSON.parse(await fs.readFile(markerPath, "utf8"));
     if (marker.id !== transition.workspaceId || marker.manifestSha256 !== transition.manifestSha256 ||
         (await digestFile(join(root, "portable-workspace.json"))).sha256 !== transition.manifestSha256) fail("The portable cargo seal changed before launch.");
-    await verifyPortableSeal(oldRuntime, transition.previous, platform, false, platform === "linux" && transition.previous.slot === null);
+    await verifyPortableSeal(oldRuntime, transition.previous, platform, false, platform === "linux" && transition.previous.slot === null, product.productName);
     if (platform === "linux" && JSON.stringify(await digestFile(active)) !== JSON.stringify(plan.previousLauncher)) {
       fail("The original portable launcher bytes changed.");
     }
@@ -920,10 +942,10 @@ async function runPortableRuntimeExchange(path, host = {}) {
     parentExited = true;
     if (directoryId(await lstat(incoming)) !== plan.candidateId) fail("The portable workspace changed after staging.");
     await verifyOriginal(plan.activeId);
-    await verifyPortableSeal(incoming, transition.replacement, platform, true);
+    await verifyPortableSeal(incoming, transition.replacement, platform, true, false, product.productName);
     if (platform === "linux") {
       const candidateLauncher = await digestFile(join(stage, "launcher.next"), true);
-      if (candidateLauncher.sha256 !== createHash("sha256").update(linuxLauncherForSlot(transition.replacement.slot)).digest("hex") ||
+      if (candidateLauncher.sha256 !== createHash("sha256").update(linuxLauncherForSlot(transition.replacement.slot, product.productName)).digest("hex") ||
           candidateLauncher.mode !== 0o755 || directoryId(await lstat(join(stage, "launcher.next"))) !== plan.nextLauncherId) {
         fail("The portable launcher changed before publication.");
       }
@@ -982,12 +1004,13 @@ async function runPortableRuntimeExchange(path, host = {}) {
 
 async function runPosixUpdate(path, host = {}) {
   const stage = await canonical(path), plan = await readPlan(stage, host);
+  const product = updateProduct(plan.productName);
   const lock = await fs.open(join(stage, "running"), "wx", 0o600);
   await lock.close();
   const { target, mode, parentPid, arch } = plan, isImage = mode === "linux-appimage";
   const candidate = candidatePath(stage, mode), previous = join(stage, "previous");
   let backup, replaced = false, replacementId;
-  const start = host.relaunch ?? relaunch;
+  const start = host.relaunch ?? ((path, mode) => relaunch(path, mode, false, product.productName));
   try {
     await host.ready?.();
     await (host.waitForExit ?? waitForExit)(parentPid);
@@ -999,7 +1022,7 @@ async function runPosixUpdate(path, host = {}) {
     }
     if (isImage) await checkElf(candidate, arch, true);
     else if (mode === "mac") await checkMacCandidate(candidate, plan, host, plan.checks?.team);
-    else await checkLinuxProduct(candidate, arch, plan.version);
+    else await checkLinuxProduct(candidate, arch, plan.version, false, product.productName);
     // A hard-link keeps the old AppImage while the single rename atomically
     // switches the public path. Nonempty bundles and hardlink-free removable
     // filesystems require a recoverable rename pair instead.

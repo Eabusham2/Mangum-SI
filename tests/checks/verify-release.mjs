@@ -36,8 +36,11 @@ if (requestedTag) {
 }
 requireValue(packageDocument.build?.asar === true, "Release packages must enable ASAR.");
 requireValue(
-  packageDocument.build?.appId === productIdentity.appId && packageDocument.build?.productName === productIdentity.productName,
-  "Release appId and productName must match the recognized package identity."
+  packageDocument.name === productIdentity.packageName && packageDocument.build?.appId === productIdentity.appId &&
+    packageDocument.build?.productName === productIdentity.productName &&
+    packageDocument.build?.linux?.executableName === productIdentity.linuxExe &&
+    packageDocument.build?.nsis?.shortcutName === productIdentity.productName,
+  "Release package, appId, productName, Linux executable and Windows shortcut must match the recognized product identity."
 );
 requireValue(
   packageDocument.build?.mac?.hardenedRuntime === true &&
@@ -61,6 +64,10 @@ for (const [platform, expectedTargets] of Object.entries({
     Array.isArray(targets) && expectedTargets.every((target) => targets.includes(target)),
     `${platform} packaging must include ${expectedTargets.join(", ")}.`
   );
+  const platformLabel = { win: "Windows", mac: "macOS", linux: "Linux" }[platform];
+  requireValue(packageDocument.build?.[platform]?.artifactName ===
+    `\${productName}-\${version}-${platformLabel}-\${arch}.\${ext}`,
+    `${platform} artifact names must derive from the recognized product, version and native architecture.`);
 }
 for (const script of [
   "package:win",
@@ -129,6 +136,8 @@ requireValue(
   `The packaged engine version must match ${packageDocument.version}.`
 );
 const mcpClient = await readFile("src/main/mcpClient.ts", "utf8");
+// Magnum intentionally shares Omni's compatible MCP/CLI wire identity. These
+// protocol-facing names are not desktop executable or GitHub asset names.
 requireValue(
   mcpClient.includes(
     `clientInfo: { name: "Omni AGI Studio", version: "${packageDocument.version}" }`
@@ -722,6 +731,9 @@ requireValue(publishJob.includes("persist-credentials: false") && publishJob.inc
   publishJob.includes('omni_release_expected_origin="${GITHUB_SERVER_URL%/}/$GITHUB_REPOSITORY"') &&
   publishJob.includes("pattern: omni-release-*") && !stableRelease.includes("omni-v1-"),
   "Publishing must use nonpersistent current-repository authentication and version-neutral artifact custody.");
+requireValue(publishJob.includes('RELEASE_PRODUCT="$(node -p "require(\'./package.json\').build.productName")"') &&
+  publishJob.includes('--title "$RELEASE_PRODUCT $RELEASE_TAG"'),
+  "Published release titles must use the verified checkout's product identity.");
 
 process.stdout.write(
   `${JSON.stringify(

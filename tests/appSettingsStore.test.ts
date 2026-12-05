@@ -66,7 +66,8 @@ describe("installation interface settings (no model or user data)", () => {
 
   it("serializes CAS writes from different windows and preserves exact one-write retry identity", async () => {
     const f = await fixture(), store = new AppSettingsStore(f.path), changed = vi.fn(); store.onChanged(changed);
-    await store.initializeLegacy(seed());
+    const initial = seed(); initial.workspace.arrangement = "split";
+    await store.initializeLegacy(initial);
     const request = { expectedRevision: 1, requestId: "same-request", patch: { appearance: { palette: "aqua" as const } } };
     const results = await Promise.allSettled([store.update(request), store.update({ expectedRevision: 1, requestId: "other-window", patch: { workspace: { arrangement: "focus" } } })]);
     expect(results[0]?.status).toBe("fulfilled"); expect(results[1]?.status).toBe("rejected");

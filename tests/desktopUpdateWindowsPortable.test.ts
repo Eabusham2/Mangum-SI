@@ -20,11 +20,12 @@ function pe(machine: number) {
   return image;
 }
 
-async function fixture(options: { archiveVersion?: string; desktop?: number; worker?: number; additions?: Record<string, Uint8Array>; asarHash?: string; marker?: boolean } = {}) {
+async function fixture(options: { archiveVersion?: string; desktop?: number; worker?: number; additions?: Record<string, Uint8Array>; asarHash?: string; marker?: boolean;
+  productName?: "Magnum AI"; receiptExecutable?: string } = {}) {
   const sibling = await mkdtemp(join(tmpdir(), "omni-windows-update-test-"));
   fixtures.push(sibling);
   const root = join(sibling, "Someone's portable workspace");
-  const exe = join(root, EXE);
+  const executableName = options.productName ? "Magnum AI.exe" : EXE, exe = join(root, executableName);
   await mkdir(join(root, "resources"), { recursive: true });
   await mkdir(join(root, "data", "brains"), { recursive: true });
   await mkdir(join(root, "portable"));
@@ -41,7 +42,7 @@ async function fixture(options: { archiveVersion?: string; desktop?: number; wor
   const archive = join(sibling, "release.zip");
   const app = strToU8("new app ASAR bytes");
   await writeFile(archive, zipSync({
-    [EXE]: pe(options.desktop ?? 0xaa64),
+    [executableName]: pe(options.desktop ?? 0xaa64),
     "chrome_100_percent.pak": strToU8("scaled runtime assets"),
     "icudtl.dat": strToU8("new framework data"),
     "resources.pak": strToU8("runtime assets"),
@@ -53,14 +54,36 @@ async function fixture(options: { archiveVersion?: string; desktop?: number; wor
     "resources/engine-runtime/omni-engine.exe": pe(options.worker ?? 0x8664),
     "resources/portable-runtime.json": strToU8(JSON.stringify({ format: "omni-portable-runtime", version: 1,
       portableProtocol: 1, appVersion: options.archiveVersion ?? "2.1.0", sourceCommit: "b".repeat(40), platform: "win32",
-      architecture: "arm64", workerArchitecture: "x64", executable: EXE, appAsar: { path: "resources/app.asar",
+      architecture: "arm64", workerArchitecture: "x64", executable: options.receiptExecutable ?? executableName, appAsar: { path: "resources/app.asar",
         bytes: app.length, sha256: options.asarHash ?? createHash("sha256").update(app).digest("hex") } })),
     ...options.additions
   }));
-  return { root, sibling, input: { archive, executable: exe, helperPath: helpers, version: "2.1.0", arch: "arm64", parentPid: process.pid } };
+  return { root, sibling, input: { archive, executable: exe, helperPath: helpers, version: "2.1.0", arch: "arm64", parentPid: process.pid, productName: options.productName } };
 }
 
 describe("Windows portable runtime update staging (only inert PE and ZIP fixtures)", () => {
+  it("stages only the Magnum runtime and binds the detached plan to the same product", async () => {
+    const f = await fixture({ productName: "Magnum AI" });
+    const prepared = await prepareWindowsPortableUpdate(f.input);
+    const stage = join(f.sibling, (await readdir(f.sibling)).find(name => name.startsWith(".omni-desktop-update-"))!);
+    expect(JSON.parse(await readFile(join(stage, "plan.json"), "utf8"))).toMatchObject({ productName: "Magnum AI",
+      entries: expect.arrayContaining([expect.objectContaining({ name: "Magnum AI.exe", previous: true, incoming: true })]) });
+    expect(await readFile(join(stage, "incoming/Magnum AI.exe"))).toEqual(pe(0xaa64));
+    expect(await readFile(join(f.root, "data/brains/brain.json"), "utf8")).toBe("newest private brain");
+    await prepared.discard();
+  });
+
+  it.each([
+    { receiptExecutable: "Omni AGI Studio.exe" },
+    { additions: { "Omni AGI Studio.exe": pe(0xaa64) } },
+    { asarHash: "d".repeat(64) },
+    { desktop: 0x8664 }
+  ])("rejects foreign or invalid Magnum runtime metadata before touching saved data (%j)", async settings => {
+    const f = await fixture({ productName: "Magnum AI", ...settings });
+    await expect(prepareWindowsPortableUpdate(f.input)).rejects.toThrow(/identity|runtime|unowned|hash|architecture/i);
+    expect(await readFile(join(f.root, "data/brains/brain.json"), "utf8")).toBe("newest private brain");
+  });
+
   it.each([true, false])("stages a ZIP without changing the working copy (portable marker: %s)", async marker => {
     const { root, sibling, input } = await fixture({ marker });
     const prepared = await prepareWindowsPortableUpdate(input);

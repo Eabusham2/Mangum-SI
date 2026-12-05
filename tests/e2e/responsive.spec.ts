@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { _electron as electron, expect, test } from "@playwright/test";
+import { productUi, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const viewports = [
@@ -10,9 +11,7 @@ const viewports = [
   { name: "design target", width: 1_480, height: 940 },
   { name: "ultrawide", width: 2_560, height: 1_080 }
 ] as const;
-const workspaceRoutes = [
-  "Conversation", "Training & Evolution", "Brain map", "Tools & permissions", "Settings"
-] as const;
+const workspaceRoutes = productUi.routes;
 
 test("workspace remains reachable, overflow-safe, and keyboard-accessible at supported viewports", async () => {
   const inheritedEnvironment = Object.fromEntries(
@@ -33,9 +32,12 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
   try {
     const page = await application.firstWindow();
     await page.waitForLoadState("load");
-    await page.addInitScript(() => localStorage.setItem(
-      "omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" })
-    ));
+    await page.addInitScript(arrangement => {
+      localStorage.setItem("omni:onboarding:v1", JSON.stringify({ version: 1, outcome: "skipped" }));
+      localStorage.setItem("omni.appearance.workspace.v1", JSON.stringify({
+        schemaVersion: 1, arrangement, notificationsEnabled: false, profiles: []
+      }));
+    }, productUi.defaultArrangement);
     await page.reload();
     await page.waitForLoadState("domcontentloaded");
 
@@ -51,22 +53,30 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
     for (const viewport of viewports) {
       await test.step(`${viewport.name} library and builder`, async () => {
         await resize(viewport);
-        await expect(page.getByRole("button", { name: "Build a new brain" })).toBeVisible();
+        await expect(page.getByRole("button", { name: productUi.addAi, exact: true })).toBeVisible();
         expect(
           await page.evaluate(
             () => document.documentElement.scrollWidth - document.documentElement.clientWidth
           )
         ).toBe(0);
-        await page.getByRole("button", { name: "Build a new brain" }).click();
-        await expect(page.getByRole("tabpanel").getByText("Step 1 of 4", { exact: true })).toBeVisible();
-        await expect(page.getByRole("button", { name: "Open brain library", exact: true })).toBeVisible();
-        await expect(page.getByRole("button", { name: /Continue/ })).toBeVisible();
+        await page.getByRole("button", { name: productUi.addAi, exact: true }).click();
+        await expect(page.getByRole("heading", { name: productUi.setupHeading, exact: true })).toBeVisible();
+        await expect(page.getByRole("button", { name: productUi.openLibrary, exact: true })).toBeVisible();
+        if (productUi.magnum) {
+          await expect(page.getByRole("textbox", { name: "What would you like to call it?", exact: true })).toHaveValue("Magnum");
+          await expect(page.getByRole("checkbox", { name: /System prompt/ })).toBeChecked();
+          await expect(page.getByRole("button", { name: productUi.addAi, exact: true })).toBeVisible();
+          await expect(page.getByText("No model will run in this preview.", { exact: true })).toBeVisible();
+        } else {
+          await expect(page.getByRole("tabpanel").getByText("Step 1 of 4", { exact: true })).toBeVisible();
+          await expect(page.getByRole("button", { name: /Continue/ })).toBeVisible();
+        }
         expect(
           await page.evaluate(
             () => document.documentElement.scrollWidth - document.documentElement.clientWidth
           )
         ).toBe(0);
-        await page.getByRole("button", { name: "Open brain library", exact: true }).click();
+        await page.getByRole("button", { name: productUi.setupBack, exact: true }).click();
       });
     }
 
@@ -135,6 +145,7 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
           viewport.width + 1
         );
 
+        await revealWorkspaceControls(page);
         const workspaceButtons = workspaceNavigation.getByRole("button");
         await expect(workspaceButtons).toHaveCount(workspaceRoutes.length);
         for (const label of workspaceRoutes) {
@@ -166,7 +177,7 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
           ),
           `${viewport.name} device settings must not create root horizontal overflow`
         ).toBe(0);
-        await page.getByRole("button", { name: "Conversation", exact: true }).click();
+        await page.getByRole("button", { name: productUi.chatRoute, exact: true }).click();
         await expect(page.getByLabel("Message Aster")).toBeVisible();
 
         const unlabeledVisibleButtons = await page.locator("button").evaluateAll((buttons) =>
@@ -187,7 +198,7 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
         expect(unlabeledVisibleButtons).toEqual([]);
 
         // A retained workspace uses its compact inspector up to 1050px.
-        if (viewport.width <= 1_050) {
+        if (viewport.width <= 1_050 || productUi.defaultArrangement === "focus") {
           const inspectorToggle = page.getByLabel("Open cortex inspector");
           await expect(inspectorToggle).toBeVisible();
           await expect(inspectorToggle).toHaveAttribute("aria-expanded", "false");

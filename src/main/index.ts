@@ -3290,13 +3290,10 @@ async function bootstrap(): Promise<void> {
       })
     });
     const sealedWorkspaceRoot = portableBootstrap && portableBootstrap.platform !== "win32" ? portableBootstrap.root : undefined;
-    const host = { executable: process.execPath, resources: process.resourcesPath, parentPid: process.pid, sealedPortableWorkspace: !!sealedWorkspaceRoot,
+    const host = { executable: process.execPath, resources: process.resourcesPath, parentPid: process.pid, sealedPortableWorkspace: !!sealedWorkspaceRoot, productName: PRODUCT_NAME,
       protectedRoots: [repository.root, app.getPath("userData"), deviceDataRoot],
       appImage: process.platform === "linux" ? process.env.APPIMAGE : undefined, openPackage: (file: string) => shell.openPath(file) };
-    desktopUpdates = new DesktopUpdateService({ currentVersion: app.getVersion(), arch: process.arch,
-      disabledReason: MAGNUM_EDITION
-        ? "Magnum AI updates are unavailable until a Magnum release source is configured. Install only a verified Magnum AI package; Omni updates cannot be installed here."
-        : undefined,
+    desktopUpdates = new DesktopUpdateService({ currentVersion: app.getVersion(), arch: process.arch, productName: PRODUCT_NAME,
       mode: desktopUpdateMode({ ...host, packaged: app.isPackaged, platform: process.platform, portableWorkspace: !!portableBootstrap }),
       stagingRoot: join(deviceDataRoot, "desktop-updates"), preferencesPath: join(deviceDataRoot, "desktop-update-preferences.json"),
       ...(sealedWorkspaceRoot ? { portablePackage: {
@@ -3361,7 +3358,7 @@ async function bootstrap(): Promise<void> {
         await operation.checkDisk(dirname(file), candidate.size);
         const mac = candidate.mode === "mac-portable-workspace";
         const staged = await stagePortableWorkspaceRuntime({ mode: mac ? "mac" : "linux-portable", archive: file, archiveIdentity,
-          executable: process.execPath, version: candidate.version, arch: candidate.arch, signal }, process.resourcesPath);
+          executable: process.execPath, version: candidate.version, arch: candidate.arch, signal, productName: candidate.productName }, process.resourcesPath);
         try {
           signal.throwIfAborted();
           return await use({ runtimeDirectory: staged.directory, verifiedRuntime: { platform: mac ? "darwin" : "linux",

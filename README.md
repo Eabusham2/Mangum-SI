@@ -10,7 +10,7 @@ Keep talking in one ongoing conversation. Open **About you** to share personal d
 
 Export a complete current **.omni** file to move an AI between Magnum and Omni. Import can add a new AI or offer to replace an unloaded one after the new file validates. Removal requires confirmation; cancel to keep both. Imports also offer optional guidance training. Exports may contain private conversations and files.
 
-Magnum keeps its application data separate from Omni. This source branch does not include a published Magnum installer or a configured Magnum update feed; it will not install an Omni update over Magnum. See [running from source](docs/DEVELOPMENT.md). The detailed shared-engine manuals below use Omni terminology.
+Magnum keeps its application data separate from Omni. Find available Magnum installers on the [Magnum releases page](https://github.com/Eabusham2/Magnum-AI/releases). Packaged copies check Magnum’s own release feed and do not install Omni updates. For development, see [running from source](docs/DEVELOPMENT.md). The detailed shared-engine manuals below use Omni terminology.
 
 [Documentation](docs/README.md) · [License](LICENSE.md) · [Contact](mailto:eabusham2@gmail.com)
 

@@ -6,11 +6,17 @@ import { copyFile, lstat, mkdir, mkdtemp, open, opendir, readFile, realpath, ren
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
 import type { DesktopUpdateState } from "../shared/desktopUpdates";
+import { PRODUCT_PUBLISHED_ASSET_PREFIX, PRODUCT_RELEASE_REPOSITORY } from "../shared/productBrand";
+import { portableProductIdentity } from "./portableRuntimeNative.mjs";
 import { publishNewFile } from "./publishNewFile";
 
-const slug = "Eabusham2/Omni-AGI";
-const api = `https://api.github.com/repos/${slug}`;
-const release = `https://github.com/${slug}/releases`;
+/** Only known products can select a feed; no renderer-selected URLs or names. */
+export function desktopUpdateSource(productName?: string) {
+  const product = portableProductIdentity(productName);
+  const repository = product.productName === "Magnum AI" ? PRODUCT_RELEASE_REPOSITORY : "Eabusham2/Omni-AGI";
+  return { ...product, repository, assetPrefix: product.productName === "Magnum AI" ? PRODUCT_PUBLISHED_ASSET_PREFIX : "Omni.AGI.Studio",
+    api: `https://api.github.com/repos/${repository}`, release: `https://github.com/${repository}/releases` };
+}
 const cdnHosts = new Set(["release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com"]);
 const stableVersion = /^(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
 const sha256 = /^[a-f0-9]{64}$/;
@@ -18,12 +24,12 @@ const GiB = 1024 ** 3;
 const MiB = 1024 ** 2;
 const downloadMarker = ".omni-update-download.json";
 const downloadFormat = "omni-desktop-update-download";
-const publishedAsset = /^Omni\.AGI\.Studio-\d+\.\d+\.\d+-(?:Windows-(?:x64|arm64)\.zip|macOS-(?:x64|arm64)\.(?:zip|dmg)|Linux-(?:x86_64|amd64|arm64|x64)\.(?:AppImage|deb|tar\.gz))$/;
+const publishedAssetSuffix = /^\d+\.\d+\.\d+-(?:Windows-(?:x64|arm64)\.zip|macOS-(?:x64|arm64)\.(?:zip|dmg)|Linux-(?:x86_64|amd64|arm64|x64)\.(?:AppImage|deb|tar\.gz))$/;
 
-async function quarantinePackage(file: FileHandle): Promise<void> {
+async function quarantinePackage(file: FileHandle, productName: string): Promise<void> {
   // Apply to our open inode, even if the destination name has been replaced.
   const child = spawn("/usr/bin/xattr", ["-w", "com.apple.quarantine",
-    `0081;${Math.floor(Date.now() / 1000).toString(16)};Omni AGI Studio;`, "/dev/fd/3"],
+    `0081;${Math.floor(Date.now() / 1000).toString(16)};${productName};`, "/dev/fd/3"],
     { stdio: ["ignore", "ignore", "ignore", file.fd], signal: AbortSignal.timeout(10_000) });
   const [code] = await once(child, "close");
   if (code !== 0) throw new Error("Could not quarantine the saved Mac package.");
@@ -38,6 +44,7 @@ type Arch = "x64" | "arm64";
 type Row = Record<string, unknown>;
 export interface DesktopUpdateCandidate {
   mode: DesktopUpdateMode; arch: Arch; version: string; sourceCommit: string; name: string; size: number; sha256: string; url: string;
+  productName?: string;
 }
 export interface PreparedDesktopUpdate {
   launch(): Promise<void>;
@@ -45,6 +52,8 @@ export interface PreparedDesktopUpdate {
 }
 interface Options {
   currentVersion: string;
+  /** Exact recognized desktop identity. Omission retains legacy Omni behavior. */
+  productName?: string;
   /** Fail closed when a product does not yet have its own verified release source. */
   disabledReason?: string;
   mode?: DesktopUpdateMode;
@@ -62,8 +71,8 @@ interface Options {
   changed?(state: DesktopUpdateState): void;
 }
 
-export function desktopUpdateAssetName(mode: DesktopUpdateMode, arch: Arch, version: string): string {
-  const prefix = `Omni.AGI.Studio-${version}-`;
+export function desktopUpdateAssetName(mode: DesktopUpdateMode, arch: Arch, version: string, productName?: string): string {
+  const prefix = `${desktopUpdateSource(productName).assetPrefix}-${version}-`;
   switch (mode) {
     // Both contain the same native shell/runtime. Avoid the NSIS uninstaller
     // path on update: it can recursively remove files outside the runtime set.
@@ -89,7 +98,7 @@ function newer(version: string, current: string): boolean {
   for (const [i, value] of version.split(".").map(Number).entries()) if (value !== previous[i]) return value > previous[i]!;
   return false;
 }
-function exactAsset(assets: unknown[], tag: string, name: string, max: number) {
+function exactAsset(assets: unknown[], tag: string, name: string, max: number, release: string) {
   const matches = assets.map(row).filter(item => item.name === name);
   const item = matches[0];
   const url = `${release}/download/${tag}/${name}`;
@@ -143,6 +152,7 @@ async function resolvePackageDestination(directory: string, protectedRoots: read
 
 export class DesktopUpdateService {
   private state: DesktopUpdateState;
+  private readonly source: ReturnType<typeof desktopUpdateSource>;
   private readonly getResponse: NonNullable<Options["fetch"]>;
   private candidate?: DesktopUpdateCandidate;
   private downloadFile?: { directory: string; file: string };
@@ -158,6 +168,7 @@ export class DesktopUpdateService {
   private lifetime = new AbortController();
 
   constructor(private readonly options: Options) {
+    this.source = desktopUpdateSource(options.productName);
     this.getResponse = options.fetch ?? fetch;
     const portablePackage = isPortableWorkspaceUpdateMode(options.mode);
     const supported = !options.disabledReason && !!options.mode && (!portablePackage || !!options.portablePackage) && (options.arch === "x64" || options.arch === "arm64") &&
@@ -212,8 +223,10 @@ export class DesktopUpdateService {
         if (!owner.isDirectory() || owner.isSymbolicLink() || !info.isFile() || info.isSymbolicLink() || info.size > 1024) continue;
         const receipt = row(JSON.parse(await readFile(marker, "utf8")));
         const file = receipt.file;
+        const prefix = `${this.source.assetPrefix}-`;
         if (receipt.format !== downloadFormat || receipt.version !== 1 || typeof receipt.createdAt !== "number" ||
-            receipt.createdAt > limit || typeof file !== "string" || publishedAsset.exec(file)?.[0] !== file) continue;
+            receipt.createdAt > limit || typeof file !== "string" || !file.startsWith(prefix) ||
+            publishedAssetSuffix.exec(file.slice(prefix.length))?.[0] !== file.slice(prefix.length)) continue;
         const archive = join(directory, file), archiveInfo = await lstat(archive);
         const current = await lstat(directory);
         if (!archiveInfo.isFile() || archiveInfo.isSymbolicLink() || owner.dev !== current.dev || owner.ino !== current.ino) continue;
@@ -283,7 +296,7 @@ export class DesktopUpdateService {
     return operation;
   }
   private async exactTagCommit(tag: string): Promise<string> {
-    const get = async (path: string) => jsonResponse(await this.request(`${api}${path}`, "json", 15_000), MiB);
+    const get = async (path: string) => jsonResponse(await this.request(`${this.source.api}${path}`, "json", 15_000), MiB);
     const ref = await get(`/git/ref/tags/${tag}`);
     if (ref.ref !== `refs/tags/${tag}`) throw new Error("GitHub did not return the exact release tag.");
     let object = row(ref.object);
@@ -309,7 +322,7 @@ export class DesktopUpdateService {
       await this.clearDownload();
       this.update({ phase: "checking", message: undefined, availableVersion: undefined,
         releaseUrl: undefined, progress: undefined, downloadedBytes: undefined, totalBytes: undefined, portableCopy: undefined, portableInPlace: undefined });
-      const latest = await jsonResponse(await this.request(`${api}/releases/latest`, "json", 15_000), MiB);
+      const latest = await jsonResponse(await this.request(`${this.source.api}/releases/latest`, "json", 15_000), MiB);
       const tag = latest.tag_name;
       if (latest.draft !== false || typeof latest.prerelease !== "boolean" || typeof tag !== "string") throw new Error("GitHub did not return a published stable release.");
       const version = tag.slice(1);
@@ -317,9 +330,9 @@ export class DesktopUpdateService {
         this.update({ phase: "current" }); return;
       }
       if (!Array.isArray(latest.assets) || latest.assets.length > 200) throw new Error("GitHub returned invalid release assets.");
-      const descriptor = exactAsset(latest.assets, tag, "RELEASE-MANIFEST.json", MiB);
+      const descriptor = exactAsset(latest.assets, tag, "RELEASE-MANIFEST.json", MiB, this.source.release);
       const manifest = await jsonResponse(await this.request(descriptor.url, "asset", 15_000), MiB, descriptor);
-      if (manifest.schemaVersion !== 1 || manifest.product !== "Omni AGI Studio" || manifest.version !== version || manifest.tag !== tag ||
+      if (manifest.schemaVersion !== 1 || manifest.product !== this.source.productName || manifest.version !== version || manifest.tag !== tag ||
           typeof manifest.sourceCommit !== "string" || !/^[a-f0-9]{40}$/.test(manifest.sourceCommit) ||
           !Array.isArray(manifest.artifacts) || manifest.artifacts.length !== manifest.artifactCount || manifest.artifacts.length > 200) {
         throw new Error("The verified release manifest does not match the published tag.");
@@ -331,12 +344,12 @@ export class DesktopUpdateService {
       if (mode === "mac") {
         if (signing !== "signed-and-notarized") mode = "mac-manual";
       }
-      const asset = exactAsset(latest.assets, tag, desktopUpdateAssetName(mode, arch, version), 2 * GiB);
+      const asset = exactAsset(latest.assets, tag, desktopUpdateAssetName(mode, arch, version, this.source.productName), 2 * GiB, this.source.release);
       const matches = manifest.artifacts.map(row).filter(item => item.name === asset.name);
       if (matches.length !== 1 || matches[0]!.bytes !== asset.size || matches[0]!.sha256 !== asset.sha256) throw new Error("The download does not match the verified release manifest.");
-      this.candidate = { mode, arch, version, sourceCommit: manifest.sourceCommit, ...asset };
+      this.candidate = { mode, arch, version, productName: this.source.productName, sourceCommit: manifest.sourceCommit, ...asset };
       const canInstallPortable = mode === "linux-portable-workspace" || mode === "mac-portable-workspace" && signing === "signed-and-notarized";
-      this.update({ phase: "available", availableVersion: version, totalBytes: asset.size, releaseUrl: `${release}/tag/${tag}`,
+      this.update({ phase: "available", availableVersion: version, totalBytes: asset.size, releaseUrl: `${this.source.release}/tag/${tag}`,
         ...(canInstallPortable ? { portableCopy: true } : {}),
         ...(mode === "mac-manual" ? { message: "Open the verified disk image to install with macOS." }
           : mode === "linux-managed" ? { message: "Your system package installer handles this update." } : {}) });
@@ -453,7 +466,8 @@ export class DesktopUpdateService {
         try {
           await copyFile(downloaded.file, temporary, constants.COPYFILE_EXCL);
           await this.verifyFile(candidate, temporary);
-          const quarantine = process.platform === "darwin" && candidate.mode === "mac-portable-workspace" ? quarantinePackage : undefined;
+          const quarantine = process.platform === "darwin" && candidate.mode === "mac-portable-workspace"
+            ? (file: FileHandle) => quarantinePackage(file, this.source.productName) : undefined;
           if (quarantine) {
             const file = await open(temporary, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
             try { await quarantine(file); } finally { await file.close(); }
@@ -500,7 +514,7 @@ export class DesktopUpdateService {
         return;
       }
       this.prepared = prepared;
-      this.update({ message: "Waiting for Omni to finish saving before installing…" });
+      this.update({ message: `Waiting for ${this.source.productName} to finish saving before installing…` });
       try { this.options.requestQuit(); }
       catch (error) {
         this.prepared = undefined;

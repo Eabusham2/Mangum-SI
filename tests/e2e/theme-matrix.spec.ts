@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { _electron as electron, expect, test, type Page } from "@playwright/test";
+import { openAppearanceSettings, productUi, revealChatOptions, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const inheritedEnvironment = Object.fromEntries(
@@ -360,7 +361,7 @@ test("System appearance follows live OS light and dark changes", async () => {
 
     await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
     await expect(root).toHaveAttribute("data-color-scheme", "dark");
-    await page.getByRole("button", { name: "Appearance settings" }).click();
+    await openAppearanceSettings(page);
     await expect(page.getByText("Following the OS · currently dark", { exact: true })).toBeVisible();
 
     await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
@@ -448,7 +449,7 @@ test("appearance controls and explicit CSS-only state samples meet contrast at d
           const matrix = `${viewport.id}/${mode}/${pack.id}`;
           await selectAppearance(page, mode, pack.palette, pack.layout);
           await installCssStateSamples(page);
-          await page.getByRole("button", { name: "Appearance settings" }).click();
+          await openAppearanceSettings(page);
           const panel = page.getByRole("dialog", { name: "Appearance settings" });
           await expect(panel).toBeVisible();
           const bounds = await panel.boundingBox();
@@ -488,7 +489,7 @@ test("actual chat recording controls and honest preview availability remain read
   const application = await launchAppearanceApplication();
   const report: Record<string, ContrastResult[]> = {};
   const targets: ContrastTarget[] = [
-    { id: "chat-record-control", selector: ".chat-call-toolbar > button[aria-controls$='chat-capture-panel']", minimum: 4.5 },
+    { id: "chat-record-control", selector: ".chat-call-toolbar button[aria-controls$='chat-capture-panel']", minimum: 4.5 },
     { id: "chat-call-control", selector: ".chat-call-toolbar > button[aria-controls$='chat-call-panel']", minimum: 4.5 },
     { id: "recording-preview-availability", selector: ".chat-capture-panel .imagination-capture__notice", minimum: 4.5 }
   ];
@@ -501,6 +502,7 @@ test("actual chat recording controls and honest preview availability remain read
         for (const pack of packs) {
           const matrix = `${viewport.id}/${mode}/${pack.id}`;
           await selectAppearance(page, mode, pack.palette, pack.layout);
+          await revealChatOptions(page);
           const record = page.getByRole("button", { name: "Record", exact: true });
           const call = page.getByRole("button", { name: "Call", exact: true });
           const capturePanel = page.locator(".chat-capture-panel");
@@ -580,7 +582,8 @@ test("whole-brain unavailable state and isolated graph-label CSS meet contrast i
         for (const pack of packs) {
           const matrix = `${viewport.id}/${mode}/${pack.id}`;
           await selectAppearance(page, mode, pack.palette, pack.layout);
-          await page.getByRole("button", { name: "Brain map", exact: true }).click();
+          await revealWorkspaceControls(page);
+          await page.getByRole("button", { name: productUi.mapRoute, exact: true }).click();
           const map = page.getByRole("region", { name: "Whole brain map", exact: true });
           await expect(map).toBeVisible();
           await expect(map.getByRole("heading", { name: "Brain Map", exact: true })).toBeVisible();
@@ -674,7 +677,7 @@ test("workspace layout gallery changes real chat and cortex placement", async ()
     const page = await application.firstWindow();
     await page.setViewportSize({ width: 1440, height: 900 });
     await selectAppearance(page, "dark", "violet", "standard");
-    await page.getByRole("button", { name: "Appearance settings" }).click();
+    await openAppearanceSettings(page);
 
     const readPlacement = () => page.evaluate(() => {
       const conversation = document.querySelector(".conversation")!.getBoundingClientRect();

@@ -8,9 +8,11 @@ import { IPC } from "../shared/ipc";
 import { isPortableWorkspaceUpdateMode, type DesktopUpdateCandidate, type DesktopUpdateMode, type DesktopUpdateService, type PreparedDesktopUpdate } from "./desktopUpdates";
 import { prepareWindowsPortableUpdate } from "./desktopUpdateWindowsPortable";
 import { preparePosixDesktopUpdate } from "./desktopUpdatePosix";
+import { portableProductIdentity } from "./portableRuntimeNative.mjs";
 
-export function desktopUpdateMode(input: { packaged: boolean; platform: string; executable: string; portableWorkspace: boolean; appImage?: string }): DesktopUpdateMode | undefined {
+export function desktopUpdateMode(input: { packaged: boolean; platform: string; executable: string; portableWorkspace: boolean; appImage?: string; productName?: string }): DesktopUpdateMode | undefined {
   if (!input.packaged) return;
+  const product = portableProductIdentity(input.productName);
   // Marked POSIX workspaces use a separate sealed-runtime transaction.
   if (input.platform === "darwin") return input.portableWorkspace ? "mac-portable-workspace" : "mac";
   if (input.platform === "win32") {
@@ -18,7 +20,7 @@ export function desktopUpdateMode(input: { packaged: boolean; platform: string; 
     // The same Electron binary ships in the ZIP and NSIS. Only the installer
     // adds the uninstaller; do not funnel a clean ZIP through a system install.
     try {
-      const uninstaller = lstatSync(join(dirname(input.executable), "Uninstall Omni AGI Studio.exe"));
+      const uninstaller = lstatSync(join(dirname(input.executable), `Uninstall ${product.windowsExe}`));
       if (uninstaller.isFile() && !uninstaller.isSymbolicLink()) return "windows-installed";
     } catch { /* Clean ZIP. */ }
     return "windows-portable";
@@ -26,7 +28,7 @@ export function desktopUpdateMode(input: { packaged: boolean; platform: string; 
   if (input.platform === "linux") {
     if (input.portableWorkspace) return "linux-portable-workspace";
     if (input.appImage && isAbsolute(input.appImage)) return "linux-appimage";
-    if (input.executable.startsWith(`${sep}opt${sep}Omni AGI Studio${sep}`)) return "linux-managed";
+    if (input.executable.startsWith(`${sep}opt${sep}${product.productName}${sep}`)) return "linux-managed";
     if (input.executable.startsWith(`${sep}run${sep}media${sep}`)) return "linux-portable";
     if (["bin", "usr", "opt", "snap", "var", "lib", "run", "nix"].some(name => input.executable.startsWith(`${sep}${name}${sep}`))) return;
     return "linux-portable";
@@ -78,7 +80,8 @@ export async function prepareDesktopUpdateInstall(candidate: DesktopUpdateCandid
     throw new Error("A sealed portable workspace cannot use this update method.");
   }
   const helpers = join(host.resources, "tools");
-  const input = { archive, executable: host.executable, version: candidate.version, arch: candidate.arch, parentPid: host.parentPid };
+  const product = portableProductIdentity(candidate.productName);
+  const input = { archive, executable: host.executable, version: candidate.version, arch: candidate.arch, parentPid: host.parentPid, productName: product.productName };
   if (host.protectedRoots?.length) await assertDesktopUpdateKeepsSavedData(candidate.mode, host.executable, host.protectedRoots);
   switch (candidate.mode) {
     case "windows-installed":
@@ -101,7 +104,7 @@ export async function prepareDesktopUpdateInstall(candidate: DesktopUpdateCandid
       discard: async () => undefined,
       launch: async () => {
         if (candidate.mode === "mac-manual") await promisify(execFile)("/usr/bin/xattr",
-          ["-w", "com.apple.quarantine", `0081;${Math.floor(Date.now() / 1000).toString(16)};Omni AGI Studio;`, archive],
+          ["-w", "com.apple.quarantine", `0081;${Math.floor(Date.now() / 1000).toString(16)};${product.productName};`, archive],
           { timeout: 10_000, maxBuffer: 8192 });
         const error = await host.openPackage(archive);
         if (error) throw new Error("No system installer could open this update. Use the official release page instead.");

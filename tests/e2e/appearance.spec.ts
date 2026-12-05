@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { openAppearanceSettings } from "./product-ui-contract";
 import {
   _electron as electron,
   expect,
@@ -40,7 +41,7 @@ test("appearance follows the OS, persists, and keeps palette and layout independ
     await expect(root).toHaveAttribute("data-appearance-mode", "system");
     await expect(root).toHaveAttribute("data-color-scheme", "dark");
 
-    await page.getByRole("button", { name: "Appearance settings" }).click();
+    await openAppearanceSettings(page);
     const dialog = page.getByRole("dialog", { name: "Appearance settings" });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("button", { name: "Auto", exact: true })).toHaveAttribute(

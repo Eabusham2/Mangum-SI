@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication } from "@playwright/test";
 import { closeOwnedPackagedApplication } from "./packaged-shell-lifecycle";
+import { productUi } from "./product-ui-contract";
 
 test("packaged desktop opens the library and Build screen without training", async ({}, testInfo) => {
   test.setTimeout(120_000);
@@ -37,7 +38,7 @@ test("packaged desktop opens the library and Build screen without training", asy
       env: {
         ...environment,
         NODE_ENV: "test",
-        OMNI_AGI_DATA_DIR: dataDirectory,
+        [productUi.dataEnvironmentVariable]: dataDirectory,
         OMNI_PACKAGED_ENGINE_REQUIRED: "1"
       },
       chromiumSandbox: false,
@@ -47,6 +48,7 @@ test("packaged desktop opens the library and Build screen without training", asy
     // child now for output, teardown and the later owned-profile exit check.
     child = application.process();
     phase("launch-complete");
+    expect(await application.evaluate(({ app }) => app.getPath("userData"))).toBe(resolve(dataDirectory));
     child.stdout?.on("data", retainOutput);
     child.stderr?.on("data", retainOutput);
     application.on("console", message => { if (message.type() === "error" || message.type() === "warning") retainOutput(`${message.type()}: ${message.text()}\n`); });
@@ -79,19 +81,26 @@ test("packaged desktop opens the library and Build screen without training", asy
     phase("native-bridge-complete");
     phase("onboarding-dismiss-start");
     const onboarding = page.getByRole("dialog").filter({
-      has: page.getByRole("button", { name: "Skip tutorial", exact: true })
+      has: page.getByRole("button", { name: productUi.dismissOnboarding, exact: true })
     });
     await expect(onboarding).toBeVisible();
-    await onboarding.getByRole("button", { name: "Skip tutorial", exact: true }).click();
+    if (productUi.onboardingHeading) {
+      await expect(onboarding.getByRole("heading", { name: productUi.onboardingHeading, exact: true })).toBeVisible();
+    }
+    await onboarding.getByRole("button", { name: productUi.dismissOnboarding, exact: true }).click();
     await expect(onboarding).toHaveCount(0);
     phase("onboarding-dismiss-complete");
     phase("library-start");
-    await expect(page.getByText("Brain Library").first()).toBeVisible({ timeout: 45_000 });
-    await expect(page.getByText("Design preview", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: productUi.libraryHeading, exact: true })).toBeVisible({ timeout: 45_000 });
+    await expect(page.getByLabel(productUi.previewLabel, { exact: true })).toHaveCount(0);
     phase("library-complete");
     phase("build-navigation-start");
-    await page.getByRole("button", { name: "Build a new brain" }).click();
-    await expect(page.getByRole("heading", { name: "Build a brain" })).toBeVisible();
+    await page.getByRole("button", { name: productUi.addAi, exact: true }).click();
+    await expect(page.getByRole("heading", { name: productUi.setupHeading, exact: true })).toBeVisible();
+    if (productUi.magnum) {
+      await expect(page.getByRole("textbox", { name: "What would you like to call it?", exact: true })).toHaveValue("Magnum");
+      await expect(page.getByRole("checkbox", { name: /System prompt/ })).toBeChecked();
+    }
     phase("build-navigation-complete");
     // Deliberately stop before Create: CI verifies packaging and navigation,
     // while real neural training belongs to a separate acceptance run.

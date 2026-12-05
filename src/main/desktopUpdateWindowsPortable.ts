@@ -7,17 +7,17 @@ import { setTimeout as delay } from "node:timers/promises";
 import { requireDiskWrite } from "./diskSpace";
 import { portableDirectoryIdentity, portableFile, portableOwnsDirectory, portableWriteJson, windowsPortableArchitecture, type PortableIoHooks } from "./portableWorkspaceFiles";
 import { extractStreamingZip } from "./streamingZip";
+import { portableProductIdentity } from "./portableRuntimeNative.mjs";
 
-const EXECUTABLE = "Omni AGI Studio.exe";
 const STAGE_PREFIX = ".omni-desktop-update-";
 const APP_ASAR = "resources/app.asar";
 const APP_RECEIPT = "resources/portable-runtime.json";
 const ENGINE_EXE = "resources/engine-runtime/omni-engine.exe";
 const TOP_DIRECTORIES = new Set(["locales", "resources"]);
-const TOP_FILES = new Set([EXECUTABLE, "chrome_100_percent.pak", "chrome_200_percent.pak", "chrome_crashpad_handler.exe",
+const COMMON_TOP_FILES = ["chrome_100_percent.pak", "chrome_200_percent.pak", "chrome_crashpad_handler.exe",
   "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "ffmpeg.dll", "icudtl.dat", "libEGL.dll", "libGLESv2.dll", "resources.pak",
-  "snapshot_blob.bin", "v8_context_snapshot.bin", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll", "LICENSE", "LICENSES.chromium.html"]);
-const FOLDED_TOP_NAMES = new Map([...TOP_DIRECTORIES, ...TOP_FILES].map(name => [name.toUpperCase(), name]));
+  "snapshot_blob.bin", "v8_context_snapshot.bin", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll", "LICENSE", "LICENSES.chromium.html"];
+const runtimeFiles = (productName?: string) => new Set([portableProductIdentity(productName).windowsExe, ...COMMON_TOP_FILES]);
 const RELEASE_VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 const io: PortableIoHooks = { checkDisk: (path, bytes) => requireDiskWrite(path, { operationWriteBytes: bytes }), admit: bytes => {
@@ -25,6 +25,7 @@ const io: PortableIoHooks = { checkDisk: (path, bytes) => requireDiskWrite(path,
 } };
 
 interface PortableUpdateInput {
+  productName?: string;
   archive: string;
   executable: string;
   helperPath: string;
@@ -61,24 +62,25 @@ async function readSmallFile(path: string, maximumBytes: number): Promise<string
   } finally { await handle.close(); }
 }
 
-function validatePackageEntry(path: string, directory: boolean): void {
+function validatePackageEntry(path: string, directory: boolean, files: ReadonlySet<string>): void {
   const slash = path.indexOf("/"), top = slash < 0 ? path : path.slice(0, slash);
-  if ((slash >= 0 || directory) ? !TOP_DIRECTORIES.has(top) : !TOP_FILES.has(top)) {
+  if ((slash >= 0 || directory) ? !TOP_DIRECTORIES.has(top) : !files.has(top)) {
     throw new Error(`The Windows ZIP contains an unowned runtime path: ${path}`);
   }
 }
 
 async function verifyIncoming(root: string, input: PortableUpdateInput, hooks: PortableIoHooks): Promise<void> {
+  const executable = portableProductIdentity(input.productName).windowsExe;
   const receipt = JSON.parse(await readSmallFile(join(root, ...APP_RECEIPT.split("/")), 4096));
   if (!receipt || receipt.format !== "omni-portable-runtime" || receipt.version !== 1 || receipt.portableProtocol !== 1 ||
-      receipt.platform !== "win32" || receipt.executable !== EXECUTABLE || receipt.appVersion !== input.version ||
+      receipt.platform !== "win32" || receipt.executable !== executable || receipt.appVersion !== input.version ||
       typeof receipt.sourceCommit !== "string" || !/^[a-f0-9]{40}$/.test(receipt.sourceCommit) ||
       (input.sourceCommit !== undefined && receipt.sourceCommit !== input.sourceCommit)) {
     throw new Error("The downloaded Windows runtime version or release identity does not match the selected update.");
   }
   if (receipt.architecture !== input.arch || !["x64", "arm64"].includes(receipt.workerArchitecture) ||
       (input.arch === "x64" && receipt.workerArchitecture !== "x64") ||
-      await windowsPortableArchitecture(root, EXECUTABLE) !== input.arch ||
+      await windowsPortableArchitecture(root, executable) !== input.arch ||
       await windowsPortableArchitecture(root, ENGINE_EXE) !== receipt.workerArchitecture) {
     throw new Error("The downloaded Windows runtime or worker architecture does not match the selected update.");
   }
@@ -94,10 +96,11 @@ async function verifyIncoming(root: string, input: PortableUpdateInput, hooks: P
 }
 
 /** Only the packaged runtime names can be operands. All other root entries stay put. */
-async function runtimeEntries(root: string): Promise<Set<string>> {
+async function runtimeEntries(root: string, productName?: string): Promise<Set<string>> {
+  const folded = new Map([...TOP_DIRECTORIES, ...runtimeFiles(productName)].map(name => [name.toUpperCase(), name]));
   const names = new Set<string>();
   for (const item of await readdir(root, { withFileTypes: true })) {
-    const canonical = FOLDED_TOP_NAMES.get(item.name.toUpperCase());
+    const canonical = folded.get(item.name.toUpperCase());
     if (!canonical) continue;
     if (item.name !== canonical || item.isSymbolicLink() || !(TOP_DIRECTORIES.has(canonical) ? item.isDirectory() : item.isFile())) {
       throw new Error(`The Windows installation contains an unsafe runtime entry: ${item.name}`);
@@ -165,14 +168,15 @@ async function launchHelper(helper: string, stage: string, nonce: string): Promi
 }
 
 export async function prepareWindowsPortableUpdate(input: PortableUpdateInput): Promise<{ launch(): Promise<void>; discard(): Promise<void> }> {
-  if (![input.archive, input.executable, input.helperPath].every(isAbsolute) || basename(input.executable) !== EXECUTABLE ||
+  const product = portableProductIdentity(input.productName), files = runtimeFiles(product.productName);
+  if (![input.archive, input.executable, input.helperPath].every(isAbsolute) || basename(input.executable) !== product.windowsExe ||
       !RELEASE_VERSION.test(input.version) || !["x64", "arm64"].includes(input.arch) || !Number.isInteger(input.parentPid) ||
       input.parentPid < 1 || input.parentPid > 0x7fff_ffff) throw new Error("The Windows ZIP update inputs are invalid.");
   const hooks = { ...io, signal: input.signal };
   input.signal?.throwIfAborted();
   const root = await realpath(dirname(input.executable));
-  const liveExecutable = join(root, EXECUTABLE);
-  if (await windowsPortableArchitecture(root, EXECUTABLE) !== input.arch) throw new Error("The running Windows executable has the wrong architecture for this update.");
+  const liveExecutable = join(root, product.windowsExe);
+  if (await windowsPortableArchitecture(root, product.windowsExe) !== input.arch) throw new Error("The running Windows executable has the wrong architecture for this update.");
   const liveExecutableIdentity = fileIdentity(await lstat(liveExecutable, { bigint: true }));
   const rootIdentity = await portableDirectoryIdentity(root);
   const helper = await readSmallFile(input.helperPath, 10_750);
@@ -188,18 +192,19 @@ export async function prepareWindowsPortableUpdate(input: PortableUpdateInput): 
   try {
     if (stageIdentity.device !== rootIdentity.device) throw new Error("Windows update staging must be on the installation volume.");
     const archive = await extractStreamingZip(input.archive, stage, {
-      windowsApplication: { validateEntry: validatePackageEntry }, signal: input.signal, checkDisk: hooks.checkDisk
+      windowsApplication: { validateEntry: (path, directory) => validatePackageEntry(path, directory, files) }, signal: input.signal, checkDisk: hooks.checkDisk
     });
     if (fileIdentity(archiveBefore) !== fileIdentity(await lstat(input.archive, { bigint: true }))) throw new Error("The Windows ZIP archive was changed while staging the update.");
     await verifyIncoming(archive.root, input, hooks);
-    const [previous, incoming] = await Promise.all([runtimeEntries(root), runtimeEntries(archive.root)]);
+    const [previous, incoming] = await Promise.all([runtimeEntries(root, product.productName), runtimeEntries(archive.root, product.productName)]);
     const entries: RuntimeEntry[] = [...new Set([...previous, ...incoming])].map(name => ({
       name, directory: TOP_DIRECTORIES.has(name), previous: previous.has(name), incoming: incoming.has(name)
     }));
     await rename(archive.root, join(stage, "incoming"));
     await mkdir(join(stage, "previous"), { mode: 0o700 });
     const nonce = randomBytes(32).toString("hex");
-    await portableWriteJson(join(stage, "plan.json"), { version: 1, target: input.version, root, nonce, parentPid: input.parentPid, entries }, hooks, true);
+    await portableWriteJson(join(stage, "plan.json"), { version: 1, target: input.version, root, nonce, parentPid: input.parentPid, entries,
+      productName: product.productName }, hooks, true);
     let state: "prepared" | "handing-off" | "handed-off" | "discarded" = "prepared";
     let handoff: Promise<void> | undefined;
     return {
