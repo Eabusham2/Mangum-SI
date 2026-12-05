@@ -1798,10 +1798,19 @@ export class EngineSupervisor extends EventEmitter {
       this.pending.delete(record.id);
       pending.cleanup(true);
       if (record.error) {
-        const message =
+        let message =
           typeof record.error.message === "string"
             ? record.error.message
             : "The Python worker returned an error.";
+        const data = record.error.data;
+        if (data && typeof data === "object" && !Array.isArray(data)) {
+          const status = record.error.code === -32010 ? (data as Record<string, unknown>).status
+            : record.error.code === -32020 ? (data as Record<string, unknown>).resourcePause : undefined;
+          const reason = status && typeof status === "object" && !Array.isArray(status)
+            ? (status as Record<string, unknown>).managedMemoryError : undefined;
+          const bounded = typeof reason === "string" ? reason.replace(/\0/g, "").trim().slice(0, 320) : "";
+          if (bounded && !message.includes(bounded)) message += `: ${bounded}`;
+        }
         const traceback = workerTraceback(record.error.data);
         pending.reject(new EngineRequestError(
           traceback

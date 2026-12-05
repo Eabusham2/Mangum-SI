@@ -1283,6 +1283,25 @@ describe("EngineSupervisor interruption", () => {
     await supervisor.stop();
   });
 
+  it("shows the bounded measured-memory reason for transport and native resource pauses", async () => {
+    const worker = new FakeWorker(), supervisor = supervisorWith(worker);
+    const reason = "managed process family residency unavailable (process-observation; OSError); admission must pause";
+    for (const [code, key] of [[-32010, "status"], [-32020, "resourcePause"]] as const) {
+      const result = supervisor.request("health", {}, 60_000).catch(error => error);
+      await vi.waitFor(() => expect(worker.stdin.write.mock.calls.length).toBeGreaterThan(0));
+      const written = JSON.parse(String(worker.stdin.write.mock.calls.at(-1)?.[0])) as { id: string };
+      (supervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({
+        jsonrpc: "2.0", id: written.id, error: { code, message: "request allocation waits for selected RAM budget",
+          data: { [key]: { managedMemoryError: reason } } }
+      }));
+      const error = await result;
+      expect(error).toBeInstanceOf(EngineRequestError);
+      expect(error.message).toContain(reason);
+      worker.stdin.write.mockClear();
+    }
+    await supervisor.stop();
+  });
+
   it("uses only request-correlated traceback data for an RPC failure", async () => {
     const worker = new FakeWorker();
     const supervisor = supervisorWith(worker);
