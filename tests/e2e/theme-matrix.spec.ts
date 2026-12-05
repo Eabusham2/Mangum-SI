@@ -32,6 +32,41 @@ type ContrastResult = {
   opacity: number;
 };
 
+type ContrastFailure = { matrix: string; result: ContrastResult };
+
+async function logContrastReport(label: string, report: Record<string, ContrastResult[]>): Promise<void> {
+  const minima = new Map<string, ContrastFailure>();
+  let samples = 0;
+  let failures = 0;
+  for (const [matrix, results] of Object.entries(report)) {
+    for (const result of results) {
+      samples += 1;
+      if (result.ratio < result.minimum) failures += 1;
+      const previous = minima.get(result.id);
+      if (!previous || result.ratio < previous.result.ratio) minima.set(result.id, { matrix, result });
+    }
+  }
+  // Keep every measurement in the failure artifact, not a single oversized log line.
+  await test.info().attach(`${label.toLowerCase()}.json`, {
+    body: JSON.stringify(report),
+    contentType: "application/json"
+  });
+  console.log(`${label}=${JSON.stringify({ matrices: Object.keys(report).length, samples, failures })}`);
+  for (const { matrix, result } of minima.values()) {
+    console.log(`${label}_MINIMUM ${result.id}: ${result.ratio}:1 (required ${result.minimum}:1; ${matrix})`);
+  }
+}
+
+function contrastFailureMessage(failures: ContrastFailure[]): string {
+  return [
+    `${failures.length} contrast samples did not meet their minimum ratio:`,
+    ...failures.map(({ matrix, result }) =>
+      `${matrix} ${result.id}: ${result.ratio}:1 < ${result.minimum}:1 ` +
+      `(${result.foreground} on ${result.background}; opacity ${result.opacity})`
+    )
+  ].join("\n");
+}
+
 type ContrastTarget = {
   id: string;
   selector: string;
@@ -437,7 +472,7 @@ test("fresh platform defaults are native while a saved preference always wins", 
 
 test("appearance controls and explicit CSS-only state samples meet contrast at desktop and mobile sizes", async () => {
   const application = await launchAppearanceApplication();
-  const failures: Array<{ matrix: string; result: ContrastResult }> = [];
+  const failures: ContrastFailure[] = [];
   const report: Record<string, ContrastResult[]> = {};
   try {
     const page = await application.firstWindow();
@@ -473,16 +508,8 @@ test("appearance controls and explicit CSS-only state samples meet contrast at d
     await application.close();
   }
 
-  console.log(`THEME_CONTRAST_REPORT=${JSON.stringify(report)}`);
-  expect(
-    failures,
-    failures
-      .map(({ matrix, result }) =>
-        `${matrix} ${result.id}: ${result.ratio}:1 < ${result.minimum}:1 ` +
-        `(${result.foreground} on ${result.background}; opacity ${result.opacity})`
-      )
-      .join("\n")
-  ).toEqual([]);
+  await logContrastReport("THEME_CONTRAST_REPORT", report);
+  expect(failures.length, contrastFailureMessage(failures)).toBe(0);
 });
 
 test("actual chat recording controls and honest preview availability remain readable across packs", async () => {
@@ -532,12 +559,12 @@ test("actual chat recording controls and honest preview availability remain read
   } finally {
     await application.close();
   }
-  console.log(`CHAT_RECORDING_CONTROL_CONTRAST_REPORT=${JSON.stringify(report)}`);
+  await logContrastReport("CHAT_RECORDING_CONTROL_CONTRAST_REPORT", report);
 });
 
 test("whole-brain unavailable state and isolated graph-label CSS meet contrast in every pack", async () => {
   const application = await launchAppearanceApplication();
-  const failures: Array<{ matrix: string; result: ContrastResult }> = [];
+  const failures: ContrastFailure[] = [];
   const report: Record<string, ContrastResult[]> = {};
   const targets: ContrastTarget[] = [
     {
@@ -604,16 +631,8 @@ test("whole-brain unavailable state and isolated graph-label CSS meet contrast i
     await application.close();
   }
 
-  console.log(`BRAIN_MAP_CONTRAST_REPORT=${JSON.stringify(report)}`);
-  expect(
-    failures,
-    failures
-      .map(({ matrix, result }) =>
-        `${matrix} ${result.id}: ${result.ratio}:1 < ${result.minimum}:1 ` +
-        `(${result.foreground} on ${result.background}; opacity ${result.opacity})`
-      )
-      .join("\n")
-  ).toEqual([]);
+  await logContrastReport("BRAIN_MAP_CONTRAST_REPORT", report);
+  expect(failures.length, contrastFailureMessage(failures)).toBe(0);
 });
 
 test("surface packs retain distinct proportions, spacing, and typography without overriding workspace arrangement", async () => {

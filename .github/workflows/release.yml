@@ -162,6 +162,16 @@ jobs:
             -SourceCommit "${{ needs.verify.outputs.commit }}" `
             -ReleaseRoot ./release
 
+      - name: Upload desktop UI and packaged-shell diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: omni-shell-diagnostics-windows-${{ matrix.arch }}
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 7
+          path: test-results/**
+
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: omni-release-windows-${{ matrix.arch }}
@@ -286,7 +296,7 @@ jobs:
           --source-commit ${{ needs.verify.outputs.commit }}
           --desktop-shell
 
-      - name: Upload packaged-shell diagnostics on failure
+      - name: Upload desktop UI and packaged-shell diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -294,7 +304,7 @@ jobs:
           compression-level: 0
           if-no-files-found: ignore
           retention-days: 7
-          path: test-results/packaged-shell-*/
+          path: test-results/**
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -381,7 +391,7 @@ jobs:
           --source-commit ${{ needs.verify.outputs.commit }}
           --desktop-shell
 
-      - name: Upload packaged-shell diagnostics on failure
+      - name: Upload desktop UI and packaged-shell diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -389,7 +399,7 @@ jobs:
           compression-level: 0
           if-no-files-found: ignore
           retention-days: 7
-          path: test-results/packaged-shell-*/
+          path: test-results/**
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:

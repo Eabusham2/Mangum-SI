@@ -4,12 +4,15 @@
   --panel-raised: #202424; --card-surface: #1c2020; --text: #f1f2ed;
   --text-2: #bec5c0; --text-3: #8d9892; --border: #ffffff12; --border-bright: #ffffff25;
   --accent: #bdccc3; --violet: #c2d2c9; --violet-2: #d9e5dd; --violet-soft: #c2d2c914;
-  background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: var(--bg); color: var(--text); font-family: inherit;
+}
+:root[data-layout="standard"] .app-shell {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 :root[data-color-scheme="light"] .app-shell {
   --bg: #f7f7f2; --bg-2: #f0f1eb; --surface: #ffffff; --panel: #f1f2ed;
   --panel-raised: #ffffff; --card-surface: #ffffffb8; --text: #202a25;
-  --text-2: #52635a; --text-3: #6a7b70; --border: #233f3014; --border-bright: #233f3028;
+  --text-2: #52635a; --text-3: #55655b; --border: #233f3014; --border-bright: #233f3028;
   --accent: #3d6051; --violet: #3d6051; --violet-2: #2f5344; --violet-soft: #3d605110;
 }
 .app-shell .mica-glow { display: none; }
