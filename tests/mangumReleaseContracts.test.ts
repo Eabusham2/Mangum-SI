@@ -7,9 +7,10 @@ import { productUi, productUiContract } from "./e2e/product-ui-contract";
 const read = (path: string): string => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 const document = JSON.parse(read("package.json"));
 
-it("keeps Magnum desktop package names exact while retaining portable engine formats", () => {
+it("keeps Mangum desktop package names exact while retaining portable engine formats", () => {
   const product = portableProductFromPackage(document);
-  expect(product.productName).toBe("Magnum AI");
+  expect(product).toMatchObject({ productName: "Mangum SI", packageName: "mangum-si", appId: "si.mangum.studio",
+    macApp: "Mangum SI.app", windowsExe: "Mangum SI.exe", linuxExe: "mangum-si" });
   expect(document.build.linux.executableName).toBe(product.linuxExe);
   expect(document.build.nsis.shortcutName).toBe(product.productName);
   expect(document.build.fileAssociations).toContainEqual(expect.objectContaining({ ext: "omni" }));
@@ -17,10 +18,10 @@ it("keeps Magnum desktop package names exact while retaining portable engine for
 });
 
 it("selects exact UI labels for each recognized edition without permitting a generic fallback", () => {
-  expect(productUi).toMatchObject({ magnum: true, libraryHeading: "Your AIs", setupHeading: "Meet your AI.",
-    previewLabel: "Preview · no engine", dataEnvironmentVariable: "MAGNUM_AI_DATA_DIR", defaultArrangement: "focus",
+  expect(productUi).toMatchObject({ mangum: true, libraryHeading: "Your SIs", setupHeading: "Meet your SI.",
+    previewLabel: "Preview · no engine", dataEnvironmentVariable: "MANGUM_SI_DATA_DIR", defaultArrangement: "focus",
     routes: ["Chat", "Teach", "Explore", "Permissions", "Settings"] });
-  expect(productUiContract("Omni AGI Studio")).toMatchObject({ magnum: false,
+  expect(productUiContract("Omni AGI Studio")).toMatchObject({ mangum: false,
     setupHeading: "Build a brain", dataEnvironmentVariable: "OMNI_AGI_DATA_DIR", defaultArrangement: "split" });
   expect(() => productUiContract("renamed-payload")).toThrow("Unsupported desktop UI contract");
 });
@@ -42,10 +43,10 @@ it("names a published release from the checked-out product without altering tag 
   expect(publish).toContain('test "$(git rev-parse --verify "$RELEASE_TAG^{commit}")" = "$RELEASE_COMMIT"');
 });
 
-it("requires focused Magnum and updater contracts in the bounded CI selection", () => {
+it("requires focused Mangum and updater contracts in the bounded CI selection", () => {
   const command = document.scripts["test:node:ci"] as string;
-  for (const path of ["tests/magnumSetup.test.ts", "tests/magnumConsumerUi.test.tsx", "tests/magnumGuidance.test.tsx",
-    "tests/magnumReleaseContracts.test.ts", "tests/desktopUpdates.test.ts", "tests/desktopUpdatePosix.test.ts",
+  for (const path of ["tests/mangumSetup.test.ts", "tests/mangumConsumerUi.test.tsx", "tests/mangumGuidance.test.tsx",
+    "tests/mangumReleaseContracts.test.ts", "tests/productDataPaths.test.ts", "tests/desktopUpdates.test.ts", "tests/desktopUpdatePosix.test.ts",
     "tests/desktopUpdateWindowsPortable.test.ts"]) {
     expect(command.split(/\s+/u).filter(value => value === path), path).toHaveLength(1);
   }

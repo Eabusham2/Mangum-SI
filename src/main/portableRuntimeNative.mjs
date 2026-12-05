@@ -10,11 +10,11 @@ export const PORTABLE_RUNTIME_CONTROL = ".omni-portable-runtime";
 
 /** Recognized product identities, never arbitrary executable paths. */
 export function portableProductIdentity(productName = "Omni AGI Studio") {
-  if (productName !== "Omni AGI Studio" && productName !== "Magnum AI") throw new Error("Unsupported portable product identity.");
-  return { productName, packageName: productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio",
-    appId: productName === "Magnum AI" ? "ai.magnum.studio" : "ai.omniagi.studio",
+  if (productName !== "Omni AGI Studio" && productName !== "Mangum SI") throw new Error("Unsupported portable product identity.");
+  return { productName, packageName: productName === "Mangum SI" ? "mangum-si" : "omni-agi-studio",
+    appId: productName === "Mangum SI" ? "si.mangum.studio" : "ai.omniagi.studio",
     macApp: `${productName}.app`, windowsExe: `${productName}.exe`,
-    linuxExe: productName === "Magnum AI" ? "magnum-ai" : LINUX_PORTABLE_EXE,
+    linuxExe: productName === "Mangum SI" ? "mangum-si" : LINUX_PORTABLE_EXE,
     macExe: `Contents/MacOS/${productName}` };
 }
 
@@ -22,7 +22,7 @@ export function portableProductFromPackage(packaged) {
   if (!packaged || typeof packaged !== "object" || Array.isArray(packaged)) throw new Error("Unsupported packaged portable product identity.");
   // Old v1 packages can omit the npm name. Their only admitted identity is Omni.
   const product = packaged.name === undefined || packaged.name === "omni-agi-studio" ? portableProductIdentity()
-    : packaged.name === "magnum-ai" ? portableProductIdentity("Magnum AI") : undefined;
+    : packaged.name === "mangum-si" ? portableProductIdentity("Mangum SI") : undefined;
   if (!product || packaged.build !== undefined && (packaged.build?.productName !== product.productName || packaged.build?.appId !== product.appId)) {
     throw new Error("Unsupported packaged portable product identity.");
   }

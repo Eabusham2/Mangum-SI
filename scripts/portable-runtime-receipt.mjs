@@ -58,7 +58,7 @@ export async function verifyWindowsPortableRuntimeReceipt({ directory, version, 
   const path = join(directory, "resources", "portable-runtime.json"), info = await lstat(path);
   if (!info.isFile() || info.isSymbolicLink() || info.size > 4096) throw new Error("Portable runtime receipt must be a small regular file.");
   const receipt = JSON.parse(await readFile(path, "utf8"));
-  if (receipt.format !== "omni-portable-runtime" || receipt.version !== 1 || receipt.portableProtocol !== 1 || receipt.platform !== "win32" || !["Omni AGI Studio.exe", "Magnum AI.exe"].includes(receipt.executable) || !["x64", "arm64"].includes(receipt.architecture) || !["x64", "arm64"].includes(receipt.workerArchitecture) || version !== undefined && receipt.appVersion !== version || receipt.appAsar?.path !== "resources/app.asar") throw new Error("Unsupported portable runtime receipt.");
+  if (receipt.format !== "omni-portable-runtime" || receipt.version !== 1 || receipt.portableProtocol !== 1 || receipt.platform !== "win32" || !["Omni AGI Studio.exe", "Mangum SI.exe"].includes(receipt.executable) || !["x64", "arm64"].includes(receipt.architecture) || !["x64", "arm64"].includes(receipt.workerArchitecture) || version !== undefined && receipt.appVersion !== version || receipt.appAsar?.path !== "resources/app.asar") throw new Error("Unsupported portable runtime receipt.");
   if (receipt.sourceCommit !== null && (typeof receipt.sourceCommit !== "string" || !/^[a-f0-9]{40}$/.test(receipt.sourceCommit)) || sourceCommit !== undefined && (!/^[a-f0-9]{40}$/.test(sourceCommit) || receipt.sourceCommit !== sourceCommit)) throw new Error("Portable runtime source commit differs from the verified package commit.");
   const asar = join(directory, "resources", "app.asar"), asarInfo = await lstat(asar), digest = createHash("sha256");
   if (!asarInfo.isFile() || asarInfo.isSymbolicLink() || asarInfo.size !== receipt.appAsar.bytes) throw new Error("Portable runtime ASAR size differs from its receipt.");
@@ -112,7 +112,7 @@ export async function verifyPosixPortableRuntimeReceipt({ directory, platform, a
   if (!info.isFile() || info.isSymbolicLink() || info.size > 4096) throw new Error("Portable runtime receipt must be a small regular file.");
   const row = JSON.parse(await readFile(path, "utf8"));
   if (row.format !== "omni-portable-runtime" || row.version !== 1 || row.portableProtocol !== 1 || row.runtimeLayout !== POSIX_PORTABLE_LAYOUT ||
-      row.platform !== platform || ![posixPortablePaths(platform).executable, posixPortablePaths(platform, "Magnum AI").executable].includes(row.executable) || row.architecture !== architecture || row.appVersion !== version ||
+      row.platform !== platform || ![posixPortablePaths(platform).executable, posixPortablePaths(platform, "Mangum SI").executable].includes(row.executable) || row.architecture !== architecture || row.appVersion !== version ||
       row.appAsar?.path !== `${resources}/app.asar`) throw new Error("Unsupported POSIX portable runtime receipt.");
   if ((row.sourceCommit !== null && !/^[a-f0-9]{40}$/.test(row.sourceCommit)) ||
       (sourceCommit !== undefined && row.sourceCommit !== sourceCommit)) throw new Error("Portable runtime source commit differs from the verified package commit.");

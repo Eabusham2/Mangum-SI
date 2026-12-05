@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import react from "@vitejs/plugin-react";
 import { build } from "vite";
 import { _electron as electron, expect, test } from "@playwright/test";
-import { productUi, revealChatOptions, revealWorkspaceControls } from "./product-ui-contract";
+import { openLibraryInstance, productUi, revealChatOptions, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const inheritedEnvironment = Object.fromEntries(
@@ -37,10 +37,7 @@ test("offline preview keeps imagination recording in chat without claiming persi
     await page.reload();
     await page.waitForLoadState("domcontentloaded");
     await page.setViewportSize({ width: 390, height: 844 });
-    await page
-      .locator("article.brain-card")
-      .filter({ has: page.getByRole("heading", { name: "Aster", exact: true }) })
-      .click();
+    await openLibraryInstance(page, "Aster");
     const composer = page.getByLabel("Message Aster");
     const draft = "Keep this draft while inspecting chat recording controls";
     await composer.fill(draft);

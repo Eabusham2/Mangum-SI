@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { PRODUCT_DATA_DIRECTORY, PRODUCT_DATA_ENVIRONMENT_VARIABLE } from "../shared/productBrand";
+import { resolveProductDataOverride } from "./productDataPaths";
 import { isSideChatForkId } from "../shared/sideChat";
 import { safeNapEvaluationPath, savedNapEvaluationFiles } from "./napEvaluationArchive";
 import type { UnlearningSourceFenceStore } from "./unlearningSourceFenceStore";
@@ -3678,15 +3678,13 @@ async function inspectPackedTernaryDirectory(
 
 export function resolveBrainDataRoot(
   userDataPath: string,
-  override = process.env[PRODUCT_DATA_ENVIRONMENT_VARIABLE]
+  override = resolveProductDataOverride()
 ): string {
-  const windowsLocal =
-    process.platform === "win32" && process.env.LOCALAPPDATA
-      ? join(resolve(process.env.LOCALAPPDATA), PRODUCT_DATA_DIRECTORY)
-      : undefined;
+  // Startup already selected the product-private root, including legacy
+  // recovery on Windows. Do not reconstruct a different default here.
   const base = override?.trim()
     ? resolve(override.trim())
-    : (windowsLocal ?? resolve(userDataPath));
+    : resolve(userDataPath);
   return join(base, "brains");
 }
 

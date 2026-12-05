@@ -1,6 +1,6 @@
-# Develop Omni AGI Studio
+# Develop Mangum SI
 
-This guide covers running Studio from source, choosing checks, and building packages. For using an installed app, start with the [user guide](v2/USER_GUIDE.md).
+This guide covers running Mangum SI from source, choosing checks, and building packages. The shared engine, protocols, and companion apps retain Omni names. For using an installed app, start with the [project home](../README.md).
 
 ## Requirements
 
@@ -16,8 +16,8 @@ Use the repository-selected Node runtime for SQLite and Windows long-path suppor
 Clone the repository, open its directory, and use a Python virtual environment for the engine dependencies. The following commands use `python`; substitute `python3` where your system requires it.
 
 ```sh
-git clone https://github.com/Eabusham2/Omni-AGI.git
-cd Omni-AGI
+git clone https://github.com/Eabusham2/Mangum-SI.git
+cd Mangum-SI
 python -m venv .venv
 ```
 

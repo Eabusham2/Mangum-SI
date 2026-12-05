@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { _electron as electron, expect, test } from "@playwright/test";
-import { productUi, revealWorkspaceControls } from "./product-ui-contract";
+import { openLibraryInstance, productUi, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const viewports = [
@@ -62,8 +62,8 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
         await page.getByRole("button", { name: productUi.addAi, exact: true }).click();
         await expect(page.getByRole("heading", { name: productUi.setupHeading, exact: true })).toBeVisible();
         await expect(page.getByRole("button", { name: productUi.openLibrary, exact: true })).toBeVisible();
-        if (productUi.magnum) {
-          await expect(page.getByRole("textbox", { name: "What would you like to call it?", exact: true })).toHaveValue("Magnum");
+        if (productUi.mangum) {
+          await expect(page.getByRole("textbox", { name: "What would you like to call it?", exact: true })).toHaveValue("Mangum");
           await expect(page.getByRole("checkbox", { name: /System prompt/ })).toBeChecked();
           await expect(page.getByRole("button", { name: productUi.addAi, exact: true })).toBeVisible();
           await expect(page.getByText("No model will run in this preview.", { exact: true })).toBeVisible();
@@ -76,16 +76,13 @@ test("workspace remains reachable, overflow-safe, and keyboard-accessible at sup
             () => document.documentElement.scrollWidth - document.documentElement.clientWidth
           )
         ).toBe(0);
-        await page.getByRole("button", { name: productUi.setupBack, exact: true }).click();
+        const setup = productUi.mangum ? page.locator(".mangum-setup") : page;
+        await setup.getByRole("button", { name: productUi.setupBack, exact: true }).click();
       });
     }
 
     await resize(viewports[4]);
-    await page
-      .getByRole("tabpanel")
-      .locator("article.brain-card")
-      .filter({ has: page.getByRole("heading", { name: "Aster", exact: true }) })
-      .click();
+    await openLibraryInstance(page, "Aster");
     await expect(page.getByLabel("Message Aster")).toBeVisible();
     const workspaceNavigation = page.getByRole("navigation", { name: "Workspace", exact: true });
 

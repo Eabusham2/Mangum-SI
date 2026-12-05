@@ -5,7 +5,7 @@ export const LINUX_PORTABLE_EXE: "omni-agi-studio";
 export const MAC_PORTABLE_EXE: "Contents/MacOS/Omni AGI Studio";
 export const PORTABLE_RUNTIME_CONTROL: ".omni-portable-runtime";
 export interface PortableProductIdentity {
-  productName: "Omni AGI Studio" | "Magnum AI";
+  productName: "Omni AGI Studio" | "Mangum SI";
   packageName: string;
   appId: string;
   macApp: string;

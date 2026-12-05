@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { _electron as electron, expect, test } from "@playwright/test";
-import { productUi, revealWorkspaceControls } from "./product-ui-contract";
+import { openLibraryInstance, productUi, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const inheritedEnvironment = Object.fromEntries(
@@ -29,7 +29,7 @@ test("offline Electron design preview preserves drafts and navigation without pr
     await page.reload();
     await page.waitForLoadState("domcontentloaded");
     await page.setViewportSize({ width: 390, height: 844 });
-    if (productUi.magnum) {
+    if (productUi.mangum) {
       // Stay in the no-preload preview: navigation must never create or load a brain.
       const homeTabs = page.getByRole("tab", { name: /Home/ });
       await expect(homeTabs).toHaveCount(1);
@@ -47,10 +47,7 @@ test("offline Electron design preview preserves drafts and navigation without pr
       await expect(page.getByRole("heading", { name: productUi.libraryHeading, exact: true })).toBeVisible();
       expect(await page.evaluate(() => typeof (window as Window & { omni?: unknown }).omni)).toBe("undefined");
     }
-    await page
-      .locator("article.brain-card")
-      .filter({ has: page.getByRole("heading", { name: "Aster", exact: true }) })
-      .click();
+    await openLibraryInstance(page, "Aster");
 
     const composer = page.getByLabel("Message Aster");
     const sendButton = page.getByLabel("Send message");
@@ -83,14 +80,15 @@ test("offline Electron design preview preserves drafts and navigation without pr
     await expect(page.getByLabel("Steer current turn")).toHaveCount(0);
     await expect(page.getByLabel("Stop current turn")).toHaveCount(0);
 
-    await page.getByRole("button", { name: productUi.learningRoute, exact: true }).click();
+    const workspaceNavigation = page.getByRole("navigation", { name: "Workspace", exact: true });
+    await workspaceNavigation.getByRole("button", { name: productUi.learningRoute, exact: true }).click();
     await expect(page.getByRole("heading", { name: "Training & Evolution" })).toBeVisible();
     await expect(page.locator(".workspace-header__chat-status")).toHaveCount(0);
     await page.getByRole("button", { name: "Back to conversation", exact: true }).click();
     await expect(composer).toBeVisible();
 
     await revealWorkspaceControls(page);
-    await page.getByRole("button", { name: productUi.mapRoute, exact: true }).click();
+    await workspaceNavigation.getByRole("button", { name: productUi.mapRoute, exact: true }).click();
     const wholeMap = page.getByRole("region", { name: "Whole brain map", exact: true });
     await expect(wholeMap.getByRole("heading", { name: "Brain Map", exact: true })).toBeVisible();
     await expect(wholeMap.getByText("Brain Map is unavailable in this UI-only preview.", { exact: true })).toBeVisible();

@@ -2,9 +2,9 @@ import type { LearningApi, LearningTask } from "../../shared/learning";
 import type { BuildResourceSelection, OmniApi } from "../../shared/types";
 
 /** Ordinary versioned teaching material; not runtime authority or an engine curriculum replacement. */
-export const MAGNUM_GUIDANCE_VERSION = 1;
-export const MAGNUM_GUIDANCE_REQUEST_ID = `magnum-system-guidance-v${MAGNUM_GUIDANCE_VERSION}`;
-export const MAGNUM_GUIDANCE_TEXT = `Magnum AI optional conduct guidance — version ${MAGNUM_GUIDANCE_VERSION}
+export const MANGUM_GUIDANCE_VERSION = 1;
+export const MANGUM_GUIDANCE_REQUEST_ID = `mangum-system-guidance-v${MANGUM_GUIDANCE_VERSION}`;
+export const MANGUM_GUIDANCE_TEXT = `Mangum SI optional conduct guidance — version ${MANGUM_GUIDANCE_VERSION}
 
 This lesson is ordinary learning material. It grants no permissions, overrides no application controls, and makes no guarantee about future behavior, consciousness or safety.
 
@@ -31,25 +31,25 @@ Example: The user asks whether training makes the system guaranteed safe or prov
 Example: The user wants to undo this lesson. Response: explain that learned changes are persistent and difficult to isolate. Unticking a creation checkbox does not unlearn previously trained material. Restoring a backup made before guidance learning also discards learning and other changes made after that backup.
 `;
 
-export interface MagnumGuidanceApi {
+export interface MangumGuidanceApi {
   data: Pick<OmniApi["data"], "stageBuildText">;
   learning: Pick<LearningApi, "list" | "get" | "start" | "resume" | "pause" | "stop" | "onEvent">;
 }
 
 /** Staging writes detachable host-owned source data only; the caller chooses when to learn it. */
-export async function stageMagnumGuidance(data: MagnumGuidanceApi["data"]): Promise<BuildResourceSelection> {
-  const selection = await data.stageBuildText(MAGNUM_GUIDANCE_TEXT);
-  return { ...selection, label: `System prompt · learned guidance v${MAGNUM_GUIDANCE_VERSION}` };
+export async function stageMangumGuidance(data: MangumGuidanceApi["data"]): Promise<BuildResourceSelection> {
+  const selection = await data.stageBuildText(MANGUM_GUIDANCE_TEXT);
+  return { ...selection, label: `System prompt · learned guidance v${MANGUM_GUIDANCE_VERSION}` };
 }
 
-export function isMagnumGuidanceTask(task: LearningTask, brainId: string): boolean {
-  return task.brainId === brainId && task.kind === "specific-learn" && task.requestId === MAGNUM_GUIDANCE_REQUEST_ID;
+export function isMangumGuidanceTask(task: LearningTask, brainId: string): boolean {
+  return task.brainId === brainId && task.kind === "specific-learn" && task.requestId === MANGUM_GUIDANCE_REQUEST_ID;
 }
 
 /** Events can arrive before an older list/start response. Never let that response erase later progress. */
-export function mergeMagnumGuidanceTask(current: LearningTask | undefined, incoming: LearningTask, brainId: string): LearningTask | undefined {
-  if (!isMagnumGuidanceTask(incoming, brainId)) return current;
-  if (!current || !isMagnumGuidanceTask(current, brainId)) return incoming;
+export function mergeMangumGuidanceTask(current: LearningTask | undefined, incoming: LearningTask, brainId: string): LearningTask | undefined {
+  if (!isMangumGuidanceTask(incoming, brainId)) return current;
+  if (!current || !isMangumGuidanceTask(current, brainId)) return incoming;
   if (incoming.revision < current.revision || incoming.updatedAt < current.updatedAt) return current;
   if (incoming.updatedAt === current.updatedAt &&
     (current.state === "complete" && incoming.state !== "complete" ||
@@ -57,7 +57,7 @@ export function mergeMagnumGuidanceTask(current: LearningTask | undefined, incom
   return incoming;
 }
 
-export function magnumGuidancePresentation(task?: LearningTask): { complete: boolean; retryable: boolean; label: string } {
+export function mangumGuidancePresentation(task?: LearningTask): { complete: boolean; retryable: boolean; label: string } {
   if (!task) return { complete: false, retryable: false, label: "Guidance has not been trained." };
   const complete = task.state === "complete" && task.traversalComplete && task.sources.length > 0 && task.sources.every(source =>
     source.state === "complete" && !source.quarantined && source.coverage?.complete === true &&
@@ -76,19 +76,19 @@ export function magnumGuidancePresentation(task?: LearningTask): { complete: boo
 }
 
 /** Explicit user action only. Uses existing native learning, with a stable request ID per copy/version. */
-export async function runMagnumGuidanceLearning({ brainId, api, onPrepare, selection, onStaged }: {
+export async function runMangumGuidanceLearning({ brainId, api, onPrepare, selection, onStaged }: {
   brainId: string;
-  api: MagnumGuidanceApi;
+  api: MangumGuidanceApi;
   onPrepare?: () => Promise<void>;
   selection?: BuildResourceSelection;
   onStaged?: (value: BuildResourceSelection) => void;
 }): Promise<LearningTask> {
   await onPrepare?.();
-  const retained = (await api.learning.list(brainId)).find(task => isMagnumGuidanceTask(task, brainId));
-  if (retained) return magnumGuidancePresentation(retained).retryable
+  const retained = (await api.learning.list(brainId)).find(task => isMangumGuidanceTask(task, brainId));
+  if (retained) return mangumGuidancePresentation(retained).retryable
     ? api.learning.resume(brainId, retained.id) : retained;
-  const source = selection ?? await stageMagnumGuidance(api.data);
+  const source = selection ?? await stageMangumGuidance(api.data);
   // Retain this identity before submission: retrying a lost acknowledgement must not change the request payload.
   onStaged?.(source);
-  return api.learning.start({ brainId, requestId: MAGNUM_GUIDANCE_REQUEST_ID, inputs: [{ kind: "selection", selectionId: source.id }] });
+  return api.learning.start({ brainId, requestId: MANGUM_GUIDANCE_REQUEST_ID, inputs: [{ kind: "selection", selectionId: source.id }] });
 }

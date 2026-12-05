@@ -25,7 +25,7 @@ import {
   screen
 } from "electron";
 import { IPC } from "../shared/ipc";
-import { MAGNUM_EDITION, PRODUCT_APP_ID, PRODUCT_NAME, PRODUCT_SHORT_NAME } from "../shared/productBrand";
+import { MANGUM_EDITION, PRODUCT_APP_ID, PRODUCT_NAME, PRODUCT_SHORT_NAME } from "../shared/productBrand";
 import { resolveProductUserDataRoot } from "./productDataPaths";
 import { UnlearningSourceFenceStore } from "./unlearningSourceFenceStore";
 import { PersistentCacheAuthStore } from "./persistentCacheAuthStore";
@@ -357,7 +357,7 @@ let disposeNativeAgentsIpc: (() => void) | undefined;
 const nativeSpawnCleanup = new Set<import("./agentForkService").AgentForkLease>();
 const nativeRecoveredReplyAcks = new Set<string>();
 // Establish product-private paths before reading any installed or device data.
-// Inherited OMNI_AGI_DATA_DIR is intentionally not an override for Magnum.
+// Inherited OMNI_AGI_DATA_DIR is intentionally not an override for Mangum.
 app.setName(PRODUCT_NAME);
 const installedUserDataRoot = resolveProductUserDataRoot(app.getPath("appData"));
 mkdirSync(installedUserDataRoot, { recursive: true, mode: 0o700 });
@@ -374,7 +374,7 @@ if (portableBootstrap) {
   app.setPath("sessionData", portableBootstrap.userDataRoot);
 }
 const deviceDataRoot = portableBootstrap?.deviceDataRoot ?? installedUserDataRoot;
-const productIconPath = app.isPackaged ? join(process.resourcesPath, "magnum-icon.svg") : join(app.getAppPath(), "build", "magnum-icon.svg");
+const productIconPath = app.isPackaged ? join(process.resourcesPath, "mangum-icon.svg") : join(app.getAppPath(), "build", "mangum-icon.svg");
 const developmentRendererUrl = process.env.ELECTRON_RENDERER_URL;
 let mainWindow: BrowserWindow | undefined;
 let trustedStudioWebContentsId: number | undefined;

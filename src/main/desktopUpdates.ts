@@ -13,8 +13,8 @@ import { publishNewFile } from "./publishNewFile";
 /** Only known products can select a feed; no renderer-selected URLs or names. */
 export function desktopUpdateSource(productName?: string) {
   const product = portableProductIdentity(productName);
-  const repository = product.productName === "Magnum AI" ? PRODUCT_RELEASE_REPOSITORY : "Eabusham2/Omni-AGI";
-  return { ...product, repository, assetPrefix: product.productName === "Magnum AI" ? PRODUCT_PUBLISHED_ASSET_PREFIX : "Omni.AGI.Studio",
+  const repository = product.productName === "Mangum SI" ? PRODUCT_RELEASE_REPOSITORY : "Eabusham2/Omni-AGI";
+  return { ...product, repository, assetPrefix: product.productName === "Mangum SI" ? PRODUCT_PUBLISHED_ASSET_PREFIX : "Omni.AGI.Studio",
     api: `https://api.github.com/repos/${repository}`, release: `https://github.com/${repository}/releases` };
 }
 const cdnHosts = new Set(["release-assets.githubusercontent.com", "objects.githubusercontent.com", "github-releases.githubusercontent.com"]);

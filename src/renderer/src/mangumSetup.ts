@@ -2,14 +2,14 @@ import { createPresetConfig, type BrainConfig, type HardwareProfile, type Workin
   type WorkingMemoryResourcePlan } from "../../shared/types";
 
 /** The consumer setup uses the existing small Basic birth, not a new model format. */
-export function magnumSetupRequest(hardware: HardwareProfile, guidanceBytes = 0): WorkingMemoryPlanRequest {
+export function mangumSetupRequest(hardware: HardwareProfile, guidanceBytes = 0): WorkingMemoryPlanRequest {
   return { architectureChoice: "basic", hardwareTier: hardware.recommendedTier, personalized: false,
     mode: "auto", systemRamMode: "auto", storagePoolMode: "auto",
     acceleratorAvailable: hardware.gpu.available, trainingSourceBytes: guidanceBytes };
 }
 
-export function magnumSetupConfig(name: string, plan: WorkingMemoryResourcePlan): BrainConfig {
-  if (!name.trim()) throw new Error("Give your AI a name.");
+export function mangumSetupConfig(name: string, plan: WorkingMemoryResourcePlan): BrainConfig {
+  if (!name.trim()) throw new Error("Give your SI a name.");
   if (!plan.allowed) throw new Error(plan.blockers.join(" ") || "Your device needs more available memory or storage.");
   if (plan.nativeArchitecture?.formatVersion !== 6) throw new Error("The device plan changed. Check the device again.");
   return { ...createPresetConfig("whole-brain", name.trim()), name: name.trim(), architectureChoice: "basic",

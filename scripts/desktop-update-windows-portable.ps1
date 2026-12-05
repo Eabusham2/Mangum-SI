@@ -91,7 +91,7 @@ try {
   $plan = [IO.File]::ReadAllText($planPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
   if ($plan.version -ne 1 -or $plan.nonce -cne $nonce -or $plan.target -cnotmatch '^\d+\.\d+\.\d+$' -or $plan.parentPid -lt 1) { throw 'Invalid Windows update handoff.' }
   if ($null -eq $plan.productName -or $plan.productName -ceq 'Omni AGI Studio') { $productName = 'Omni AGI Studio' }
-  elseif ($plan.productName -ceq 'Magnum AI') { $productName = 'Magnum AI' }
+  elseif ($plan.productName -ceq 'Mangum SI') { $productName = 'Mangum SI' }
   else { throw 'Unsupported Windows update product identity.' }
   $exe = "$productName.exe"
   $files = @($exe) + $files

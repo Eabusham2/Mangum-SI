@@ -1,6 +1,6 @@
-# Omni AGI Studio documentation
+# Mangum SI documentation
 
-Start with the [v2 user guide](v2/USER_GUIDE.md) for a walkthrough from creating a brain to everyday use.
+Start with the [project home](../README.md) for Mangum's streamlined interface and the [3.0.2 release notes](releases/v3.0.2.md) for the new name, upgrades, and IDE connection. The detailed manuals describe the shared Omni engine and keep its terminology. The [v2 user guide](v2/USER_GUIDE.md) covers the advanced controls from creating a brain to everyday use.
 
 ## Getting started
 
@@ -55,4 +55,4 @@ Start with the [v2 user guide](v2/USER_GUIDE.md) for a walkthrough from creating
 - [Internal implementation contracts](DEVELOPMENT.md#implementation-contracts)
 - [Release procedure](RELEASE.md)
 
-[Project home](../README.md) · [Report an issue](https://github.com/Eabusham2/Omni-AGI/issues)
+[Project home](../README.md) · [Report an issue](https://github.com/Eabusham2/Mangum-SI/issues)

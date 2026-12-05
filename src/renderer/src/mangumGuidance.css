@@ -1,0 +1,10 @@
+.mangum-guidance-choice { display: grid; gap: 8px; min-width: 0; }
+.mangum-guidance-choice__detail { display: grid; gap: 6px; font-size: 12px; line-height: 1.5; opacity: .8; }
+.mangum-guidance-choice__detail p { margin: 0; }
+.mangum-guidance-choice details { font-size: 12px; }
+.mangum-guidance-choice summary { cursor: pointer; }
+.mangum-guidance-choice pre { max-height: 240px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.5; }
+.mangum-imported-guidance { display: grid; gap: 12px; min-width: 0; }
+.mangum-imported-guidance h2, .mangum-imported-guidance p { margin: 0; }
+.mangum-imported-guidance > small { overflow-wrap: anywhere; }
+.mangum-imported-guidance__actions { display: flex; flex-wrap: wrap; gap: 8px; }

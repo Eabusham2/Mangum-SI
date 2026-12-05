@@ -97,8 +97,8 @@ test("packaged desktop opens the library and Build screen without training", asy
     phase("build-navigation-start");
     await page.getByRole("button", { name: productUi.addAi, exact: true }).click();
     await expect(page.getByRole("heading", { name: productUi.setupHeading, exact: true })).toBeVisible();
-    if (productUi.magnum) {
-      await expect(page.getByRole("textbox", { name: "What would you like to call it?", exact: true })).toHaveValue("Magnum");
+    if (productUi.mangum) {
+      await expect(page.getByRole("textbox", { name: "What would you like to call it?", exact: true })).toHaveValue("Mangum");
       await expect(page.getByRole("checkbox", { name: /System prompt/ })).toBeChecked();
     }
     phase("build-navigation-complete");

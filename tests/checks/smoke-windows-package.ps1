@@ -30,7 +30,7 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $PackageMetadata = Get-Content -LiteralPath (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json
 $ProductName = [string]$PackageMetadata.build.productName
 if (-not (
-  ($PackageMetadata.name -ceq "magnum-ai" -and $ProductName -ceq "Magnum AI" -and $PackageMetadata.build.appId -ceq "ai.magnum.studio") -or
+  ($PackageMetadata.name -ceq "mangum-si" -and $ProductName -ceq "Mangum SI" -and $PackageMetadata.build.appId -ceq "si.mangum.studio") -or
   ($PackageMetadata.name -ceq "omni-agi-studio" -and $ProductName -ceq "Omni AGI Studio" -and $PackageMetadata.build.appId -ceq "ai.omniagi.studio")
 )) { throw "The package product identity is unsupported or inconsistent." }
 $DesktopExecutableName = "$ProductName.exe"

@@ -1,16 +1,18 @@
-# Magnum AI
+# Mangum SI
 
-Your own AI, with room to remember, learn, and grow with you.
+Your own SI, with room to remember, learn, and grow with you.
 
-Choose **Add AI**, give it a name, and let Magnum check your device. Memory, storage, and processing are configured automatically. New AIs start with the small built-in learning pack, without extra dataset downloads. They begin as new models, not pretrained experts; useful abilities depend on their learning and your hardware.
+Choose **Add SI**, give it a name, and let Mangum check your device. Memory, storage, and processing are configured automatically. New SIs start with the small built-in learning pack, without extra dataset downloads. They begin as new models, not pretrained experts; useful abilities depend on their learning and your hardware.
 
 Keep talking in one ongoing conversation. Open **About you** to share personal details or notes, and **Teach** to learn from files, folders, or websites. **Help** explains the essentials. Extra controls and connections are tucked under **More**.
 
-**System prompt** is optional and on by default. It teaches conduct guidance into the AI rather than adding a reversible chat instruction. **Turning it off cannot undo learned changes.** Restoring a backup made before teaching also discards subsequent learning. Guidance supports intended behavior; it cannot guarantee safety or establish or rule out consciousness. Device permissions remain separate.
+**System prompt** is optional and on by default. It teaches conduct guidance into the SI rather than adding a reversible chat instruction. **Turning it off cannot undo learned changes.** Restoring a backup made before teaching also discards subsequent learning. Guidance supports intended behavior; it cannot guarantee safety or establish or rule out consciousness. Device permissions remain separate.
 
-Export a complete current **.omni** file to move an AI between Magnum and Omni. Import can add a new AI or offer to replace an unloaded one after the new file validates. Removal requires confirmation; cancel to keep both. Imports also offer optional guidance training. Exports may contain private conversations and files.
+Export a complete current **.omni** file to move an SI between Mangum and Omni. Import can add a new SI or offer to replace an unloaded one after the new file validates. Removal requires confirmation; cancel to keep both. Imports also offer optional guidance training. Exports may contain private conversations and files.
 
-Magnum keeps its application data separate from Omni. Find available Magnum installers on the [Magnum releases page](https://github.com/Eabusham2/Magnum-AI/releases). Packaged copies check Magnum’s own release feed and do not install Omni updates. For development, see [running from source](docs/DEVELOPMENT.md). The detailed shared-engine manuals below use Omni terminology.
+Mangum keeps its application data separate from Omni. Find available Mangum installers on the [Mangum releases page](https://github.com/Eabusham2/Mangum-SI/releases). Packaged copies check Mangum’s own release feed and do not install Omni updates. For development, see [running from source](docs/DEVELOPMENT.md). The detailed shared-engine manuals below use Omni terminology.
+
+Version 3.0.2 uses the **Mangum SI** name and includes the native IDE session bridge for the **Omni & Mangum SI Code** extension. See [release notes and upgrade guidance](docs/releases/v3.0.2.md).
 
 [Documentation](docs/README.md) · [License](LICENSE.md) · [Contact](mailto:eabusham2@gmail.com)
 
@@ -30,7 +32,7 @@ Magnum keeps its application data separate from Omni. Find available Magnum inst
 
 ## Install
 
-Choose the package for your operating system and processor from the [release downloads](https://github.com/Eabusham2/Omni-AGI/releases). This guide describes the source version. For the manual that matches an installer, open the repository at the tag shown on its release page.
+Choose the package for your operating system and processor from the [release downloads](https://github.com/Eabusham2/Mangum-SI/releases). This guide describes the source version. For the manual that matches an installer, open the repository at the tag shown on its release page.
 
 | Platform | Package options |
 | --- | --- |
@@ -119,7 +121,7 @@ See [connections and tools](docs/v2/INTEGRATIONS.md), [backups and exports](docs
 
 ## Help and contact
 
-For a problem, include your operating system, app version, what you were doing, and the visible error in a [GitHub issue](https://github.com/Eabusham2/Omni-AGI/issues). Keep API keys, pairing codes, private conversations, and brain archives out of public reports.
+For a problem, include your operating system, app version, what you were doing, and the visible error in a [GitHub issue](https://github.com/Eabusham2/Mangum-SI/issues). Keep API keys, pairing codes, private conversations, and brain archives out of public reports.
 
 Developed by **Eabusham2 (Eyad Abushama)**. [GitHub](https://github.com/Eabusham2) · [eabusham2@gmail.com](mailto:eabusham2@gmail.com)
 

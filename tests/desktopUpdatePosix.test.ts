@@ -52,8 +52,8 @@ function runtimeReceipt(platform: "darwin" | "linux", overrides: Record<string, 
     appAsar: { path: mac ? "Contents/Resources/app.asar" : "resources/app.asar", bytes: 100, sha256: "b".repeat(64) }, ...overrides });
 }
 
-async function imageFixture(onRemovable = false, productName?: "Magnum AI") {
-  const linuxExe = productName ? "magnum-ai" : "omni-agi-studio", prefix = productName ? "Magnum.AI" : "Omni.AGI.Studio";
+async function imageFixture(onRemovable = false, productName?: "Mangum SI") {
+  const linuxExe = productName ? "mangum-si" : "omni-agi-studio", prefix = productName ? "Mangum.SI" : "Omni.AGI.Studio";
   const home = await rootFixture(), appDir = join(home, ".mount_Omni_test"), executable = join(appDir, linuxExe);
   const volumeRoot = onRemovable ? await rootFixture() : home;
   await mkdir(appDir);
@@ -71,22 +71,22 @@ async function stagedAt(parent: string) {
   return join(parent, children[0]!);
 }
 
-async function linuxApplication(directory: string, version: string, description: string, productName?: "Magnum AI") {
+async function linuxApplication(directory: string, version: string, description: string, productName?: "Mangum SI") {
   await mkdir(join(directory, "resources"), { recursive: true });
   const source = await rootFixture();
-  const linuxExe = productName ? "magnum-ai" : "omni-agi-studio";
+  const linuxExe = productName ? "mangum-si" : "omni-agi-studio";
   await writeFile(join(source, "package.json"), JSON.stringify({ name: linuxExe, version,
-    ...(productName ? { build: { productName: "Magnum AI", appId: "ai.magnum.studio" } } : {}) }));
+    ...(productName ? { build: { productName: "Mangum SI", appId: "si.mangum.studio" } } : {}) }));
   const asar = createRequire(import.meta.url)("@electron/asar") as { createPackage(source: string, archive: string): Promise<void> };
   await asar.createPackage(source, join(directory, "resources", "app.asar"));
-  if (productName) await writeFile(join(directory, "resources/magnum-icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  if (productName) await writeFile(join(directory, "resources/mangum-icon.svg"), '<svg xmlns="http://www.w3.org/2000/svg"/>');
   await writeFile(join(directory, linuxExe), elf("arm64", description), { mode: 0o755 });
 }
 
-async function linuxFixture(nextVersion = "2.1.0", extra?: (candidate: string) => Promise<void>, productName?: "Magnum AI") {
+async function linuxFixture(nextVersion = "2.1.0", extra?: (candidate: string) => Promise<void>, productName?: "Mangum SI") {
   const home = await rootFixture(), incoming = await rootFixture();
   const product = productName ?? "Omni AGI Studio", name = `${product}-2.1.0-Linux-arm64`, candidate = join(incoming, name);
-  const target = join(home, `${product}-2.0.0-Linux-arm64`), executable = join(target, productName ? "magnum-ai" : "omni-agi-studio");
+  const target = join(home, `${product}-2.0.0-Linux-arm64`), executable = join(target, productName ? "mangum-si" : "omni-agi-studio");
   await linuxApplication(target, "2.0.0", "old runtime", productName);
   await linuxApplication(candidate, nextVersion, "new runtime", productName);
   await extra?.(candidate);
@@ -98,9 +98,9 @@ async function linuxFixture(nextVersion = "2.1.0", extra?: (candidate: string) =
   return { home, target, executable, host, input };
 }
 
-async function portableRuntimeFixture(productName?: "Magnum AI") {
+async function portableRuntimeFixture(productName?: "Mangum SI") {
   const home = await rootFixture(), root = join(home, "portable"), control = join(root, ".omni-portable-runtime");
-  const linuxExe = productName ? "magnum-ai" : "omni-agi-studio";
+  const linuxExe = productName ? "mangum-si" : "omni-agi-studio";
   const workspaceId = "00000000-1111-2222-3333-444444444444", slot = "slot-99999999-1111-2222-3333-444444444444";
   const candidate = join(control, slot);
   await linuxApplication(root, "2.0.0", "old runtime", productName);
@@ -111,7 +111,7 @@ async function portableRuntimeFixture(productName?: "Magnum AI") {
     const receiptPath = "resources/tools/portable-runtime.json";
     await mkdir(join(directory, "resources/tools"));
     await writeFile(join(directory, receiptPath), release);
-    const files = await Promise.all([linuxExe, "resources/app.asar", receiptPath, ...(productName ? ["resources/magnum-icon.svg"] : [])].map(async path => {
+    const files = await Promise.all([linuxExe, "resources/app.asar", receiptPath, ...(productName ? ["resources/mangum-icon.svg"] : [])].map(async path => {
       const file = join(directory, path), bytes = await readFile(file);
       return { path, bytes: bytes.length, sha256: digest(bytes), mode: (await lstat(file)).mode & 0o777 };
     }));
@@ -141,8 +141,8 @@ async function portableRuntimeFixture(productName?: "Magnum AI") {
 }
 
 async function macFixture({ candidateTeam = "VENDORTEAM", eligible = true, nextVersion = "2.1.0", nativeExtractor = false, productName }: {
-  candidateTeam?: string; eligible?: boolean; nextVersion?: string; nativeExtractor?: boolean; productName?: "Magnum AI" } = {}) {
-  const product = productName ?? "Omni AGI Studio", appId = productName ? "ai.magnum.studio" : "ai.omniagi.studio";
+  candidateTeam?: string; eligible?: boolean; nextVersion?: string; nativeExtractor?: boolean; productName?: "Mangum SI" } = {}) {
+  const product = productName ?? "Omni AGI Studio", appId = productName ? "si.mangum.studio" : "ai.omniagi.studio";
   const home = await rootFixture(), archive = join(home, "download.zip"), candidate = join(await rootFixture(), `${product}.app`);
   const target = join(home, `${product}.app`), relativeExe = join("Contents", "MacOS", product);
   for (const [folder, version, data] of [[target, "2.0.0", "installed bundle"], [candidate, nextVersion, "staged bundle"]] as const) {
@@ -181,65 +181,65 @@ async function macFixture({ candidateTeam = "VENDORTEAM", eligible = true, nextV
 }
 
 describe.skipIf(process.platform === "win32")("POSIX desktop update", () => {
-  it("stages and swaps a Magnum Linux release without accepting an Omni package", async () => {
-    const f = await linuxFixture("2.1.0", undefined, "Magnum AI");
+  it("stages and swaps a Mangum Linux release without accepting an Omni package", async () => {
+    const f = await linuxFixture("2.1.0", undefined, "Mangum SI");
     await helper().preparePosixUpdate(f.input, f.host);
     const stage = await stagedAt(f.home);
-    expect(JSON.parse(await readFile(join(stage, "plan.json"), "utf8"))).toMatchObject({ productName: "Magnum AI" });
+    expect(JSON.parse(await readFile(join(stage, "plan.json"), "utf8"))).toMatchObject({ productName: "Mangum SI" });
     await helper().runPosixUpdate(stage, { ...f.host, waitForExit: async () => {}, relaunch: async directory => {
-      expect(await readFile(join(directory, "magnum-ai"))).toEqual(elf("arm64", "new runtime"));
+      expect(await readFile(join(directory, "mangum-si"))).toEqual(elf("arm64", "new runtime"));
     } });
     expect(await readFile(f.executable)).toEqual(elf("arm64", "new runtime"));
     const foreign = await linuxFixture();
     await expect(helper().preparePosixUpdate({ ...f.input, archive: foreign.input.archive }, f.host)).rejects.toThrow(/expected|identity|archive|release/i);
   });
 
-  it("stages a Magnum portable runtime and inspects only its product-specific recovery receipt", async () => {
+  it("stages a Mangum portable runtime and inspects only its product-specific recovery receipt", async () => {
     const f = await linuxFixture("2.1.0", async candidate => {
       await mkdir(join(candidate, "resources/tools"));
-      await writeFile(join(candidate, "resources/tools/portable-runtime.json"), runtimeReceipt("linux", { executable: "magnum-ai" }));
-    }, "Magnum AI");
+      await writeFile(join(candidate, "resources/tools/portable-runtime.json"), runtimeReceipt("linux", { executable: "mangum-si" }));
+    }, "Mangum SI");
     const archiveIdentityValue = await archiveIdentity(f.input.archive);
     await expect(helper().inspectPortableRuntimeRecovery({ ...f.input, archiveIdentity: archiveIdentityValue, sourceCommit: "a".repeat(40) }, f.host)).resolves.toBe(true);
     const staged = await helper().stagePortableWorkspaceRuntime({ ...f.input, archiveIdentity: archiveIdentityValue }, f.host);
-    expect(await readFile(join(staged.directory, "magnum-ai"))).toEqual(elf("arm64", "new runtime"));
+    expect(await readFile(join(staged.directory, "mangum-si"))).toEqual(elf("arm64", "new runtime"));
     await staged.discard();
     const wrong = await linuxFixture("2.1.0", async candidate => {
       await mkdir(join(candidate, "resources/tools"));
       await writeFile(join(candidate, "resources/tools/portable-runtime.json"), runtimeReceipt("linux"));
-    }, "Magnum AI");
+    }, "Mangum SI");
     await expect(helper().inspectPortableRuntimeRecovery({ ...wrong.input, archiveIdentity: await archiveIdentity(wrong.input.archive), sourceCommit: "a".repeat(40) }, wrong.host)).resolves.toBe(false);
   });
 
-  it("carries Magnum identity through a sealed launcher exchange without changing saved files", async () => {
-    const f = await portableRuntimeFixture("Magnum AI");
+  it("carries Mangum identity through a sealed launcher exchange without changing saved files", async () => {
+    const f = await portableRuntimeFixture("Mangum SI");
     await helper().runPortableRuntimeExchange(f.stage, { platform: "linux", waitForExit: async () => {}, relaunch: async directory => {
       expect(directory).toBe(f.boot.root);
-      expect(await readFile(f.executable, "utf8")).toContain("/magnum-ai");
+      expect(await readFile(f.executable, "utf8")).toContain("/mangum-si");
     } });
     expect(await readFile(join(f.root, "data/brains/persisted.fixture"), "utf8")).toBe("latest saved state");
-    expect(readPortableBootstrap({ productName: "Magnum AI", platform: "linux", packaged: true,
-      executablePath: join(f.candidate, "magnum-ai"), installedUserDataRoot: f.home })).toMatchObject({ runtimeSlot: f.slot });
+    expect(readPortableBootstrap({ productName: "Mangum SI", platform: "linux", packaged: true,
+      executablePath: join(f.candidate, "mangum-si"), installedUserDataRoot: f.home })).toMatchObject({ runtimeSlot: f.slot });
   });
 
-  it("validates the Magnum macOS bundle identity and preserves native signer checks", async () => {
-    const f = await macFixture({ productName: "Magnum AI" });
+  it("validates the Mangum macOS bundle identity and preserves native signer checks", async () => {
+    const f = await macFixture({ productName: "Mangum SI" });
     await helper().preparePosixUpdate(f.input, f.host);
     await helper().runPosixUpdate(await stagedAt(f.home), { ...f.host, waitForExit: async () => {}, relaunch: async directory => {
-      expect(await readFile(join(directory, "Contents/MacOS/Magnum AI"), "utf8")).toBe("staged bundle");
+      expect(await readFile(join(directory, "Contents/MacOS/Mangum SI"), "utf8")).toBe("staged bundle");
     } });
-    const badSigner = await macFixture({ productName: "Magnum AI", candidateTeam: "WRONGTEAM1" });
+    const badSigner = await macFixture({ productName: "Mangum SI", candidateTeam: "WRONGTEAM1" });
     await expect(helper().preparePosixUpdate(badSigner.input, badSigner.host)).rejects.toThrow(/team|publisher/i);
     const wrongApp = await macFixture();
-    await expect(helper().preparePosixUpdate({ ...wrongApp.input, productName: "Magnum AI" }, wrongApp.host)).rejects.toThrow(/installed|bundle|identified/i);
+    await expect(helper().preparePosixUpdate({ ...wrongApp.input, productName: "Mangum SI" }, wrongApp.host)).rejects.toThrow(/installed|bundle|identified/i);
   });
 
-  it("recognizes only a Magnum AppImage launch path for a Magnum update", async () => {
-    const f = await imageFixture(false, "Magnum AI");
+  it("recognizes only a Mangum AppImage launch path for a Mangum update", async () => {
+    const f = await imageFixture(false, "Mangum SI");
     const prepared = await helper().preparePosixUpdate(f.input, f.host);
     await prepared.discard();
     const foreign = await imageFixture();
-    await expect(helper().preparePosixUpdate({ ...foreign.input, productName: "Magnum AI" }, foreign.host)).rejects.toThrow(/running|release/i);
+    await expect(helper().preparePosixUpdate({ ...foreign.input, productName: "Mangum SI" }, foreign.host)).rejects.toThrow(/running|release/i);
   });
 
   it.each([
@@ -265,7 +265,7 @@ describe.skipIf(process.platform === "win32")("POSIX desktop update", () => {
       .rejects.toThrow(/verified download/i);
   });
 
-  it.runIf(process.platform === "darwin").each([[false, undefined], [true, undefined], [false, "Magnum AI"], [true, "Magnum AI"]] as const)("reads only the exact regular recovery receipt from a macOS ZIP (linked: %s, product: %s)", async (linked, productName) => {
+  it.runIf(process.platform === "darwin").each([[false, undefined], [true, undefined], [false, "Mangum SI"], [true, "Mangum SI"]] as const)("reads only the exact regular recovery receipt from a macOS ZIP (linked: %s, product: %s)", async (linked, productName) => {
     const product = productName ?? "Omni AGI Studio";
     const home = await rootFixture(), app = join(home, `${product}.app`), resources = join(app, "Contents", "Resources");
     const archive = join(home, "download.zip"), location = join(resources, "portable-runtime.json");

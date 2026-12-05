@@ -44,7 +44,7 @@ async function fixture(options: { approve?: boolean; replayLimit?: number } = {}
     createdAt: "2026-12-05T12:00:00.000Z", ...event
   } as ChatStreamEvent);
   const bridge = new IdeSessionBridge({
-    product: "Magnum AI", version: "3.0.1", root, actions,
+    product: "Mangum SI", version: "3.0.1", root, actions,
     readyBrain: async id => { if (id !== brain.id) throw new Error("Wrong brain"); return brain; },
     dispatch: async request => { dispatched.push(request); emit({ type: "chat-state", state: "started", turnId: request.turnId }); await generation; },
     pause: async (_brain, turnId) => { pauses.push(turnId); return true; },
@@ -89,7 +89,7 @@ describe("paired IDE session bridge", () => {
     expect((await fetch(`${f.base}/v1/ide/capabilities`)).status).toBe(401);
     expect((await f.request("/v1/ide/capabilities")).status).toBe(200);
     expect(await (await f.request("/v1/ide/capabilities")).json()).toMatchObject({ protocolVersion: 1,
-      product: "Magnum AI", capabilities: { chat: true, events: true, workspace: true } });
+      product: "Mangum SI", capabilities: { chat: true, events: true, workspace: true } });
     expect((await fetch(`${f.base}/v1/ide/capabilities`, { headers: { ...f.headers, origin: f.base } })).status).toBe(403);
     expect((await fetch(`${f.base}/companion/api/v1/ide/capabilities`, { headers: { ...f.headers,
       origin: f.base, "sec-fetch-site": "same-origin" } })).status).not.toBe(200);

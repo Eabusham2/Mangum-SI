@@ -30,10 +30,10 @@ function fail(message) { throw new Error(message); }
 // Keep the same two exact recognized identities as portableProductIdentity;
 // never accept arbitrary executable, bundle or application identifier inputs.
 function updateProduct(productName = "Omni AGI Studio") {
-  if (productName !== "Omni AGI Studio" && productName !== "Magnum AI") fail("Unsupported desktop update product identity.");
-  return { productName, linuxExe: productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio",
-    appId: productName === "Magnum AI" ? "ai.magnum.studio" : "ai.omniagi.studio",
-    releasePattern: productName === "Magnum AI" ? "Magnum[ .]AI" : "Omni[ .]AGI[ .]Studio" };
+  if (productName !== "Omni AGI Studio" && productName !== "Mangum SI") fail("Unsupported desktop update product identity.");
+  return { productName, linuxExe: productName === "Mangum SI" ? "mangum-si" : "omni-agi-studio",
+    appId: productName === "Mangum SI" ? "si.mangum.studio" : "ai.omniagi.studio",
+    releasePattern: productName === "Mangum SI" ? "Mangum[ .]SI" : "Omni[ .]AGI[ .]Studio" };
 }
 const uid = () => process.getuid?.();
 const lstat = path => fs.lstat(path, { bigint: true });
@@ -245,7 +245,7 @@ async function checkLinuxProduct(target, arch, version, forPortableCopy = false,
   const product = updateProduct(productName), resources = join(target, "resources"), executable = join(target, product.linuxExe);
   await checkPath(resources, "dir", { owned: true });
   if ((await fs.readdir(target)).some(name => name !== product.linuxExe && !LINUX_TOP.has(name) && !(forPortableCopy && name === "version")) ||
-      (await fs.readdir(resources)).some(name => !LINUX_RESOURCES.has(name) && !(product.productName === "Magnum AI" && name === "magnum-icon.svg") &&
+      (await fs.readdir(resources)).some(name => !LINUX_RESOURCES.has(name) && !(product.productName === "Mangum SI" && name === "mangum-icon.svg") &&
         !(forPortableCopy && ["apparmor-profile", "package-type"].includes(name)))) {
     fail("The Linux application folder contains unexpected files; only a dedicated release folder can be used.");
   }

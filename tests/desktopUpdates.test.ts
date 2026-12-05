@@ -25,16 +25,16 @@ afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, {
 async function fixture(options: { payload?: string; manifestHash?: string; redirect?: string; tag?: string;
   prerelease?: boolean; managed?: boolean; tagCommit?: string; annotated?: boolean; mode?: DesktopUpdateMode;
   portablePackage?: boolean; macSigning?: string; inPlaceSupported?: boolean; targetRecovery?: boolean; disabledReason?: string;
-  productName?: "Magnum AI"; feedProduct?: string; feedRepository?: string; assetPrefix?: string } = {}) {
+  productName?: "Mangum SI"; feedProduct?: string; feedRepository?: string; assetPrefix?: string } = {}) {
   const root = await mkdtemp(join(tmpdir(), "omni-update-test-")); roots.push(root);
   const mode = options.mode ?? (options.managed ? "linux-managed" : "windows-portable");
-  const prefix = options.assetPrefix ?? (options.productName ? "Magnum.AI" : "Omni.AGI.Studio");
+  const prefix = options.assetPrefix ?? (options.productName ? "Mangum.SI" : "Omni.AGI.Studio");
   const suffix = { "windows-installed": "Windows-arm64.zip", "windows-portable": "Windows-arm64.zip",
     mac: "macOS-arm64.zip", "mac-manual": "macOS-arm64.dmg", "mac-portable-workspace": "macOS-arm64.zip",
     "linux-appimage": "Linux-arm64.AppImage", "linux-managed": "Linux-arm64.deb", "linux-portable": "Linux-arm64.tar.gz",
     "linux-portable-workspace": "Linux-arm64.tar.gz" }[mode];
   const name = `${prefix}-2.1.0-${suffix}`;
-  const downloadRoot = options.feedRepository ?? (options.productName ? "https://github.com/Eabusham2/Magnum-AI/releases/download/v2.1.0/" : repository);
+  const downloadRoot = options.feedRepository ?? (options.productName ? "https://github.com/Eabusham2/Mangum-SI/releases/download/v2.1.0/" : repository);
   const manifest = JSON.stringify({ schemaVersion: 1, product: options.feedProduct ?? options.productName ?? "Omni AGI Studio", version: "2.1.0", tag: "v2.1.0",
     sourceCommit: "a".repeat(40), artifactCount: 1,
     ...(options.macSigning ? { platformStatus: { macOS: { arm64: { signing: options.macSigning } } } } : {}),
@@ -86,32 +86,32 @@ async function fixture(options: { payload?: string; manifestHash?: string; redir
 
 describe("desktop stable release updates", () => {
   it.each([
-    ["windows-installed", "Magnum.AI-2.1.0-Windows-arm64.zip"],
-    ["windows-portable", "Magnum.AI-2.1.0-Windows-arm64.zip"],
-    ["mac", "Magnum.AI-2.1.0-macOS-arm64.zip"],
-    ["mac-manual", "Magnum.AI-2.1.0-macOS-arm64.dmg"],
-    ["linux-appimage", "Magnum.AI-2.1.0-Linux-arm64.AppImage"],
-    ["linux-managed", "Magnum.AI-2.1.0-Linux-arm64.deb"],
-    ["linux-portable", "Magnum.AI-2.1.0-Linux-arm64.tar.gz"],
-    ["mac-portable-workspace", "Magnum.AI-2.1.0-macOS-arm64.zip"],
-    ["linux-portable-workspace", "Magnum.AI-2.1.0-Linux-arm64.tar.gz"]
+    ["windows-installed", "Mangum.SI-2.1.0-Windows-arm64.zip"],
+    ["windows-portable", "Mangum.SI-2.1.0-Windows-arm64.zip"],
+    ["mac", "Mangum.SI-2.1.0-macOS-arm64.zip"],
+    ["mac-manual", "Mangum.SI-2.1.0-macOS-arm64.dmg"],
+    ["linux-appimage", "Mangum.SI-2.1.0-Linux-arm64.AppImage"],
+    ["linux-managed", "Mangum.SI-2.1.0-Linux-arm64.deb"],
+    ["linux-portable", "Mangum.SI-2.1.0-Linux-arm64.tar.gz"],
+    ["mac-portable-workspace", "Mangum.SI-2.1.0-macOS-arm64.zip"],
+    ["linux-portable-workspace", "Mangum.SI-2.1.0-Linux-arm64.tar.gz"]
   ] as const)("selects only the sister repository's exact %s asset", async (mode, name) => {
-    const f = await fixture({ productName: "Magnum AI", mode, portablePackage: true, macSigning: "signed-and-notarized" });
-    expect(desktopUpdateAssetName(mode, "arm64", "2.1.0", "Magnum AI")).toBe(name);
-    expect(await f.service.check()).toMatchObject({ phase: "available", releaseUrl: "https://github.com/Eabusham2/Magnum-AI/releases/tag/v2.1.0" });
+    const f = await fixture({ productName: "Mangum SI", mode, portablePackage: true, macSigning: "signed-and-notarized" });
+    expect(desktopUpdateAssetName(mode, "arm64", "2.1.0", "Mangum SI")).toBe(name);
+    expect(await f.service.check()).toMatchObject({ phase: "available", releaseUrl: "https://github.com/Eabusham2/Mangum-SI/releases/tag/v2.1.0" });
     expect(await f.service.download()).toMatchObject({ phase: "ready" });
     expect(f.fetchUpdate.mock.calls.map(([url]) => String(url))).toEqual([
-      "https://api.github.com/repos/Eabusham2/Magnum-AI/releases/latest",
-      "https://github.com/Eabusham2/Magnum-AI/releases/download/v2.1.0/RELEASE-MANIFEST.json",
-      "https://api.github.com/repos/Eabusham2/Magnum-AI/git/ref/tags/v2.1.0",
-      `https://github.com/Eabusham2/Magnum-AI/releases/download/v2.1.0/${name}`
+      "https://api.github.com/repos/Eabusham2/Mangum-SI/releases/latest",
+      "https://github.com/Eabusham2/Mangum-SI/releases/download/v2.1.0/RELEASE-MANIFEST.json",
+      "https://api.github.com/repos/Eabusham2/Mangum-SI/git/ref/tags/v2.1.0",
+      `https://github.com/Eabusham2/Mangum-SI/releases/download/v2.1.0/${name}`
     ]);
     if (mode.endsWith("-workspace")) {
       expect(await f.service.savePackage()).toMatchObject({ phase: "ready", message: expect.stringMatching(/saved/i) });
       expect(await readdir(f.output)).toEqual([name]);
     } else {
-      expect(await f.service.install()).toMatchObject({ phase: "installing", message: expect.stringContaining("Magnum AI") });
-      expect(f.prepare.mock.calls[0]?.[0]).toMatchObject({ productName: "Magnum AI", name });
+      expect(await f.service.install()).toMatchObject({ phase: "installing", message: expect.stringContaining("Mangum SI") });
+      expect(f.prepare.mock.calls[0]?.[0]).toMatchObject({ productName: "Mangum SI", name });
     }
     f.service.close();
   });
@@ -119,23 +119,23 @@ describe("desktop stable release updates", () => {
   it.each([
     { feedProduct: "Omni AGI Studio" },
     { assetPrefix: "Omni.AGI.Studio" },
-    { assetPrefix: "Magnum-AI" },
+    { assetPrefix: "Mangum-SI" },
     { feedRepository: repository }
-  ])("rejects a foreign identity or noncanonical public Magnum asset (%j)", async mismatch => {
-    const f = await fixture({ productName: "Magnum AI", ...mismatch });
+  ])("rejects a foreign identity or noncanonical public Mangum asset (%j)", async mismatch => {
+    const f = await fixture({ productName: "Mangum SI", ...mismatch });
     expect(await f.service.check()).toMatchObject({ phase: "error" });
     expect(f.prepare).not.toHaveBeenCalled();
     expect(f.requestQuit).not.toHaveBeenCalled();
     f.service.close();
   });
 
-  it("keeps Magnum source-commit and download-digest validation mandatory", async () => {
+  it("keeps Mangum source-commit and download-digest validation mandatory", async () => {
     for (const invalid of [{ tagCommit: "c".repeat(40) }, { manifestHash: "b".repeat(64) }]) {
-      const f = await fixture({ productName: "Magnum AI", ...invalid });
+      const f = await fixture({ productName: "Mangum SI", ...invalid });
       expect(await f.service.check()).toMatchObject({ phase: "error" });
       f.service.close();
     }
-    const f = await fixture({ productName: "Magnum AI", payload: archive.replace("verified", "modified") });
+    const f = await fixture({ productName: "Mangum SI", payload: archive.replace("verified", "modified") });
     expect(await f.service.check()).toMatchObject({ phase: "available" });
     expect(await f.service.download()).toMatchObject({ phase: "error" });
     expect(f.prepare).not.toHaveBeenCalled();
@@ -143,15 +143,15 @@ describe("desktop stable release updates", () => {
   });
 
   it("uses the target's real x64 architecture labels and rejects unrecognized update identities", () => {
-    expect(desktopUpdateAssetName("linux-appimage", "x64", "3.0.1", "Magnum AI")).toBe("Magnum.AI-3.0.1-Linux-x86_64.AppImage");
-    expect(desktopUpdateAssetName("linux-managed", "x64", "3.0.1", "Magnum AI")).toBe("Magnum.AI-3.0.1-Linux-amd64.deb");
-    expect(desktopUpdateAssetName("linux-portable", "x64", "3.0.1", "Magnum AI")).toBe("Magnum.AI-3.0.1-Linux-x64.tar.gz");
-    expect(() => desktopUpdateAssetName("windows-portable", "x64", "3.0.1", "Magnum.AI")).toThrow(/product identity/i);
+    expect(desktopUpdateAssetName("linux-appimage", "x64", "3.0.1", "Mangum SI")).toBe("Mangum.SI-3.0.1-Linux-x86_64.AppImage");
+    expect(desktopUpdateAssetName("linux-managed", "x64", "3.0.1", "Mangum SI")).toBe("Mangum.SI-3.0.1-Linux-amd64.deb");
+    expect(desktopUpdateAssetName("linux-portable", "x64", "3.0.1", "Mangum SI")).toBe("Mangum.SI-3.0.1-Linux-x64.tar.gz");
+    expect(() => desktopUpdateAssetName("windows-portable", "x64", "3.0.1", "Mangum.SI")).toThrow(/product identity/i);
   });
 
-  it("prunes only expired Magnum downloads in the Magnum cache", async () => {
-    const f = await fixture({ productName: "Magnum AI" }), cache = join(f.root, "cache");
-    for (const [folder, file] of [["download-a1b2c3", "Magnum.AI-2.1.0-Windows-arm64.zip"], ["download-d4e5f6", archiveName]]) {
+  it("prunes only expired Mangum downloads in the Mangum cache", async () => {
+    const f = await fixture({ productName: "Mangum SI" }), cache = join(f.root, "cache");
+    for (const [folder, file] of [["download-a1b2c3", "Mangum.SI-2.1.0-Windows-arm64.zip"], ["download-d4e5f6", archiveName]]) {
       const path = join(cache, folder!);
       await mkdir(path, { recursive: true });
       await writeFile(join(path, file!), archive);
@@ -163,21 +163,21 @@ describe("desktop stable release updates", () => {
     expect(await readFile(join(cache, "download-d4e5f6", archiveName), "utf8")).toBe(archive);
   });
 
-  it("detects Magnum installed paths without accepting an Omni uninstaller", async () => {
+  it("detects Mangum installed paths without accepting an Omni uninstaller", async () => {
     const { root } = await fixture();
-    const input = { platform: "win32", packaged: true, executable: join(root, "Magnum AI.exe"), portableWorkspace: false, productName: "Magnum AI" };
+    const input = { platform: "win32", packaged: true, executable: join(root, "Mangum SI.exe"), portableWorkspace: false, productName: "Mangum SI" };
     await writeFile(join(root, "Uninstall Omni AGI Studio.exe"), "inert");
     expect(desktopUpdateMode(input)).toBe("windows-portable");
-    await writeFile(join(root, "Uninstall Magnum AI.exe"), "inert");
+    await writeFile(join(root, "Uninstall Mangum SI.exe"), "inert");
     expect(desktopUpdateMode(input)).toBe("windows-installed");
     if (process.platform !== "win32") {
-      expect(desktopUpdateMode({ ...input, platform: "linux", executable: "/opt/Magnum AI/magnum-ai" })).toBe("linux-managed");
+      expect(desktopUpdateMode({ ...input, platform: "linux", executable: "/opt/Mangum SI/mangum-si" })).toBe("linux-managed");
       expect(desktopUpdateMode({ ...input, platform: "linux", executable: "/opt/Omni AGI Studio/omni-agi-studio" })).toBeUndefined();
     }
   });
 
   it("cannot check or install upstream updates when the product has no release source", async () => {
-    const disabledReason = "Magnum updates require a configured Magnum release source. Install a verified Magnum package manually.";
+    const disabledReason = "Mangum updates require a configured Mangum release source. Install a verified Mangum package manually.";
     const f = await fixture({ disabledReason });
     await writeFile(f.storePath, JSON.stringify({ automatic: true }));
     await f.service.start();

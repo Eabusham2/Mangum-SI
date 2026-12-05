@@ -91,7 +91,7 @@ async function fixture(productName = "Omni AGI Studio") {
 
 async function posixRuntime(root: string, platform: "linux" | "darwin", build: { version: string; sourceCommit: string | null } = { version: "1.1.1", sourceCommit: null }, productName = "Omni AGI Studio") {
   const mac = platform === "darwin", directory = mac ? join(root, "Selected.app") : join(root, "extracted");
-  const executable = mac ? `Contents/MacOS/${productName}` : productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio";
+  const executable = mac ? `Contents/MacOS/${productName}` : productName === "Mangum SI" ? "mangum-si" : "omni-agi-studio";
   const resources = mac ? "Contents/Resources" : "resources";
   const bytes = Buffer.alloc(64);
   if (mac) {
@@ -125,27 +125,37 @@ async function posixRuntime(root: string, platform: "linux" | "darwin", build: {
 }
 
 describe("POSIX portable workspace native layout (inert fixtures only)", () => {
-  it("copies and reopens a Magnum workspace with the same sealed protocol and private destination review", async () => {
-    const f = await fixture("Magnum AI");
-    await writeFile(join(f.windows, "resources", "magnum-icon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
-    await f.create("magnum-copy");
+  it("copies and reopens a Mangum workspace with the same sealed protocol and private destination review", async () => {
+    const f = await fixture("Mangum SI");
+    await writeFile(join(f.windows, "resources", "mangum-icon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    await f.create("mangum-copy");
     const destination = await f.destination();
     await destination.service.initialize();
     expect(await destination.service.status()).toMatchObject({ portable: true, state: "preparation-required" });
-    await destination.service.prepare({ requestId: "magnum-adoption" }, f.session("magnum-adoption").hooks);
+    await destination.service.prepare({ requestId: "mangum-adoption" }, f.session("mangum-adoption").hooks);
     expect(await destination.service.status()).toMatchObject({ portable: true, state: "review-required" });
     const manifest = JSON.parse(await readFile(join(f.output, "portable-workspace.json"), "utf8"));
-    expect(manifest).toMatchObject({ format: "omni-portable-workspace", version: 1, runtime: { executable: "Magnum AI.exe" } });
-    expect(await readdir(f.output)).toContain("Magnum AI.exe");
+    expect(manifest).toMatchObject({ format: "omni-portable-workspace", version: 1, runtime: { executable: "Mangum SI.exe" } });
+    expect(await readdir(f.output)).toContain("Mangum SI.exe");
     expect(await readdir(f.output)).not.toContain("Omni AGI Studio.exe");
   });
 
-  it.each(["linux", ...(process.platform === "darwin" ? ["darwin" as const] : [])] as const)("copies and reopens the exact Magnum %s native layout without weakening its seal", async platform => {
-    const f = await fixture("Magnum AI"), pkg = await posixRuntime(f.root, platform, undefined, "Magnum AI");
+  it.each(["linux", ...(process.platform === "darwin" ? ["darwin" as const] : [])] as const)("copies and reopens the exact Mangum %s native layout without weakening its seal", async platform => {
+    const f = await fixture("Mangum SI"), pkg = await posixRuntime(f.root, platform, undefined, "Mangum SI");
     const service = new PortableWorkspaceService(f.dependencies);
-    await service.create({ brainId, requestId: "magnum-native-copy", runtimeDirectory: pkg.directory, destination: f.output, presentation }, f.session("magnum-native-copy").hooks);
-    const executable = platform === "darwin" ? "Magnum AI.app/Contents/MacOS/Magnum AI" : "magnum-ai";
-    const boot = readPortableBootstrap({ productName: "Magnum AI", platform, packaged: true,
+    const request = { brainId, requestId: "mangum-native-copy", runtimeDirectory: pkg.directory, destination: f.output, presentation };
+    const sourceExecutable = platform === "darwin" ? "Contents/MacOS/Mangum SI" : "mangum-si";
+    if (((await lstat(join(pkg.directory, sourceExecutable))).mode & 0o111) === 0) {
+      // Windows filesystems cannot retain POSIX executable bits. Such a source
+      // must be refused, not sealed as a launchable native portable workspace.
+      await expect(service.create(request, f.session("mangum-native-copy").hooks)).rejects.toThrow("native launch permissions");
+      await expect(lstat(f.output)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await readFile(join(f.source, brainId, "context.fixture"), "utf8")).toBe("Exact synthetic saved cursor and pending progress=3, not neural state");
+      return;
+    }
+    await service.create(request, f.session("mangum-native-copy").hooks);
+    const executable = platform === "darwin" ? "Mangum SI.app/Contents/MacOS/Mangum SI" : "mangum-si";
+    const boot = readPortableBootstrap({ productName: "Mangum SI", platform, packaged: true,
       executablePath: join(f.output, executable), installedUserDataRoot: f.host })!;
     const repository = fakeRepository(boot.brainRoot, f.imports); await repository.initialize();
     const destination = new PortableWorkspaceService({ ...f.dependencies, bootstrap: boot, repository,

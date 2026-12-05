@@ -136,7 +136,7 @@ requireValue(
   `The packaged engine version must match ${packageDocument.version}.`
 );
 const mcpClient = await readFile("src/main/mcpClient.ts", "utf8");
-// Magnum intentionally shares Omni's compatible MCP/CLI wire identity. These
+// Mangum intentionally shares Omni's compatible MCP/CLI wire identity. These
 // protocol-facing names are not desktop executable or GitHub asset names.
 requireValue(
   mcpClient.includes(

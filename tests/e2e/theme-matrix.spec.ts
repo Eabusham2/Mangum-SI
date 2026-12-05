@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { _electron as electron, expect, test, type Page } from "@playwright/test";
-import { openAppearanceSettings, productUi, revealChatOptions, revealWorkspaceControls } from "./product-ui-contract";
+import { openAppearanceSettings, openLibraryInstance, productUi, revealChatOptions, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const inheritedEnvironment = Object.fromEntries(
@@ -85,7 +85,7 @@ async function selectAppearance(
   await expect(page.locator("html")).toHaveAttribute("data-color-scheme", mode);
   await expect(page.locator("html")).toHaveAttribute("data-palette", palette);
   await expect(page.locator("html")).toHaveAttribute("data-layout", layout);
-  await page.locator(".brain-card", { hasText: "Aster" }).click();
+  await openLibraryInstance(page, "Aster");
   await expect(page.locator(".conversation")).toBeVisible();
 }
 

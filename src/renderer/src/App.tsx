@@ -17,12 +17,12 @@ import {
 import { architectureChoiceLabel, brainArchitectureChoice } from "@shared/brainArchitecture";
 import { DEFAULT_MINI_BPW, miniArchitectureLabel, miniBpwForArchitecture, type MiniBpwPreset } from "@shared/miniBpw";
 import { BrainArchitectureSelector } from "./BrainArchitectureSelector";
-import { MagnumBuildWizard } from "./MagnumBuildWizard";
-import { MagnumImportedGuidance } from "./MagnumGuidanceChoice";
-import { MagnumHelp } from "./MagnumHelp";
-import magnumDiamond from "./assets/magnum/diamond-liquid-glass.svg";
-import magnumWhite from "./assets/magnum/diamond-white.svg";
-import magnumBlack from "./assets/magnum/diamond-black.svg";
+import { MangumBuildWizard } from "./MangumBuildWizard";
+import { MangumImportedGuidance } from "./MangumGuidanceChoice";
+import { MangumHelp } from "./MangumHelp";
+import mangumDiamond from "./assets/mangum/diamond-liquid-glass.svg";
+import mangumWhite from "./assets/mangum/diamond-white.svg";
+import mangumBlack from "./assets/mangum/diamond-black.svg";
 import { builderArchitectureRequest, builderResourcePlanRequestKey, currentBuilderResourcePlan, displayedBuilderDeviceSettings, observeBuilderHardwareProfile,
   type BuilderHardwareChoice, type BuilderResourcePlanResult } from "./builderArchitecture";
 import { builderStatsDisplay, rememberBuilderStats, type BuilderStatsHistory } from "./builderStatsDisplay";
@@ -702,10 +702,10 @@ function Button({
 
 function BrandMark({ size = 30 }: { size?: number }) {
   return (
-    <span className="magnum-mark" style={{ width: size, height: size }} aria-hidden="true">
-      {size >= 40 ? <img src={magnumDiamond} alt="" /> : <>
-        <img className="magnum-mark__light" src={magnumBlack} alt="" />
-        <img className="magnum-mark__dark" src={magnumWhite} alt="" />
+    <span className="mangum-mark" style={{ width: size, height: size }} aria-hidden="true">
+      {size >= 40 ? <img src={mangumDiamond} alt="" /> : <>
+        <img className="mangum-mark__light" src={mangumBlack} alt="" />
+        <img className="mangum-mark__dark" src={mangumWhite} alt="" />
       </>}
     </span>
   );
@@ -903,7 +903,7 @@ function AppearanceMenu({
           <header>
             <span>
               <strong>Appearance</strong>
-              <small>Make Magnum comfortable for you. Appearance does not change your AI’s learning.</small>
+              <small>Make Mangum comfortable for you. Appearance does not change your SI’s learning.</small>
               <em>{activePackName} · {preferences.mode === "system" ? `Auto ${resolvedColorScheme}` : resolvedColorScheme}</em>
             </span>
             <button
@@ -933,7 +933,7 @@ function AppearanceMenu({
               }}
             >
               <span><strong>Acceleration</strong><small id="app-acceleration-description">
-                Use supported speedups without changing the AI’s output or learning. Applies to new work.
+                Use supported speedups without changing the SI’s output or learning. Applies to new work.
               </small></span>
               <i aria-hidden="true"><b /></i>
             </button>
@@ -1200,14 +1200,14 @@ function Titlebar({
     <header className="titlebar">
       <div className="titlebar__drag">
         <WorkspaceBackButton canNavigateBack={canBack} onBack={onBack} />
-        <button className="brand" onClick={onLibrary} aria-label="Open your AIs">
+        <button className="brand" onClick={onLibrary} aria-label="Open your SIs">
           <BrandMark />
-          <span className="brand__name">Magnum</span>
-          <span className="brand__studio">AI</span>
+          <span className="brand__name">Mangum</span>
+          <span className="brand__studio">SI</span>
         </button>
         <span className="titlebar__divider" />
         <div className="breadcrumbs" aria-label="Current location">
-          <span>{page === "build" ? "Add AI" : "Your AIs"}</span>
+          <span>{page === "build" ? "Add SI" : "Your SIs"}</span>
           {page === "workspace" && brain ? (
             <>
               <Icon name="arrow" size={13} />
@@ -1226,7 +1226,7 @@ function Titlebar({
           aria-haspopup="dialog" aria-expanded={personalizationOpen}
           aria-controls={personalizationOpen ? PERSONALIZATION_PANEL_ID : undefined}>About you</Button>
         <Button kind="ghost" icon="sparkles" onClick={onGuide} title="Help getting started" aria-label="Help" className="titlebar__global-action">Help</Button>
-        <details className="magnum-more-menu"><summary aria-label="More options">•••</summary><div className="magnum-more-menu__body">
+        <details className="mangum-more-menu"><summary aria-label="More options">•••</summary><div className="mangum-more-menu__body">
         <Button kind="ghost" icon="agents" onClick={onModelConnections} title="Model connections" aria-label="Model connections" className="titlebar__global-action"
           aria-haspopup="dialog" aria-expanded={modelConnectionsOpen}
           aria-controls={modelConnectionsOpen ? MODEL_CONNECTIONS_PANEL_ID : undefined}>Models</Button>
@@ -1347,19 +1347,19 @@ function LibraryPage({
         <div className="library-hero__copy">
           <div className="eyebrow">
             <span className="eyebrow__line" />
-            Your own AI. A lasting connection.
+            Your own SI. A lasting connection.
           </div>
           <h1>
-            An AI that
+            An SI that
             <br />
             <span>grows with you.</span>
           </h1>
           <p>
-            Talk, explore, and share a little about yourself. Keep one conversation with an AI that can remember and keep learning.
+            Talk, explore, and share a little about yourself. Keep one conversation with an SI that can remember and keep learning.
           </p>
           <div className="library-hero__actions">
             <Button kind="primary" icon="plus" onClick={onBuild} disabled={busy}>
-              Add AI
+              Add SI
             </Button>
             <BrainImportControl onImport={onImport} disabled={busy} api={window.omni?.brain}
               replacementTargets={summaries} onReplaceImported={onReplaceImported}
@@ -1370,20 +1370,20 @@ function LibraryPage({
       </section>
 
       <section className="library-content">
-        <details className="brain-settings-disclosure magnum-library-advanced"><summary>Files, backups & portability</summary><PortableWorkspaceControls api={window.omni?.portable} desktopUpdates={window.omni?.desktopUpdates} summaries={summaries} {...portable} /></details>
-        <details className="brain-settings-disclosure magnum-library-advanced"><summary>Connect a server</summary><RemoteHostingControls page="library" disabled={busy} /></details>
+        <details className="brain-settings-disclosure mangum-library-advanced"><summary>Files, backups & portability</summary><PortableWorkspaceControls api={window.omni?.portable} desktopUpdates={window.omni?.desktopUpdates} summaries={summaries} {...portable} /></details>
+        <details className="brain-settings-disclosure mangum-library-advanced"><summary>Connect a server</summary><RemoteHostingControls page="library" disabled={busy} /></details>
         <div className="section-heading">
           <div>
-            <h2>Your AIs</h2>
-            <p>{loading ? "Finding your AIs…" : `${summaries.length} saved ${summaries.length === 1 ? "AI" : "AIs"}`}</p>
+            <h2>Your SIs</h2>
+            <p>{loading ? "Finding your SIs…" : `${summaries.length} saved ${summaries.length === 1 ? "SI" : "SIs"}`}</p>
           </div>
           <div className="library-heading-actions"><label className="search-field">
             <Icon name="search" size={16} />
             <input
               value={query}
               onChange={(event) => { closeExportMenu(); setQuery(event.target.value); }}
-              placeholder="Find an AI"
-              aria-label="Find an AI"
+              placeholder="Find an SI"
+              aria-label="Find an SI"
             />
           </label>
           {summaries.length || selecting ? <Button disabled={busy} aria-pressed={selecting} onClick={() => {
@@ -1462,9 +1462,9 @@ function LibraryPage({
                   </div>
                   <div className="brain-card__identity">
                     <h3>{brain.name}</h3>
-                    <span>{brain.activeMode ? "Learning with you" : "Your personal AI"}</span>
+                    <span>{brain.activeMode ? "Learning with you" : "Your personal SI"}</span>
                   </div>
-                  <details className="magnum-model-details" onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
+                  <details className="mangum-model-details" onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
                   <summary>Details</summary>
                   <p>{architectureLabel} · {instanceKindLabel(brain)}</p>
                   <p className="brain-card__thought">
@@ -1512,7 +1512,7 @@ function LibraryPage({
                   <div className="brain-card__footer">
                     <span>{relativeTime(brain.updatedAt)}</span>
                     <span className="brain-card__open">
-                      {selecting ? selectedIds.has(brain.id) ? "Selected" : "Select AI" : <>Continue chat <Icon name="arrow" size={14} /></>}
+                      {selecting ? selectedIds.has(brain.id) ? "Selected" : "Select SI" : <>Continue chat <Icon name="arrow" size={14} /></>}
                     </span>
                   </div>
                 </article>
@@ -1522,11 +1522,11 @@ function LibraryPage({
         ) : (
           <div className="library-empty">
             <BrandMark size={58} />
-            <h3>{query ? "No matching AIs" : "Start something that stays with you."}</h3>
-            <p>{query ? "Try a different name." : "Add your AI. We’ll take care of the setup."}</p>
+            <h3>{query ? "No matching SIs" : "Start something that stays with you."}</h3>
+            <p>{query ? "Try a different name." : "Add your SI. We’ll take care of the setup."}</p>
             {!query ? (
               <Button kind="primary" icon="plus" onClick={onBuild}>
-                Add AI
+                Add SI
               </Button>
             ) : null}
           </div>
@@ -1551,25 +1551,25 @@ function LibraryPage({
   );
 }
 
-function MagnumImportGuidanceDialog({ brainId, onDismiss }: { brainId: string; onDismiss(): void }) {
+function MangumImportGuidanceDialog({ brainId, onDismiss }: { brainId: string; onDismiss(): void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     dialog.current?.showModal();
     return () => { dialog.current?.close(); };
   }, []);
-  return <dialog ref={dialog} className="magnum-help magnum-guidance-dialog" aria-label="Guidance for your imported AI"
+  return <dialog ref={dialog} className="mangum-help mangum-guidance-dialog" aria-label="Guidance for your imported SI"
     onCancel={event => { event.preventDefault(); onDismiss(); }}>
-    <MagnumImportedGuidance brainId={brainId} api={window.omni} onPrepare={async () => {
+    <MangumImportedGuidance brainId={brainId} api={window.omni} onPrepare={async () => {
       const api = window.omni;
-      if (!api) throw new Error("Open the desktop app to teach this AI.");
+      if (!api) throw new Error("Open the desktop app to teach this SI.");
       const current = await api.brain.lifecycle(brainId);
       if (current.resume || current.explicitResumeRequired || current.pausedJobIds.length || current.inheritedExecutions?.pending ||
           current.inheritedExecutions?.rootMutationHeld || current.inheritedExecutions?.activeExecutionId || current.waitingFor ||
           !["loaded", "unloaded"].includes(current.phase)) {
-        throw new Error("Open this AI and review its saved work before teaching guidance. Nothing was resumed.");
+        throw new Error("Open this SI and review its saved work before teaching guidance. Nothing was resumed.");
       }
       const state = await api.brain.load({ brainId });
-      if (state.phase !== "loaded") throw new Error(state.error?.message ?? "This AI needs more memory or attention before it can learn.");
+      if (state.phase !== "loaded") throw new Error(state.error?.message ?? "This SI needs more memory or attention before it can learn.");
     }} onDismiss={onDismiss} />
   </dialog>;
 }
@@ -2884,10 +2884,10 @@ function WorkspaceShell({
         <button
           className="rail-library"
           onClick={onLibrary}
-          aria-label="Open your AIs"
+          aria-label="Open your SIs"
         >
           <Icon name="library" size={19} />
-          <span className="rail-label">Your AIs</span>
+          <span className="rail-label">Your SIs</span>
         </button>
         <div className="rail-avatar" title={brain.name}>
           <BrandMark size={32} />
@@ -2905,7 +2905,7 @@ function WorkspaceShell({
               <span className="rail-label">{item.label}</span>
             </button>
           ))}
-          <details className="magnum-rail-more"><summary aria-label="More AI controls">•••<span className="rail-label">More</span></summary>
+          <details className="mangum-rail-more"><summary aria-label="More SI controls">•••<span className="rail-label">More</span></summary>
             {navItems.filter(item => item.id !== "chat" && item.id !== "data").map(item => <button key={item.id}
               className={view === item.id ? "is-active" : ""} onClick={() => onView(item.id)} aria-label={item.label}>
               <Icon name={item.icon} size={19} /><span className="rail-label">{item.label}</span></button>)}
@@ -6412,7 +6412,7 @@ function ChatWorkspace({
             <Icon name="microphone" size={15} /> Call
             {liveVoiceState?.enabled ? <i aria-label="Call active" /> : null}
           </button>
-          <details className="magnum-chat-options"><summary>More</summary><div>
+          <details className="mangum-chat-options"><summary>More</summary><div>
           <div className="chat-work-preferences" role="group" aria-label="Chat modes">
             <label title={turnActive ? "Change after the current reply finishes" : "Use extra computation on harder replies"}>
               <input type="checkbox" checked={brain.config.bestWorkEnabled ?? false}
@@ -10033,7 +10033,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
         const next = await window.omni.brain.list();
         setSummaries(next);
         setImportedGuidanceId(document.id);
-        showToast(`${document.name} is in Your AIs. The original file was kept unchanged.`);
+        showToast(`${document.name} is in Your SIs. The original file was kept unchanged.`);
       }
       return document ?? null;
     } catch (error) {
@@ -10190,9 +10190,9 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
     setDeleteTarget(targets[0] ?? null);
   };
   const confirmImportedReplacement = (imported: BrainDocument, target: Pick<BrainSummary, "id" | "name">): void => {
-    if (deleteTarget || deletingInstance) throw new Error("Finish the current deletion confirmation first. Both AIs have been kept.");
+    if (deleteTarget || deletingInstance) throw new Error("Finish the current deletion confirmation first. Both SIs have been kept.");
     const current = summaries.find(summary => summary.id === target.id);
-    if (!current || current.id === imported.id) throw new Error("The replacement target changed. Both AIs have been kept.");
+    if (!current || current.id === imported.id) throw new Error("The replacement target changed. Both SIs have been kept.");
     pendingDeleteTargets.current = [];
     setDeleteTarget({ id: current.id, name: current.name, rootId: current.rootId });
     showToast(`${imported.name} was safely imported. Confirm removal of ${current.name}, or cancel to keep both.`);
@@ -10219,7 +10219,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
       {buildVisited || page === "build" ? (
         <div className="workspace-retained-page" hidden={page !== "build"} inert={page !== "build" || undefined}>
           <WorkspacePresentationScope visible={visible && page === "build"} focused={focused && page === "build"}>
-            <MagnumBuildWizard onCancel={() => setPage("library")} onCreate={createBrain} permissions={buildAccessLevels(true)} />
+            <MangumBuildWizard onCancel={() => setPage("library")} onCreate={createBrain} permissions={buildAccessLevels(true)} />
           </WorkspacePresentationScope>
         </div>
       ) : null}
@@ -10481,7 +10481,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
           onConfirm={() => stopActiveInitialization("cancel")}
         />
       ) : null}
-      {importedGuidanceId && visible && focused && !deleteTarget && !importBusy ? <MagnumImportGuidanceDialog brainId={importedGuidanceId} onDismiss={() => setImportedGuidanceId(null)} /> : null}
+      {importedGuidanceId && visible && focused && !deleteTarget && !importBusy ? <MangumImportGuidanceDialog brainId={importedGuidanceId} onDismiss={() => setImportedGuidanceId(null)} /> : null}
       {deleteTarget ? (
         <DeleteInstanceDialog
           key={deleteTarget.id}
@@ -10918,10 +10918,10 @@ export function App() {
         viewRequest={session.kind === "brain" ? viewRequests[session.brainId] : undefined} {...visibility} />
     } />
     {personalizationOpen ? <PersonalizationPanel api={window.omni?.userProfile} onClose={() => setPersonalizationOpen(false)} /> : null}
-    {externalImportedGuidanceId ? <MagnumImportGuidanceDialog brainId={externalImportedGuidanceId} onDismiss={() => setExternalImportedGuidanceId(null)} /> : null}
+    {externalImportedGuidanceId ? <MangumImportGuidanceDialog brainId={externalImportedGuidanceId} onDismiss={() => setExternalImportedGuidanceId(null)} /> : null}
     {modelConnectionsOpen ? <ModelConnectionsPanel api={window.omni?.advice} onClose={() => setModelConnectionsOpen(false)} /> : null}
     {addonsOpen ? <ApplicationAddonsPanel api={window.omni?.plugins} onClose={() => setAddonsOpen(false)} /> : null}
-    {onboardingOpen ? <MagnumHelp onClose={outcome => {
+    {onboardingOpen ? <MangumHelp onClose={outcome => {
       recordOnboardingOutcome(localTutorialStorage(), outcome); setOnboardingOpen(false);
     }} onStartSetup={() => {
       recordOnboardingOutcome(localTutorialStorage(), "completed"); setOnboardingOpen(false); setSetupRequested(true);

@@ -21,11 +21,11 @@ function pe(machine: number) {
 }
 
 async function fixture(options: { archiveVersion?: string; desktop?: number; worker?: number; additions?: Record<string, Uint8Array>; asarHash?: string; marker?: boolean;
-  productName?: "Magnum AI"; receiptExecutable?: string } = {}) {
+  productName?: "Mangum SI"; receiptExecutable?: string } = {}) {
   const sibling = await mkdtemp(join(tmpdir(), "omni-windows-update-test-"));
   fixtures.push(sibling);
   const root = join(sibling, "Someone's portable workspace");
-  const executableName = options.productName ? "Magnum AI.exe" : EXE, exe = join(root, executableName);
+  const executableName = options.productName ? "Mangum SI.exe" : EXE, exe = join(root, executableName);
   await mkdir(join(root, "resources"), { recursive: true });
   await mkdir(join(root, "data", "brains"), { recursive: true });
   await mkdir(join(root, "portable"));
@@ -62,13 +62,13 @@ async function fixture(options: { archiveVersion?: string; desktop?: number; wor
 }
 
 describe("Windows portable runtime update staging (only inert PE and ZIP fixtures)", () => {
-  it("stages only the Magnum runtime and binds the detached plan to the same product", async () => {
-    const f = await fixture({ productName: "Magnum AI" });
+  it("stages only the Mangum runtime and binds the detached plan to the same product", async () => {
+    const f = await fixture({ productName: "Mangum SI" });
     const prepared = await prepareWindowsPortableUpdate(f.input);
     const stage = join(f.sibling, (await readdir(f.sibling)).find(name => name.startsWith(".omni-desktop-update-"))!);
-    expect(JSON.parse(await readFile(join(stage, "plan.json"), "utf8"))).toMatchObject({ productName: "Magnum AI",
-      entries: expect.arrayContaining([expect.objectContaining({ name: "Magnum AI.exe", previous: true, incoming: true })]) });
-    expect(await readFile(join(stage, "incoming/Magnum AI.exe"))).toEqual(pe(0xaa64));
+    expect(JSON.parse(await readFile(join(stage, "plan.json"), "utf8"))).toMatchObject({ productName: "Mangum SI",
+      entries: expect.arrayContaining([expect.objectContaining({ name: "Mangum SI.exe", previous: true, incoming: true })]) });
+    expect(await readFile(join(stage, "incoming/Mangum SI.exe"))).toEqual(pe(0xaa64));
     expect(await readFile(join(f.root, "data/brains/brain.json"), "utf8")).toBe("newest private brain");
     await prepared.discard();
   });
@@ -78,8 +78,8 @@ describe("Windows portable runtime update staging (only inert PE and ZIP fixture
     { additions: { "Omni AGI Studio.exe": pe(0xaa64) } },
     { asarHash: "d".repeat(64) },
     { desktop: 0x8664 }
-  ])("rejects foreign or invalid Magnum runtime metadata before touching saved data (%j)", async settings => {
-    const f = await fixture({ productName: "Magnum AI", ...settings });
+  ])("rejects foreign or invalid Mangum runtime metadata before touching saved data (%j)", async settings => {
+    const f = await fixture({ productName: "Mangum SI", ...settings });
     await expect(prepareWindowsPortableUpdate(f.input)).rejects.toThrow(/identity|runtime|unowned|hash|architecture/i);
     expect(await readFile(join(f.root, "data/brains/brain.json"), "utf8")).toBe("newest private brain");
   });
