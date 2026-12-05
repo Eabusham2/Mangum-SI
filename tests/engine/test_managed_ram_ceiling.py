@@ -188,6 +188,34 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
             sampler.provider = Mock(side_effect=unproven)
             self.assertFalse(sampler.sample(force=True).measurement_retryable)
 
+    def test_refresh_does_not_bypass_claimed_live_outsider_or_known_required_pid(self):
+        import managed_memory_inventory as inventory
+        for required_helper in (False, True):
+            with self.subTest(required_helper=required_helper):
+                calls = []
+                def provider(_root, within_window):
+                    within_window(); calls.append(None)
+                    pids = (10, 11, 12) if len(calls) == 1 else (10, 11)
+                    rows = {pid: inventory.NumericProcessRow(pid, 1 if pid == 10 else 10, 100,
+                        f"darwin:{90 + pid}:1") for pid in pids}
+                    # PID12 remains genuinely present outside the accepted family.
+                    return inventory.ObservationPass(rows, frozenset((10, 11, 12)))
+                def observe():
+                    frame = inventory.observe_managed_memory(10,
+                        required_pids=(10, 11, 12) if required_helper else (10, 11), pass_provider=provider)
+                    return ProcessTable({pid: ProcessRow(pid, row.parent_pid, row.rss_bytes, row.birth_token)
+                        for pid, row in frame.rows.items()}, present_pids=frame.present_pids)
+                custody = replace(self.custody_frame(1), owners={"jem": {11: "darwin:101:1", 12: "darwin:102:1"}})
+                sampler = ManagedProcessMemorySampler(worker_pid=11, owner_pid="10", owner_scope="brain-worker-family",
+                    provider=observe, owner_inventory_provider=lambda: custody)
+                with patch.object(inventory, "_darwin_pass", provider): result = sampler.sample(force=True)
+                self.assertFalse(result.verified)
+                self.assertIsNone(result.rss_bytes)
+                self.assertFalse(result.measurement_retryable)
+                self.assertIn("a required managed process is absent" if required_helper
+                    else "a published helper remains present outside its attributable family", result.error)
+                self.assertEqual(len(calls), 2 if required_helper else 4)
+
     def test_trusted_app_root_sums_only_main_renderer_gpu_and_owned_children(self):
         table = parse_posix_process_table(b"1 0 100\n10 1 1000\n11 10 2000\n12 10 3000\n13 11 4000\n20 1 99999\n21 20 99999\n")
         result = managed_family_sample(table, 10, 11, "managed-app-process-family")

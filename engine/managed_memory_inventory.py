@@ -127,10 +127,12 @@ def observe_managed_memory(root_pid: int, *, required_pids=(),
             if set(first.rows) != set(second.rows):
                 removed = set(first.rows) - set(second.rows)
                 added = set(second.rows) - set(first.rows)
-                if darwin and not (removed | added) & required and not removed & second.present_pids:
+                if darwin and not (removed | added) & required:
                     # Both complete passes already proved the same required
                     # identities. Additions must be fully remeasured, not
-                    # omitted; removals must be absent, not unread outsiders.
+                    # omitted. Presence unions can retain retired PIDs, so this
+                    # only requests a new pair, never declares a PID retired.
+                    # Known-owned outsiders still fail downstream custody checks.
                     changed = _DarwinFamilyChanged(observed_rows=first.rows)
                     changed.measurement_retryable = True
                     raise changed

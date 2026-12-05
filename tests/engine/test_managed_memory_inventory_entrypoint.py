@@ -164,8 +164,8 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
                 self.assertEqual(sum(row.rss_bytes for row in frame.rows.values()), 4696)
                 self.assertEqual(len(calls), 4)
 
-    def test_topology_refresh_never_marks_required_identity_absence_or_outside_present_pid_retryable(self):
-        for invalid in ("required-birth", "required-missing", "removed-still-present"):
+    def test_topology_refresh_never_marks_required_identity_or_absence_retryable(self):
+        for invalid in ("required-birth", "required-missing"):
             with self.subTest(invalid=invalid):
                 calls = []
                 def provider(_root, within_window):
@@ -174,13 +174,28 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
                     rows = {pid: M.NumericProcessRow(pid, 1 if pid == 10 else 10, 100,
                         "darwin:999:1" if pid == 11 and len(calls) == 2 and invalid == "required-birth"
                         else f"darwin:{1700000000 + pid}:1") for pid in pids}
-                    presence = frozenset((*rows, 12)) if invalid == "removed-still-present" else frozenset(rows)
-                    return M.ObservationPass(rows, presence)
+                    return M.ObservationPass(rows, frozenset(rows))
                 with patch.object(M, "_darwin_pass", provider):
                     with self.assertRaises(ValueError) as failed:
                         M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=provider)
                 self.assertFalse(getattr(failed.exception, "measurement_retryable", False))
                 self.assertEqual(len(calls), 2)
+
+    def test_stale_union_presence_discards_old_pair_and_requires_complete_post_reap_frames(self):
+        calls = []
+        def provider(_root, within_window):
+            within_window(); calls.append(None)
+            pids = (10, 11, 12) if len(calls) == 1 else (10, 11)
+            rows = {pid: M.NumericProcessRow(pid, 1 if pid == 10 else 10,
+                len(calls) * 100 if pid == 10 else 200, f"darwin:{1700000000 + pid}:1") for pid in pids}
+            presence = frozenset((10, 11, 12)) if len(calls) <= 2 else frozenset(rows)
+            return M.ObservationPass(rows, presence)
+        with patch.object(M, "_darwin_pass", provider):
+            frame = M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=provider)
+        self.assertEqual(set(frame.rows), {10, 11})
+        self.assertNotIn(12, frame.present_pids)
+        self.assertEqual(frame.rows[10].rss_bytes, 400)
+        self.assertEqual(len(calls), 4)
 
     def test_reobservations_share_the_original_one_second_deadline(self):
         clock, calls = [0.], []
