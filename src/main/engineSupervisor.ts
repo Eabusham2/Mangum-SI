@@ -156,8 +156,40 @@ const COOPERATIVE_CANCEL_METHODS = new Set([
   "generate_neural_speech",
   "generate_modality"
 ]);
-/** Explicit opt-out used only by durable, cancellable multi-day jobs. */
+/** Native work is owned until completion, Stop/cancellation or worker exit. */
 export const ENGINE_REQUEST_NO_DEADLINE = 0 as const;
+const NATIVE_LONG_RUNNING_METHODS = new Set([
+  "create", "load", "reload", "unload", "suspend_instance", "restore_snapshot", "update_config",
+  "checkpoint", "snapshot", "export_ternary", "state", "export_state",
+  "train", "ingest", "learn_action_result", "learn_tool_route_outcome", "learn_capability_pack", "teach_fact",
+  "consolidate_chat_learning", "rebind_learning_source", "feedback", "fresh_attention", "admit_app_observation",
+  "chat", "resume_chat", "resume_inherited_chat", "side_chat_turn", "side_chat_seal", "apply_connected_mini_side_context", "idle_cycle", "mcp_sample",
+  "generate_modality", "generate_neural_speech", "continue_inherited_imagination", "observe_packet", "enqueue_live_observation",
+  "evolution.propose", "evolution.evaluate", "evolution.promote", "evolution.reject", "evolution.rollback",
+  "evolution_propose", "evolution_evaluate", "evolution_promote", "evolution_reject", "evolution_rollback",
+  "connected_mini_nap", "connected_mini_factor", "connected_mini_evolution",
+  "prepare_mini_factor_install", "install_mini_factor", "reconcile_mini_factor_install",
+  "prepare_mini_connected_nap_install", "install_mini_connected_nap", "reconcile_mini_connected_nap",
+  "prepare_mini_connected_factor_install", "install_mini_connected_factor", "reconcile_mini_connected_factor",
+  "preview_overlay", "merge_overlay", "full_merge_assemble", "full_merge_verify", "full_merge_activate_ingestion",
+  "stage_ultra_complete_rebind", "stage_mini_connected_pair_rebind",
+  "weight_inspect", "weight_program", "weight_clear_context", "weight_unlearning_count_tokens", "weight_unlearning_sources",
+  "weight_unlearning_prepare_sources", "weight_unlearning_apply", "weight_unlearning_begin",
+  "query_substrate", "query_cortex", "query_whole_brain", "query_concept_id_view", "sparse_substrate_apply",
+  "sparse_substrate_inspect", "sparse_substrate_export", "sparse_substrate_validate_bundle", "sparse_substrate_prepare", "sparse_substrate_prepare_rollback",
+  "regional_execution_prepare", "regional_execution_activate", "regional_execution_deactivate",
+  "decoder_execution_prepare", "decoder_execution_calibrate", "decoder_execution_apply",
+  "cached_decoder_execution_prepare", "native_operation_auto_prepare"
+]);
+
+/** Transport-only policy, shared by every tier, stream and loaded-owner caller.
+ * Finite control/ownership acknowledgements, hardware probes, provider/network
+ * operations and unknown methods retain their caller's safety deadline. Native
+ * budgets, sampling counts, user RSI cycles and cancellation grace are untouched.
+ */
+export function nativeOperationDeadlineMs(method: string, requestedMs: number): number {
+  return NATIVE_LONG_RUNNING_METHODS.has(method) ? ENGINE_REQUEST_NO_DEADLINE : requestedMs;
+}
 const HOST_COMPUTE_SCOPE = new AsyncLocalStorage<object>();
 const NATIVE_START_SCOPE = new AsyncLocalStorage<object>();
 // A saved publication is not the new transport's original request. Only the
@@ -2160,7 +2192,8 @@ export class EngineSupervisor extends EventEmitter {
     }
     return new Promise((resolveRequest, rejectRequest) => {
       let cancellationTimeout: NodeJS.Timeout | undefined;
-      const timeout = timeoutMs === ENGINE_REQUEST_NO_DEADLINE
+      const deadlineMs = nativeOperationDeadlineMs(method, timeoutMs);
+      const timeout = deadlineMs === ENGINE_REQUEST_NO_DEADLINE
         ? undefined
         : setTimeout(() => {
             const pending = this.pending.get(id);
@@ -2171,7 +2204,7 @@ export class EngineSupervisor extends EventEmitter {
             // A missing artifact-control receipt is not authority to kill the
             // neural transaction or replace the worker owning a saved reply.
             if (!control && !loadedMetadata) void this.terminateChild();
-          }, timeoutMs);
+          }, deadlineMs);
       const abort = (): void => {
         const pending = this.pending.get(id);
         if (!pending || pending.cancelRequested) return;

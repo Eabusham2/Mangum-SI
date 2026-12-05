@@ -14,6 +14,7 @@ import {
   ENGINE_REQUEST_NO_DEADLINE,
   EngineRequestError,
   EngineSupervisor,
+  nativeOperationDeadlineMs,
   type ConnectedMiniLiveVisualOwner,
   type EngineActivityTransition,
   packagedEnginePath
@@ -21,6 +22,42 @@ import {
 import { checkedIdleSpeechSteer, checkedIdleSpeechSteerAck } from "../src/main/idleSpeechHandoff";
 
 const interruptSignal = process.platform === "win32" ? "SIGBREAK" : "SIGUSR1";
+
+describe("native operation deadline policy", () => {
+  it.each([
+    "create", "load", "reload", "unload", "suspend_instance", "restore_snapshot", "update_config",
+    "checkpoint", "snapshot", "export_ternary", "state", "export_state",
+    "train", "ingest", "learn_action_result", "learn_tool_route_outcome", "learn_capability_pack", "teach_fact",
+    "consolidate_chat_learning", "rebind_learning_source", "feedback", "fresh_attention", "admit_app_observation",
+    "chat", "resume_chat", "resume_inherited_chat", "side_chat_turn", "side_chat_seal", "apply_connected_mini_side_context", "idle_cycle", "mcp_sample",
+    "generate_modality", "generate_neural_speech", "continue_inherited_imagination", "observe_packet", "enqueue_live_observation",
+    "evolution.propose", "evolution.evaluate", "evolution.promote", "evolution.reject", "evolution.rollback",
+    "evolution_propose", "evolution_evaluate", "evolution_promote", "evolution_reject", "evolution_rollback",
+    "connected_mini_nap", "connected_mini_factor", "connected_mini_evolution",
+    "prepare_mini_factor_install", "install_mini_factor", "reconcile_mini_factor_install",
+    "prepare_mini_connected_nap_install", "install_mini_connected_nap", "reconcile_mini_connected_nap",
+    "prepare_mini_connected_factor_install", "install_mini_connected_factor", "reconcile_mini_connected_factor",
+    "preview_overlay", "merge_overlay", "full_merge_assemble", "full_merge_verify", "full_merge_activate_ingestion",
+    "stage_ultra_complete_rebind", "stage_mini_connected_pair_rebind",
+    "weight_inspect", "weight_program", "weight_clear_context", "weight_unlearning_count_tokens", "weight_unlearning_sources",
+    "weight_unlearning_prepare_sources", "weight_unlearning_apply", "weight_unlearning_begin",
+    "query_substrate", "query_cortex", "query_whole_brain", "query_concept_id_view", "sparse_substrate_apply",
+    "sparse_substrate_inspect", "sparse_substrate_export", "sparse_substrate_validate_bundle", "sparse_substrate_prepare", "sparse_substrate_prepare_rollback",
+    "regional_execution_prepare", "regional_execution_activate", "regional_execution_deactivate",
+    "decoder_execution_prepare", "decoder_execution_calibrate", "decoder_execution_apply",
+    "cached_decoder_execution_prepare", "native_operation_auto_prepare"
+  ])("does not impose a caller wall clock on legitimate native %s work", method => {
+    expect(nativeOperationDeadlineMs(method, 120_000)).toBe(ENGINE_REQUEST_NO_DEADLINE);
+    expect(nativeOperationDeadlineMs(method, 30 * 60_000)).toBe(ENGINE_REQUEST_NO_DEADLINE);
+  });
+
+  it.each(["health", "hardware_topology", "hardware_projection_profile", "instance_status", "cancel", "cancel_weight_inspection",
+    "suspend_chat", "shutdown", "native_operation_auto_stop", "start_observation", "stop_observation", "authorize_inline_imagination",
+    "connect_provider", "download_model", "slow-method"])("preserves the bounded control/probe/provider or unknown %s deadline", method => {
+    expect(nativeOperationDeadlineMs(method, 17_000)).toBe(17_000);
+    expect(nativeOperationDeadlineMs(method, ENGINE_REQUEST_NO_DEADLINE)).toBe(ENGINE_REQUEST_NO_DEADLINE);
+  });
+});
 
 class FakeWorker extends EventEmitter {
   readonly pid = 4242;
@@ -787,7 +824,7 @@ describe("EngineSupervisor interruption", () => {
     await supervisor.stop();
   });
 
-  it("allows a bounded large-brain load past five minutes but stops it at 30", async () => {
+  it("keeps native load alive beyond a caller's arbitrary 30-minute cutoff", async () => {
     vi.useFakeTimers();
     const longWorker = new FakeWorker();
     const expiredWorker = new FakeWorker();
@@ -820,15 +857,15 @@ describe("EngineSupervisor interruption", () => {
         {},
         largeLoadTimeoutMs
       );
-      const expiredResult = expiredLoad.catch((error: unknown) => error);
+      void expiredLoad.catch(() => undefined);
       await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(largeLoadTimeoutMs + 1);
-      await expect(expiredResult).resolves.toEqual(
-        expect.objectContaining({
-          message: expect.stringMatching(/timed out/i)
-        })
-      );
-      expect(expiredWorker.kill).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(48 * 60 * 60_000);
+      expect(expiredWorker.kill).not.toHaveBeenCalled();
+      const delayed = JSON.parse(String(expiredWorker.stdin.write.mock.calls[0]?.[0])) as { id: string };
+      (expiredSupervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({
+        jsonrpc: "2.0", id: delayed.id, result: { loaded: true }
+      }));
+      await expect(expiredLoad).resolves.toEqual({ loaded: true });
     } finally {
       vi.useRealTimers();
       await Promise.all([
@@ -839,6 +876,26 @@ describe("EngineSupervisor interruption", () => {
           expiredSupervisor as unknown as { terminateChild(): Promise<void> }
         ).terminateChild()
       ]);
+    }
+  });
+
+  it("keeps native streamed training alive without requiring every caller to opt out", async () => {
+    vi.useFakeTimers();
+    const worker = new FakeWorker(), supervisor = supervisorWith(worker);
+    const request = supervisor.requestStream("train", { brainId: "fixture" }, () => undefined, 20);
+    void request.catch(() => undefined);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(48 * 60 * 60_000);
+      expect(worker.kill).not.toHaveBeenCalled();
+      const written = JSON.parse(String(worker.stdin.write.mock.calls[0]?.[0])) as { id: string };
+      (supervisor as unknown as { consumeLine(line: string): void }).consumeLine(JSON.stringify({
+        jsonrpc: "2.0", id: written.id, result: { complete: true }
+      }));
+      await expect(request).resolves.toEqual({ complete: true });
+    } finally {
+      vi.useRealTimers();
+      await (supervisor as unknown as { terminateChild(): Promise<void> }).terminateChild();
     }
   });
 

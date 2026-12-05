@@ -1,9 +1,10 @@
 /** Main Build boundary control flow; no native Worker is launched. */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BrainService } from "../src/main/brainService";
+import { BrainService, RuntimeJobManager } from "../src/main/brainService";
 import { BrainRepository } from "../src/main/brainRepository";
 import { BuildInitializationPlanStore, type InitialFoundationPlan } from "../src/main/buildInitializationPlan";
 import { BuildResourceSelectionStore } from "../src/main/buildResourceSelections";
@@ -13,7 +14,42 @@ import { GIB, MIB, ResourcePlanner } from "../src/main/resourcePlanner";
 import { PersonalizedBuildMaterialService } from "../src/main/personalizedBuildMaterial";
 import { SharedResourceRegistry } from "../src/main/sharedResourceRegistry";
 import { UserProfileService } from "../src/main/userProfileService";
-import { DEFAULT_CONFIG, type CreateBrainRequest, type WorkingMemoryResourcePlan } from "../src/shared/types";
+import { DEFAULT_CONFIG, type CreateBrainRequest, type RuntimeJob, type WorkingMemoryResourcePlan } from "../src/shared/types";
+
+function inertJobWaiter() {
+  const job: RuntimeJob = { id: "inert-long-job", brainId: "inert-owner", kind: "ingestion", state: "running",
+    progress: 0, label: "Inert ongoing work", createdAt: new Date(0).toISOString(), updatedAt: new Date(0).toISOString() };
+  const cancel = vi.fn(async (_id: string) => ({ ...job, state: "cancelled" as const }));
+  const owner = Object.assign(new EventEmitter(), { jobs: new Map([[job.id, job]]), cancel,
+    trainingLog: { flush: async () => undefined } });
+  return { owner, job, cancel, wait: (timeoutMs?: number) => RuntimeJobManager.prototype.wait.call(
+    owner as unknown as RuntimeJobManager, job.id, undefined, timeoutMs) };
+}
+
+it("lets a default long-job wait run past ten minutes and receive its eventual completion", async () => {
+  vi.useFakeTimers();
+  const f = inertJobWaiter();
+  try {
+    const pending = f.wait().then(job => ({ job }), error => ({ error }));
+    await vi.advanceTimersByTimeAsync(11 * 60_000);
+    expect(f.cancel).not.toHaveBeenCalled();
+    f.job.state = "complete"; f.owner.emit("event", { job: f.job });
+    await expect(pending).resolves.toEqual({ job: f.job });
+    expect(f.owner.listenerCount("event")).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("still cancels a long-job wait when its caller explicitly requests a positive deadline", async () => {
+  vi.useFakeTimers();
+  const f = inertJobWaiter();
+  try {
+    const pending = f.wait(1000).catch(error => error);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.cancel).toHaveBeenCalledExactlyOnceWith(f.job.id);
+    await expect(pending).resolves.toMatchObject({ message: "Runtime job timed out." });
+    expect(f.owner.listenerCount("event")).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
 
 describe("new-build backend headroom before persistence", () => {
   it("refuses a superficially allowed plan with insufficient margin before any create/write/worker action", async () => {
@@ -46,7 +82,7 @@ afterEach(async () => {
   }
 });
 
-async function pendingUltraFixture() {
+async function pendingUltraFixture(architectureChoice: "mini" | "basic" | "standard" | "ultra" = "ultra") {
   const root = await mkdtemp(join(tmpdir(), "omni-ultra-pending-main-"));
   const registry = new SharedResourceRegistry(join(root, "resources.sqlite3"));
   ultraFixtures.push({ root, registry });
@@ -75,8 +111,8 @@ async function pendingUltraFixture() {
   service.setPersonalizedBuildMaterials(new PersonalizedBuildMaterialService({ selections,
     profile: new UserProfileService(join(root, "profile")), directory: join(root, "private-build-materials") }));
   let foundation!: InitialFoundationPlan;
-  await expect(service.create({ hardwareTier: "ultra-workstation", personalized: false,
-    config: { ...DEFAULT_CONFIG, name: "Pending Ultra boundary", architectureChoice: "ultra" },
+  await expect(service.create({ hardwareTier: architectureChoice === "ultra" ? "ultra-workstation" : "personal", personalized: false,
+    config: { ...DEFAULT_CONFIG, name: "Pending native boundary", architectureChoice },
     initialResources: [{ kind: "selection", selectionId: "owned-lesson" }],
     workingMemory: { mode: "manual", requestedItems: "32", requestedContextTokens: "2048",
       storagePoolMode: "manual", storagePoolBytes: String(3 * GIB) } }, undefined,
@@ -86,12 +122,27 @@ async function pendingUltraFixture() {
   })).rejects.toBe(boundary);
   const brain = await repository.get(String(request.mock.calls[0]![1].brainId));
   const initialTimeout = request.mock.calls[0]![2];
-  expect(brain.config.nativeArchitecture?.formatVersion).toBe(3);
-  expect(brain.readiness.recovery?.foundation).toEqual({ hardwareTier: "ultra-workstation", modalities: [], origin: "ground-up" });
+  expect(brain.config.nativeArchitecture?.formatVersion).toBe({ mini: 8, basic: 6, standard: 5, ultra: 3 }[architectureChoice]);
+  expect(brain.readiness.recovery?.foundation).toEqual({
+    hardwareTier: architectureChoice === "ultra" ? "ultra-workstation" : architectureChoice === "mini" ? "workstation" : "personal",
+    modalities: [], origin: "ground-up",
+    ...(architectureChoice === "basic" ? { basicBirthArchitectureSha256: brain.config.nativeArchitecture?.sha256 } : {})
+  });
   request.mockClear(); budgetsAtDispatch.length = 0;
   return { root, repository, registry, planner, plans, service, engine, request, boundary, brain, foundation, file, selections,
     budgetsAtDispatch, initialTimeout, setAvailableBytes: (bytes: number) => { available = bytes; } };
 }
+
+it.each(["mini", "basic", "standard", "ultra"] as const)(
+  "does not put a wall-clock deadline on initial or retry %s native creation", async architectureChoice => {
+    const f = await pendingUltraFixture(architectureChoice);
+    await expect(f.service.resumeFoundation(f.brain.id, f.foundation)).rejects.toBe(f.boundary);
+    const [method, params, timeout] = f.request.mock.calls[0]!;
+    expect(method).toBe("create");
+    expect([f.initialTimeout, timeout]).toEqual([ENGINE_REQUEST_NO_DEADLINE, ENGINE_REQUEST_NO_DEADLINE]);
+    expect(params).toMatchObject({ config: f.brain.config, nativeArchitecture: f.brain.config.nativeArchitecture });
+    expect(f.budgetsAtDispatch[0]).toBeGreaterThan(0);
+  });
 
 it("re-admits a no-Root Ultra foundation with its recorded geometry and Main-owned current source bytes", async () => {
   const f = await pendingUltraFixture(), plan = vi.spyOn(f.planner, "plan");

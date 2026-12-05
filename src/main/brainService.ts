@@ -8799,10 +8799,10 @@ export class BrainService {
     const resourceSelection = await this.admitRuntimePlan(brain.id, brain.config, memoryPlan);
     try {
       const createContext = this.miniBuildTrainingSpillContext(brain, memoryPlan, buildConfig);
-      // Mini's first curriculum and format-3 Ultra's native construction can
-      // exceed the ordinary Build RPC deadline. Their selected worker,
-      // resource guards and initializing document retain the operation.
-      const timeout = selectedMini || brain.config.nativeArchitecture?.formatVersion === 3 ? ENGINE_REQUEST_NO_DEADLINE : 300_000;
+      // Native construction and first learning have no architecture-specific
+      // wall-clock limit. The selected worker, resource guards, explicit Stop
+      // and initializing document retain the operation until it settles.
+      const timeout = ENGINE_REQUEST_NO_DEADLINE;
       const workerSummary = onBuildEvent
         ? await this.engine.requestStream("create", createParams, onBuildEvent, timeout, undefined, undefined, "foreground", createContext)
         : await this.engine.request("create", createParams, timeout, undefined, "foreground", createContext);
@@ -8989,8 +8989,7 @@ export class BrainService {
       storagePath
     };
     let workerSummary: unknown;
-    const timeout = brain.config.nativeArchitecture?.formatVersion === 8 || brain.config.nativeArchitecture?.formatVersion === 3
-      ? ENGINE_REQUEST_NO_DEADLINE : 300_000;
+    const timeout = ENGINE_REQUEST_NO_DEADLINE;
     try {
       const createContext = retryPlan ? this.miniBuildTrainingSpillContext(brain, retryPlan, buildConfig) : undefined;
       workerSummary = onBuildEvent
@@ -16393,7 +16392,7 @@ export class RuntimeJobManager extends EventEmitter {
   async wait(
     jobId: string,
     signal?: AbortSignal,
-    timeoutMs = 600_000
+    timeoutMs = 0
   ): Promise<RuntimeJob> {
     const terminal = new Set<RuntimeJob["state"]>([
       "complete",
