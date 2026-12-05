@@ -89,11 +89,12 @@ class _DarwinFamilyChanged(ValueError):
 
 class _DarwinProcessProbeError(OSError):
     """Closed numeric evidence from one failed native read; never an admission."""
-    def __init__(self, pid, error, received, expected, root_pid, present=-1):
+    def __init__(self, pid, error, received, expected, root_pid, present=-1, *, observed_rows=None):
         super().__init__("Darwin managed identity/residency is unavailable")
         self.failed_pid, self.probe_errno = pid, error
         self.received_bytes, self.expected_bytes = received, expected
         self.is_root, self.is_required, self.present = pid == root_pid, None, present
+        self.observed_rows = observed_rows or {}
 
 
 def observe_managed_memory(root_pid: int, *, required_pids=(),
@@ -140,7 +141,20 @@ def observe_managed_memory(root_pid: int, *, required_pids=(),
             return ManagedMemoryInventory(root_pid, result, presence)
         except _DarwinProcessProbeError as failed:
             failed.is_required = failed.failed_pid in required
-            raise  # Evidence only: present/denied/ABI/required failures never gain a retry.
+            if (darwin and not failed.is_required and not failed.is_root and failed.probe_errno == errno.ESRCH
+                    and failed.received_bytes == 0 and failed.present == 1):
+                # Darwin can enumerate an exited child until Main reaps it.
+                # Preserve required identities, discard every RSS row, and give
+                # that separate parent a short chance to reap before BOTH new
+                # passes. No unread PID can enter an accepted frame.
+                same_required(failed.observed_rows, complete=False)
+                if attempt + 1 >= MAX_DARWIN_ATTEMPTS:
+                    raise
+                within_window()
+                time.sleep(min(.005 * (attempt + 1), max(0., deadline - now())))
+                within_window()
+                continue
+            raise  # errno0-present, denied, ABI and required failures retain their veto.
         except _DarwinFamilyChanged as changed:
             same_required(changed.observed_rows, complete=False)
             if changed.missing_pid in required:
@@ -277,7 +291,7 @@ def _darwin_pass(root_pid: int, within_window) -> ObservationPass:
                 present = int(pid in pids(1, 0))
                 if not present:
                     raise _DarwinFamilyChanged(missing_pid=pid, observed_rows=rows)
-            raise _DarwinProcessProbeError(pid, error, received, size, root_pid, present)
+            raise _DarwinProcessProbeError(pid, error, received, size, root_pid, present, observed_rows=rows)
         within_window()
         if info.bsd.pid != pid or expected_parent is not None and info.bsd.parent_pid != expected_parent:
             raise ValueError("Darwin managed process parent/incarnation changed")

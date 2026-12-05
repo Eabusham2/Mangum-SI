@@ -32,7 +32,7 @@ class NumericDarwin:
         if pid == 10: self.root_reads += 1
         if pid == self.failed_pid and self.mode != "between-passes":
             if self.mode in {"exit", "permission"}: self.alive.discard(pid)
-            ctypes.set_errno(errno.EPERM if self.mode == "permission" else errno.ESRCH)
+            ctypes.set_errno(errno.EPERM if self.mode == "permission" else 0 if self.mode == "zero-present" else errno.ESRCH)
             return size - 1 if self.mode == "short" else 0
         info = pointer._obj
         info.bsd.pid, info.bsd.parent_pid = pid, 1 if pid == 10 else 10
@@ -61,8 +61,8 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
         self.assertEqual(result.rows[10].rss_bytes, 400)
         self.assertEqual(library.root_reads, 4)
 
-    def test_present_unread_pid_permission_and_abi_failures_are_not_retried(self):
-        for mode in ("present", "permission", "short"):
+    def test_present_zero_errno_pid_permission_and_abi_failures_are_not_retried(self):
+        for mode in ("zero-present", "permission", "short"):
             with self.subTest(mode=mode):
                 library = NumericDarwin(mode)
                 with patch.object(M, "_darwin_api", return_value=library):
@@ -72,7 +72,7 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
                 self.assertEqual(library.queries[12], 1)
 
     def test_native_probe_failure_retains_numeric_pid_errno_sizes_and_required_relation(self):
-        for mode in ("present", "permission", "short"):
+        for mode in ("zero-present", "permission", "short"):
             for pid in (10, 11, 12):
                 with self.subTest(mode=mode, pid=pid):
                     library = NumericDarwin(mode, failed_pid=pid)
@@ -82,13 +82,47 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
                     error = failed.exception
                     expected = ctypes.sizeof(M._DarwinInfo)
                     self.assertEqual(getattr(error, "failed_pid", None), pid)
-                    self.assertEqual(error.probe_errno, errno.EPERM if mode == "permission" else errno.ESRCH)
+                    self.assertEqual(error.probe_errno, errno.EPERM if mode == "permission" else 0 if mode == "zero-present" else errno.ESRCH)
                     self.assertEqual(error.received_bytes, expected - 1 if mode == "short" else 0)
                     self.assertEqual(error.expected_bytes, expected)
                     self.assertEqual(error.is_root, pid == 10)
                     self.assertEqual(error.is_required, pid in (10, 11))
-                    self.assertEqual(error.present, 1 if mode == "present" and pid != 10 else -1)
+                    self.assertEqual(error.present, 1 if mode == "zero-present" and pid != 10 else -1)
                     self.assertEqual(library.root_reads, 1)
+
+    def test_enumerated_esrch_descendant_yields_for_reaping_then_reobserves_complete_fresh_pair(self):
+        library, waits = NumericDarwin("present"), []
+        def reap(delay):
+            waits.append(delay); library.alive.remove(12)
+        with patch.object(M, "_darwin_api", return_value=library), patch.object(M.time, "sleep", side_effect=reap):
+            result = M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+        self.assertEqual(set(result.rows), {10, 11})
+        self.assertNotIn(12, result.present_pids)
+        self.assertEqual(result.rows[10].rss_bytes, 300)
+        self.assertEqual(library.root_reads, 3)
+        self.assertEqual(library.queries[12], 1)
+        self.assertEqual(waits, [.005])
+
+    def test_persistent_enumerated_esrch_descendant_is_never_dropped_or_accepted(self):
+        library, waits = NumericDarwin("present"), []
+        with patch.object(M, "_darwin_api", return_value=library), patch.object(M.time, "sleep", side_effect=waits.append):
+            with self.assertRaises(OSError) as failed:
+                M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+        self.assertEqual(failed.exception.failed_pid, 12)
+        self.assertEqual(failed.exception.present, 1)
+        self.assertEqual(library.root_reads, 3)
+        self.assertEqual(library.queries[12], 3)
+        self.assertEqual(waits, [.005, .01])
+
+    def test_enumerated_esrch_required_root_or_worker_never_gains_a_retry(self):
+        for pid in (10, 11):
+            with self.subTest(pid=pid):
+                library = NumericDarwin("present", failed_pid=pid)
+                with patch.object(M, "_darwin_api", return_value=library), patch.object(M.time, "sleep") as wait:
+                    with self.assertRaises(OSError):
+                        M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+                self.assertEqual(library.root_reads, 1)
+                wait.assert_not_called()
 
     def test_required_root_or_worker_disappearance_cannot_be_retried_as_a_smaller_family(self):
         for pid in (10, 11):
