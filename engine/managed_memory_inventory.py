@@ -58,6 +58,13 @@ class ManagedMemoryInventory:
     present_pids: FrozenSet[int]
 
 
+class _ProcessPresenceChanged(ValueError):
+    """Valid numeric rows missing from the bounding presence observations."""
+    def __init__(self, rows, missing_pids):
+        super().__init__("managed process identity/residency is invalid")
+        self.observed_rows, self.missing_pids = rows, frozenset(missing_pids)
+
+
 def _validate_pass(observation: ObservationPass, root_pid: int) -> None:
     rows, present = observation.rows, observation.present_pids
     if not rows or len(rows) > MAX_ROWS or len(present) > MAX_ROWS or root_pid not in rows:
@@ -68,8 +75,7 @@ def _validate_pass(observation: ObservationPass, root_pid: int) -> None:
     for pid, row in rows.items():
         if (not valid_pid(pid) or pid != row.pid or type(row.parent_pid) is not int
                 or not 0 <= row.parent_pid <= MAX_PID or type(row.rss_bytes) is not int
-                or not 0 <= row.rss_bytes <= (1 << 53) - 1 or not valid_birth(row.birth_token)
-                or pid not in present):
+                or not 0 <= row.rss_bytes <= (1 << 53) - 1 or not valid_birth(row.birth_token)):
             raise ValueError("managed process identity/residency is invalid")
         if pid != root_pid: children.setdefault(row.parent_pid, []).append(pid)
     pending, seen = [root_pid], set()
@@ -79,6 +85,9 @@ def _validate_pass(observation: ObservationPass, root_pid: int) -> None:
         seen.add(pid); pending.extend(children.get(pid, ()))
     if seen != set(rows):
         raise ValueError("managed process is outside the trusted main family")
+    missing = set(rows) - present
+    if missing:
+        raise _ProcessPresenceChanged(rows, missing)
 
 
 class _DarwinFamilyChanged(ValueError):
@@ -148,6 +157,22 @@ def observe_managed_memory(root_pid: int, *, required_pids=(),
             if len(presence) > MAX_ROWS:
                 raise ValueError("managed process presence inventory exceeds its envelope")
             return ManagedMemoryInventory(root_pid, result, presence)
+        except _ProcessPresenceChanged as changed:
+            if not darwin:
+                raise
+            same_required(changed.observed_rows)
+            if changed.missing_pids & required:
+                raise ValueError("a required managed process is absent") from changed
+            # A short-lived child can be born after the opening global PID
+            # list, fully read during the family walk, then exit before the
+            # closing list. Every row above passed numeric/ancestry validation,
+            # but this frame is still unusable. Discard all its RSS and require
+            # a complete new pair; never add the absent PID to presence.
+            retry = _DarwinFamilyChanged(observed_rows=changed.observed_rows)
+            retry.measurement_retryable = True
+            if attempt + 1 >= MAX_DARWIN_ATTEMPTS:
+                raise retry from changed
+            within_window()
         except _DarwinProcessProbeError as failed:
             failed.is_required = failed.failed_pid in required
             if (darwin and not failed.is_required and not failed.is_root and failed.probe_errno == errno.ESRCH

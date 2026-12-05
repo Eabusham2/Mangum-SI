@@ -23,7 +23,7 @@ class NumericDarwin:
         if flavor == 1:
             self.presence_reads += 1
             if self.mode == "between-passes" and self.presence_reads == 3: self.alive.remove(12)
-            values = self.alive
+            values = self.alive - {self.failed_pid} if self.mode == "presence-gap" else self.alive
         else: values = (self.alive - {10}) if parent == 10 else set()
         for index, pid in enumerate(sorted(values)): buffer[index] = pid
         return len(values) * ctypes.sizeof(ctypes.c_int)
@@ -33,7 +33,7 @@ class NumericDarwin:
             self.alive.add(self.failed_pid)
         self.queries[pid] = self.queries.get(pid, 0) + 1
         if pid == 10: self.root_reads += 1
-        if pid == self.failed_pid and self.mode != "between-passes":
+        if pid == self.failed_pid and self.mode not in {"between-passes", "presence-gap"}:
             if self.mode in {"exit", "permission", "partial-exits"}: self.alive.discard(pid)
             ctypes.set_errno(errno.EPERM if self.mode == "permission" else 0 if self.mode == "zero-present" else errno.ESRCH)
             return size - 1 if self.mode == "short" else 0
@@ -41,6 +41,9 @@ class NumericDarwin:
         info.bsd.pid, info.bsd.parent_pid = pid, 1 if pid == 10 else 10
         info.bsd.start_seconds, info.bsd.start_microseconds = 1700000000 + pid, 1
         info.task.resident = self.root_reads * 100 if pid == 10 else 200
+        if self.mode == "presence-gap" and pid == self.failed_pid:
+            self.alive.discard(pid)
+            info.task.resident = 0  # A fully read retired child, never an RSS fallback.
         return size
 
 
@@ -63,6 +66,57 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
         self.assertNotIn(12, result.present_pids)
         self.assertEqual(result.rows[10].rss_bytes, 400)
         self.assertEqual(library.root_reads, 4)
+
+    def test_child_born_and_retired_between_presence_reads_requires_a_fresh_complete_pair(self):
+        library = NumericDarwin("presence-gap")
+        with patch.object(M, "_darwin_api", return_value=library):
+            result = M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+        self.assertEqual(set(result.rows), {10, 11})
+        self.assertNotIn(12, result.present_pids)
+        self.assertEqual(result.rows[10].rss_bytes, 300)
+        self.assertEqual(result.rows[11].rss_bytes, 200)
+        self.assertEqual(library.root_reads, 3)
+        self.assertEqual(library.queries[12], 1)
+
+    def test_required_presence_gap_is_never_retried_as_a_smaller_family(self):
+        for pid in (10, 11, 12):
+            with self.subTest(pid=pid):
+                library = NumericDarwin("presence-gap", failed_pid=pid)
+                with patch.object(M, "_darwin_api", return_value=library):
+                    with self.assertRaises(ValueError) as failed:
+                        M.observe_managed_memory(10, required_pids=(10, 11, 12), pass_provider=M._darwin_pass)
+                self.assertEqual(library.root_reads, 1)
+                self.assertFalse(getattr(failed.exception, "measurement_retryable", False))
+
+    def test_presence_gap_cannot_hide_malformed_required_residency_or_identity(self):
+        for field in ("rss", "birth"):
+            with self.subTest(field=field):
+                calls = []
+                def provider(_root, within_window):
+                    within_window(); calls.append(None)
+                    rows = {pid: M.NumericProcessRow(pid, 1 if pid == 10 else 10,
+                        -1 if field == "rss" and pid == 10 else 100,
+                        "invalid" if field == "birth" and pid == 10 else f"darwin:{1700000000 + pid}:1")
+                        for pid in (10, 11, 12)}
+                    return M.ObservationPass(rows, frozenset((10, 11)))
+                with patch.object(M, "_darwin_pass", provider):
+                    with self.assertRaises(ValueError) as failed:
+                        M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=provider)
+                self.assertEqual(len(calls), 1)
+                self.assertFalse(getattr(failed.exception, "measurement_retryable", False))
+
+    def test_persistent_unrequired_presence_gaps_remain_unverified_and_bounded(self):
+        calls = []
+        def provider(_root, within_window):
+            within_window(); calls.append(None)
+            rows = {pid: M.NumericProcessRow(pid, 1 if pid == 10 else 10, 100, f"darwin:{1700000000 + pid}:1")
+                for pid in (10, 11, 12)}
+            return M.ObservationPass(rows, frozenset((10, 11)))
+        with patch.object(M, "_darwin_pass", provider):
+            with self.assertRaises(ValueError) as failed:
+                M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=provider)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(failed.exception.measurement_retryable)
 
     def test_present_zero_errno_pid_permission_and_abi_failures_are_not_retried(self):
         for mode in ("zero-present", "permission", "short"):
