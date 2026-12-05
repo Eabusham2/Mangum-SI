@@ -46,7 +46,9 @@ describe("never-born failed foundation shutdown", () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "omni-unborn-ledgers-")));
     try {
       await mkdir(join(directory, "engine/state/live-substrate-cache/session"), { recursive: true });
-      const files = ["conversation.sqlite3", "events.sqlite3", "events.sqlite3-wal", "events.sqlite3-shm"];
+      const files = ["conversation.sqlite3", "events.sqlite3", "events.sqlite3-wal", "events.sqlite3-shm",
+        "state/replay.sqlite3", "state/replay.sqlite3-wal", "state/replay.sqlite3-shm",
+        "state/working-memory.sqlite3", "state/working-memory.sqlite3-wal", "state/working-memory.sqlite3-shm"];
       for (const name of files) await writeFile(join(directory, "engine", name), "retained setup diagnostic");
       await shutdown.checkpointLearningBeforeQuit({ owners: async () => [{ id: "never-born" }],
         status: async () => { throw new Error("native execution metadata is not a regular file"); },
@@ -65,6 +67,16 @@ describe("never-born failed foundation shutdown", () => {
       const path = join(directory, "engine/events.sqlite3");
       if (kind === "directory") await mkdir(path);
       else { await writeFile(join(directory, "outside"), "outside"); await symlink(join(directory, "outside"), path); }
+      expect(await shutdown.neverBornFailedFoundationCanSkipShutdown(failedFoundation(), directory, () => false)).toBe(false);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it.each(["replay.sqlite3", "working-memory.sqlite3"])("does not follow a linked state/%s ledger", async name => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "omni-unborn-state-link-")));
+    try {
+      await mkdir(join(directory, "engine/state"), { recursive: true });
+      await writeFile(join(directory, "outside"), "outside");
+      await symlink(join(directory, "outside"), join(directory, "engine/state", name));
       expect(await shutdown.neverBornFailedFoundationCanSkipShutdown(failedFoundation(), directory, () => false)).toBe(false);
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
