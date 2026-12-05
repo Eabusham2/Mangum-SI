@@ -27,6 +27,13 @@ if ($ExpectedSigningText -notin @("0", "1")) {
 }
 $ExpectedSigned = $ExpectedSigningText -eq "1"
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+$PackageMetadata = Get-Content -LiteralPath (Join-Path $RepoRoot "package.json") -Raw | ConvertFrom-Json
+$ProductName = [string]$PackageMetadata.build.productName
+if (-not (
+  ($PackageMetadata.name -ceq "magnum-ai" -and $ProductName -ceq "Magnum AI" -and $PackageMetadata.build.appId -ceq "ai.magnum.studio") -or
+  ($PackageMetadata.name -ceq "omni-agi-studio" -and $ProductName -ceq "Omni AGI Studio" -and $PackageMetadata.build.appId -ceq "ai.omniagi.studio")
+)) { throw "The package product identity is unsupported or inconsistent." }
+$DesktopExecutableName = "$ProductName.exe"
 $NativeCandidate = $ExpectedWorkerArch -ceq "arm64" -or $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT -or $env:OMNI_NATIVE_ARM64_WORKER_RECEIPT_SHA256
 $NativeCudaStage = $env:OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE
 $NativeSignedQualification = -not [string]::IsNullOrEmpty($env:OMNI_NATIVE_ARM64_SIGNED_COMMIT)
@@ -304,7 +311,7 @@ function Get-InstalledAppExecutable {
       Split-Path -Parent $WorkerPath
     )
   )
-  $Expected = Join-Path $WorkerAppRoot "Omni AGI Studio.exe"
+  $Expected = Join-Path $WorkerAppRoot $DesktopExecutableName
   $Matches = if (Test-Path -LiteralPath $Expected -PathType Leaf) {
     @((Get-Item -LiteralPath $Expected -Force))
   } else {
@@ -314,7 +321,7 @@ function Get-InstalledAppExecutable {
         -Recurse `
         -Force `
         -File `
-        -Filter "Omni AGI Studio.exe"
+        -Filter $DesktopExecutableName
     )
   }
   if ($Matches.Count -ne 1) {
@@ -323,7 +330,7 @@ function Get-InstalledAppExecutable {
         ForEach-Object { $_.FullName.Substring($InstallRoot.Length) }
     )
     throw (
-      "Installed package must contain exactly one Omni AGI Studio.exe; found " +
+      "Installed package must contain exactly one $DesktopExecutableName; found " +
       "$($Matches.Count). Installed executables: " +
       ($InstalledExecutables -join ", ")
     )
@@ -394,10 +401,10 @@ try {
   $ZipMiniCuda = Get-MiniCudaSidecar $ZipWorkers[0]
   $ZipNativeCandidate = Get-NativeArm64CandidateRecord $ZipWorkers[0]
   $ZipApps = @(
-    Get-ChildItem -Path $ZipRoot -Recurse -Force -File -Filter "Omni AGI Studio.exe"
+    Get-ChildItem -Path $ZipRoot -Recurse -Force -File -Filter $DesktopExecutableName
   )
   if ($ZipApps.Count -ne 1) {
-    throw "ZIP package must contain exactly one Omni AGI Studio.exe."
+    throw "ZIP package must contain exactly one $DesktopExecutableName."
   }
   $ZipAppArch = Get-PeArchitecture -Path $ZipApps[0].FullName
   if ($ZipAppArch -ne $Arch) {

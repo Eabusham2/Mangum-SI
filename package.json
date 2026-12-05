@@ -1,7 +1,7 @@
 {
-  "name": "omni-agi-studio",
+  "name": "magnum-ai",
   "version": "3.0.1",
-  "description": "A cross-platform studio for building persistent, adaptive OmniCortex research models.",
+  "description": "Magnum AI — a cross-platform workspace for persistent, adaptive AI research.",
   "main": "out/main/index.js",
   "author": "Omni-AGI contributors",
   "homepage": "https://github.com/Eabusham2/Omni-AGI",
@@ -66,8 +66,9 @@
     "vitest": "^3.2.4"
   },
   "build": {
-    "appId": "ai.omniagi.studio",
-    "productName": "Omni AGI Studio",
+    "appId": "ai.magnum.studio",
+    "productName": "Magnum AI",
+    "icon": "build/magnum-icon.svg",
     "asar": true,
     "afterPack": "./scripts/portable-runtime-after-pack.cjs",
     "directories": {
@@ -81,6 +82,7 @@
       "THIRD_PARTY_NOTICES.md"
     ],
     "extraResources": [
+      { "from": "build/magnum-icon.svg", "to": "magnum-icon.svg" },
       { "from": "scripts/desktop-update-posix.cjs", "to": "tools/desktop-update-posix.cjs" },
       { "from": "scripts/desktop-update-windows-portable.ps1", "to": "tools/desktop-update-windows-portable.ps1" },
       {
@@ -131,7 +133,7 @@
       }
     ],
     "win": {
-      "icon": "build/icon.svg",
+      "icon": "build/magnum-icon.svg",
       "target": [
         "nsis",
         "zip"
@@ -142,12 +144,12 @@
       "sign": "./scripts/mac-native-kernel-sign.cjs",
       "category": "public.app-category.developer-tools",
       "extendInfo": {
-        "NSLocationUsageDescription": "Omni AGI Studio requests a single device location only when you approve the Location / GPS tool. Its accuracy and timestamp are shown with the result.",
-        "NSMicrophoneUsageDescription": "Omni AGI Studio uses the microphone only after you start dictation or a voice call.",
-        "NSCameraUsageDescription": "Omni AGI Studio uses the camera only after you start Live Perception, for visible and cancellable neural observation.",
-        "NSScreenCaptureUsageDescription": "Omni AGI Studio captures a screen only after you select it for visible and cancellable neural observation.",
-        "NSAppleEventsUsageDescription": "Omni AGI Studio sends keyboard input only when a brain action is permitted and visible in the action trace.",
-        "NSSpeechRecognitionUsageDescription": "Omni AGI Studio uses speech recognition when you dictate text or start a voice call; unavailable recognizers are never simulated."
+        "NSLocationUsageDescription": "Magnum AI requests a single device location only when you approve the Location / GPS tool. Its accuracy and timestamp are shown with the result.",
+        "NSMicrophoneUsageDescription": "Magnum AI uses the microphone only after you start dictation or a voice call.",
+        "NSCameraUsageDescription": "Magnum AI uses the camera only after you start Live Perception, for visible and cancellable neural observation.",
+        "NSScreenCaptureUsageDescription": "Magnum AI captures a screen only after you select it for visible and cancellable neural observation.",
+        "NSAppleEventsUsageDescription": "Magnum AI sends keyboard input only when a brain action is permitted and visible in the action trace.",
+        "NSSpeechRecognitionUsageDescription": "Magnum AI uses speech recognition when you dictate text or start a voice call; unavailable recognizers are never simulated."
       },
       "target": [
         "dmg",
@@ -171,8 +173,8 @@
         "tar.gz"
       ],
       "artifactName": "${productName}-${version}-Linux-${arch}.${ext}",
-      "executableName": "omni-agi-studio",
-      "synopsis": "Persistent adaptive OmniCortex research studio",
+      "executableName": "magnum-ai",
+      "synopsis": "Magnum AI workspace for persistent adaptive research",
       "maintainer": "Omni-AGI contributors",
       "vendor": "Omni-AGI contributors"
     },
@@ -190,7 +192,7 @@
       "useZip": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "Omni AGI Studio"
+      "shortcutName": "Magnum AI"
     }
   }
 }

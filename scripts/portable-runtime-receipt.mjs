@@ -3,8 +3,12 @@ import { constants, createReadStream } from "node:fs";
 import { lstat, mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, normalize } from "node:path";
 import { createRequire } from "node:module";
-import { POSIX_PORTABLE_LAYOUT, posixPortableArchitecture, posixPortablePaths } from "../src/main/portableRuntimeNative.mjs";
+import { POSIX_PORTABLE_LAYOUT, portableProductFromPackage, posixPortableArchitecture, posixPortablePaths } from "../src/main/portableRuntimeNative.mjs";
 const require = createRequire(import.meta.url);
+function packagedProduct(path) {
+  const { extractFile } = require("@electron/asar");
+  return portableProductFromPackage(JSON.parse(extractFile(path, "package.json", false).toString("utf8")));
+}
 function verifyCompiledPortableProtocol(path, additionalFragments = []) {
   // Inspect actual packaged bytes, never execute their JavaScript. This is a
   // stale-build guard, not behavioral or signed attestation.
@@ -33,18 +37,19 @@ async function peArchitecture(path) {
 }
 export async function writeWindowsPortableRuntimeReceipt({ directory, architecture, version, sourceCommit = null, expectedWorkerArchitecture }) {
   if (!["x64", "arm64"].includes(architecture) || !/^\d+\.\d+\.\d+$/.test(version) || sourceCommit !== null && !/^[a-f0-9]{40}$/.test(sourceCommit)) throw new Error("Invalid portable runtime build identity.");
-  const desktop = await peArchitecture(join(directory, "Omni AGI Studio.exe"));
+  const path = join(directory, "resources", "app.asar"), info = await lstat(path);
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error("Portable runtime requires a regular packaged app.asar.");
+  const product = packagedProduct(path);
+  const desktop = await peArchitecture(join(directory, product.windowsExe));
   if (desktop !== architecture) throw new Error("Portable runtime desktop architecture differs from its package.");
   const workerArchitecture = await peArchitecture(join(directory, "resources", "engine-runtime", "omni-engine.exe"));
   if (expectedWorkerArchitecture !== undefined && workerArchitecture !== expectedWorkerArchitecture) {
     throw new Error(`Windows package expected ${expectedWorkerArchitecture} worker but found ${workerArchitecture}.`);
   }
-  const path = join(directory, "resources", "app.asar"), info = await lstat(path);
-  if (!info.isFile() || info.isSymbolicLink()) throw new Error("Portable runtime requires a regular packaged app.asar.");
   if (verifyCompiledPortableProtocol(path).version !== version) throw new Error("Packaged portable main version differs from the package build.");
   const digest = createHash("sha256"); for await (const chunk of createReadStream(path)) digest.update(chunk);
   const receipt = { format: "omni-portable-runtime", version: 1, portableProtocol: 1, appVersion: version, sourceCommit,
-    platform: "win32", architecture, workerArchitecture, executable: "Omni AGI Studio.exe",
+    platform: "win32", architecture, workerArchitecture, executable: product.windowsExe,
     appAsar: { path: "resources/app.asar", bytes: info.size, sha256: digest.digest("hex") } };
   await writeFile(join(directory, "resources", "portable-runtime.json"), `${JSON.stringify(receipt)}\n`, { flag: "wx", mode: 0o600 });
   return receipt;
@@ -53,19 +58,22 @@ export async function verifyWindowsPortableRuntimeReceipt({ directory, version, 
   const path = join(directory, "resources", "portable-runtime.json"), info = await lstat(path);
   if (!info.isFile() || info.isSymbolicLink() || info.size > 4096) throw new Error("Portable runtime receipt must be a small regular file.");
   const receipt = JSON.parse(await readFile(path, "utf8"));
-  if (receipt.format !== "omni-portable-runtime" || receipt.version !== 1 || receipt.portableProtocol !== 1 || receipt.platform !== "win32" || receipt.executable !== "Omni AGI Studio.exe" || !["x64", "arm64"].includes(receipt.architecture) || !["x64", "arm64"].includes(receipt.workerArchitecture) || version !== undefined && receipt.appVersion !== version || receipt.appAsar?.path !== "resources/app.asar") throw new Error("Unsupported portable runtime receipt.");
+  if (receipt.format !== "omni-portable-runtime" || receipt.version !== 1 || receipt.portableProtocol !== 1 || receipt.platform !== "win32" || !["Omni AGI Studio.exe", "Magnum AI.exe"].includes(receipt.executable) || !["x64", "arm64"].includes(receipt.architecture) || !["x64", "arm64"].includes(receipt.workerArchitecture) || version !== undefined && receipt.appVersion !== version || receipt.appAsar?.path !== "resources/app.asar") throw new Error("Unsupported portable runtime receipt.");
   if (receipt.sourceCommit !== null && (typeof receipt.sourceCommit !== "string" || !/^[a-f0-9]{40}$/.test(receipt.sourceCommit)) || sourceCommit !== undefined && (!/^[a-f0-9]{40}$/.test(sourceCommit) || receipt.sourceCommit !== sourceCommit)) throw new Error("Portable runtime source commit differs from the verified package commit.");
-  if (await peArchitecture(join(directory, receipt.executable)) !== receipt.architecture || await peArchitecture(join(directory, "resources", "engine-runtime", "omni-engine.exe")) !== receipt.workerArchitecture) throw new Error("Portable runtime PE architecture differs from its receipt.");
   const asar = join(directory, "resources", "app.asar"), asarInfo = await lstat(asar), digest = createHash("sha256");
   if (!asarInfo.isFile() || asarInfo.isSymbolicLink() || asarInfo.size !== receipt.appAsar.bytes) throw new Error("Portable runtime ASAR size differs from its receipt.");
   for await (const chunk of createReadStream(asar)) digest.update(chunk);
   if (digest.digest("hex") !== receipt.appAsar.sha256 || verifyCompiledPortableProtocol(asar).version !== receipt.appVersion) throw new Error("Portable runtime ASAR differs from its sealed receipt.");
+  if (receipt.executable !== packagedProduct(asar).windowsExe) throw new Error("Portable runtime receipt changes its packaged product identity.");
+  if (await peArchitecture(join(directory, receipt.executable)) !== receipt.architecture || await peArchitecture(join(directory, "resources", "engine-runtime", "omni-engine.exe")) !== receipt.workerArchitecture) throw new Error("Portable runtime PE architecture differs from its receipt.");
   return { portableProtocol: 1, appVersion: receipt.appVersion, sourceCommit: receipt.sourceCommit, desktopArchitecture: receipt.architecture, workerArchitecture: receipt.workerArchitecture,
     runtimeReceiptVerified: true, selectedInstanceTested: false, destinationReservationTested: false, neuralAcceptanceTested: false };
 }
 
 async function inspectPosixPortableRuntime({ directory, platform, architecture, version }) {
-  const { resources, executable } = posixPortablePaths(platform);
+  const { resources } = posixPortablePaths(platform);
+  const product = packagedProduct(join(directory, resources, "app.asar"));
+  const { executable } = posixPortablePaths(platform, product.productName);
   if (!["x64", "arm64"].includes(architecture) || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error("Invalid POSIX portable build identity.");
   const worker = `${resources}/engine-runtime/omni-engine`;
   const workerArchitecture = await posixPortableArchitecture(join(directory, worker), platform);
@@ -99,18 +107,19 @@ export async function writePosixPortableRuntimeReceipt({ directory, platform, ar
 }
 
 export async function verifyPosixPortableRuntimeReceipt({ directory, platform, architecture, version, sourceCommit }) {
-  const { resources, executable, receipt } = posixPortablePaths(platform);
+  const { resources, receipt } = posixPortablePaths(platform);
   const path = join(directory, receipt), info = await lstat(path);
   if (!info.isFile() || info.isSymbolicLink() || info.size > 4096) throw new Error("Portable runtime receipt must be a small regular file.");
   const row = JSON.parse(await readFile(path, "utf8"));
   if (row.format !== "omni-portable-runtime" || row.version !== 1 || row.portableProtocol !== 1 || row.runtimeLayout !== POSIX_PORTABLE_LAYOUT ||
-      row.platform !== platform || row.executable !== executable || row.architecture !== architecture || row.appVersion !== version ||
+      row.platform !== platform || ![posixPortablePaths(platform).executable, posixPortablePaths(platform, "Magnum AI").executable].includes(row.executable) || row.architecture !== architecture || row.appVersion !== version ||
       row.appAsar?.path !== `${resources}/app.asar`) throw new Error("Unsupported POSIX portable runtime receipt.");
   if ((row.sourceCommit !== null && !/^[a-f0-9]{40}$/.test(row.sourceCommit)) ||
       (sourceCommit !== undefined && row.sourceCommit !== sourceCommit)) throw new Error("Portable runtime source commit differs from the verified package commit.");
   const asarInfo = await lstat(join(directory, row.appAsar.path));
   if (!asarInfo.isFile() || asarInfo.isSymbolicLink() || asarInfo.size !== row.appAsar.bytes) throw new Error("Portable runtime ASAR size differs from its receipt.");
   const actual = await inspectPosixPortableRuntime({ directory, platform, architecture, version });
+  if (actual.executable !== row.executable) throw new Error("Portable runtime receipt changes its packaged product identity.");
   if (actual.workerArchitecture !== row.workerArchitecture) throw new Error("Portable runtime worker architecture differs from its receipt.");
   if (actual.runtimeTransitionProtocol !== row.runtimeTransitionProtocol) throw new Error("Portable runtime recovery protocol differs from its packaged code.");
   if (actual.appAsar.sha256 !== row.appAsar.sha256) throw new Error("Portable runtime ASAR differs from its sealed receipt.");

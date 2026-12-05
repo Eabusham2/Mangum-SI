@@ -1,12 +1,21 @@
-# Omni AGI Studio v3
+# Magnum AI
 
-Build a personal AI, teach it from your own material, and keep working with it in one continuous conversation.
+Your own AI, with room to remember, learn, and grow with you.
 
-Omni AGI Studio is a desktop app for Windows, macOS, and Linux. Each **brain** is a saved OmniCortex model with its own learned state, conversation, files, and settings.
+Choose **Add AI**, give it a name, and let Magnum check your device. Memory, storage, and processing are configured automatically. New AIs start with the small built-in learning pack, without extra dataset downloads. They begin as new models, not pretrained experts; useful abilities depend on their learning and your hardware.
 
-Omni is research software. You're training a new model, not opening a chat with a pretrained assistant. A new brain needs training, and its responses and generated media depend on its learning and available hardware.
+Keep talking in one ongoing conversation. Open **About you** to share personal details or notes, and **Teach** to learn from files, folders, or websites. **Help** explains the essentials. Extra controls and connections are tucked under **More**.
 
-[Get started](docs/v2/USER_GUIDE.md) · [Downloads](https://github.com/Eabusham2/Omni-AGI/releases) · [Documentation](docs/README.md)
+**System prompt** is optional and on by default. It teaches conduct guidance into the AI rather than adding a reversible chat instruction. **Turning it off cannot undo learned changes.** Restoring a backup made before teaching also discards subsequent learning. Guidance supports intended behavior; it cannot guarantee safety or establish or rule out consciousness. Device permissions remain separate.
+
+Export a complete current **.omni** file to move an AI between Magnum and Omni. Import can add a new AI or offer to replace an unloaded one after the new file validates. Removal requires confirmation; cancel to keep both. Imports also offer optional guidance training. Exports may contain private conversations and files.
+
+Magnum keeps its application data separate from Omni. This source branch does not include a published Magnum installer or a configured Magnum update feed; it will not install an Omni update over Magnum. See [running from source](docs/DEVELOPMENT.md). The detailed shared-engine manuals below use Omni terminology.
+
+[Documentation](docs/README.md) · [License](LICENSE.md) · [Contact](mailto:eabusham2@gmail.com)
+
+<details>
+<summary>Advanced engine and platform reference</summary>
 
 ## What you can do
 
@@ -126,3 +135,5 @@ See the [PolyForm Noncommercial License 1.0.0](LICENSE.md), [commercial licensin
 `desktop-app`, `windows`, `macos`, `linux`, `multimodal-learning`, `model-training`,
 `checkpoints`, `model-forking`, `content-addressed-storage`, `model-context-protocol`, `mcp`, `tool-permissions`,
 `plugin-sdk`, `sandboxed-artifacts`, `android-companion`, `ios-companion`, `streaming-archives`, `language-model`
+
+</details>

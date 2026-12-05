@@ -17,6 +17,12 @@ import {
 import { architectureChoiceLabel, brainArchitectureChoice } from "@shared/brainArchitecture";
 import { DEFAULT_MINI_BPW, miniArchitectureLabel, miniBpwForArchitecture, type MiniBpwPreset } from "@shared/miniBpw";
 import { BrainArchitectureSelector } from "./BrainArchitectureSelector";
+import { MagnumBuildWizard } from "./MagnumBuildWizard";
+import { MagnumImportedGuidance } from "./MagnumGuidanceChoice";
+import { MagnumHelp } from "./MagnumHelp";
+import magnumDiamond from "./assets/magnum/diamond-liquid-glass.svg";
+import magnumWhite from "./assets/magnum/diamond-white.svg";
+import magnumBlack from "./assets/magnum/diamond-black.svg";
 import { builderArchitectureRequest, builderResourcePlanRequestKey, currentBuilderResourcePlan, displayedBuilderDeviceSettings, observeBuilderHardwareProfile,
   type BuilderHardwareChoice, type BuilderResourcePlanResult } from "./builderArchitecture";
 import { builderStatsDisplay, rememberBuilderStats, type BuilderStatsHistory } from "./builderStatsDisplay";
@@ -518,10 +524,10 @@ const recipeMeta: Array<{
 ];
 
 const navItems: Array<{ id: WorkspaceView; label: string; icon: IconName }> = [
-  { id: "chat", label: "Conversation", icon: "chat" },
-  { id: "data", label: "Training & Evolution", icon: "database" },
-  { id: "map", label: "Brain map", icon: "brain" },
-  { id: "tools", label: "Tools & permissions", icon: "terminal" },
+  { id: "chat", label: "Chat", icon: "chat" },
+  { id: "data", label: "Teach", icon: "database" },
+  { id: "map", label: "Explore", icon: "brain" },
+  { id: "tools", label: "Permissions", icon: "terminal" },
   { id: "settings", label: "Settings", icon: "settings" }
 ];
 
@@ -696,10 +702,11 @@ function Button({
 
 function BrandMark({ size = 30 }: { size?: number }) {
   return (
-    <span className="brand-mark" style={{ width: size, height: size }} aria-hidden="true">
-      <span className="brand-mark__orbit brand-mark__orbit--a" />
-      <span className="brand-mark__orbit brand-mark__orbit--b" />
-      <span className="brand-mark__core" />
+    <span className="magnum-mark" style={{ width: size, height: size }} aria-hidden="true">
+      {size >= 40 ? <img src={magnumDiamond} alt="" /> : <>
+        <img className="magnum-mark__light" src={magnumBlack} alt="" />
+        <img className="magnum-mark__dark" src={magnumWhite} alt="" />
+      </>}
     </span>
   );
 }
@@ -896,7 +903,7 @@ function AppearanceMenu({
           <header>
             <span>
               <strong>Appearance</strong>
-              <small>Choose how the studio looks. Brain identity and learning never change.</small>
+              <small>Make Magnum comfortable for you. Appearance does not change your AI’s learning.</small>
               <em>{activePackName} · {preferences.mode === "system" ? `Auto ${resolvedColorScheme}` : resolvedColorScheme}</em>
             </span>
             <button
@@ -926,7 +933,7 @@ function AppearanceMenu({
               }}
             >
               <span><strong>Acceleration</strong><small id="app-acceleration-description">
-                Use supported lossless speedups for local Omni work, including Best Work and forks. Applies to new work.
+                Use supported speedups without changing the AI’s output or learning. Applies to new work.
               </small></span>
               <i aria-hidden="true"><b /></i>
             </button>
@@ -1193,14 +1200,14 @@ function Titlebar({
     <header className="titlebar">
       <div className="titlebar__drag">
         <WorkspaceBackButton canNavigateBack={canBack} onBack={onBack} />
-        <button className="brand" onClick={onLibrary} aria-label="Open brain library">
+        <button className="brand" onClick={onLibrary} aria-label="Open your AIs">
           <BrandMark />
-          <span className="brand__name">Omni</span>
-          <span className="brand__studio">AGI Studio</span>
+          <span className="brand__name">Magnum</span>
+          <span className="brand__studio">AI</span>
         </button>
         <span className="titlebar__divider" />
         <div className="breadcrumbs" aria-label="Current location">
-          <span>{page === "library" ? "Brain Library" : page === "build" ? "Build a brain" : "Brain Library"}</span>
+          <span>{page === "build" ? "Add AI" : "Your AIs"}</span>
           {page === "workspace" && brain ? (
             <>
               <Icon name="arrow" size={13} />
@@ -1215,16 +1222,17 @@ function Titlebar({
             <span aria-hidden="true">Preview<span className="titlebar__preview-detail"> · no engine</span></span>
           </div>
         ) : <span aria-hidden="true" style={{ marginLeft: "auto" }} />}
+        <Button kind="ghost" icon="brain" onClick={onPersonalization} title="About you" aria-label="About you" className="titlebar__global-action"
+          aria-haspopup="dialog" aria-expanded={personalizationOpen}
+          aria-controls={personalizationOpen ? PERSONALIZATION_PANEL_ID : undefined}>About you</Button>
+        <Button kind="ghost" icon="sparkles" onClick={onGuide} title="Help getting started" aria-label="Help" className="titlebar__global-action">Help</Button>
+        <details className="magnum-more-menu"><summary aria-label="More options">•••</summary><div className="magnum-more-menu__body">
         <Button kind="ghost" icon="agents" onClick={onModelConnections} title="Model connections" aria-label="Model connections" className="titlebar__global-action"
           aria-haspopup="dialog" aria-expanded={modelConnectionsOpen}
           aria-controls={modelConnectionsOpen ? MODEL_CONNECTIONS_PANEL_ID : undefined}>Models</Button>
         <Button kind="ghost" icon="code" onClick={onAddons} title="Add-ons" aria-label="Add-ons" className="titlebar__global-action"
           aria-haspopup="dialog" aria-expanded={addonsOpen}
           aria-controls={addonsOpen ? APPLICATION_ADDONS_PANEL_ID : undefined}>Add-ons</Button>
-        <Button kind="ghost" icon="brain" onClick={onPersonalization} title="Personalization" aria-label="Personalization" className="titlebar__global-action"
-          aria-haspopup="dialog" aria-expanded={personalizationOpen}
-          aria-controls={personalizationOpen ? PERSONALIZATION_PANEL_ID : undefined}>Personalization</Button>
-        <Button kind="ghost" icon="sparkles" onClick={onGuide} title="Replay onboarding and demo tutorial" aria-label="Guide" className="titlebar__global-action">Guide</Button>
         {window.omni?.desktopUpdates ? <DesktopUpdateControls api={window.omni.desktopUpdates} /> : null}
         <AppearanceMenu
           preferences={appearance}
@@ -1237,6 +1245,7 @@ function Titlebar({
           onWorkspaceChange={onAppearanceWorkspaceChange}
           onNotificationsChange={onNotificationsChange}
         />
+        </div></details>
       </div>
     </header>
   );
@@ -1245,15 +1254,7 @@ function Titlebar({
 function EmptyVisual() {
   return (
     <div className="empty-visual" aria-hidden="true">
-      <span className="empty-visual__ring empty-visual__ring--one" />
-      <span className="empty-visual__ring empty-visual__ring--two" />
-      <span className="empty-visual__ring empty-visual__ring--three" />
-      <span className="empty-visual__center">
-        <BrandMark size={48} />
-      </span>
-      {Array.from({ length: 8 }).map((_, index) => (
-        <span key={index} className={`empty-visual__node empty-visual__node--${index + 1}`} />
-      ))}
+      <BrandMark size={240} />
     </div>
   );
 }
@@ -1270,6 +1271,7 @@ function LibraryPage({
   pendingImportId,
   onExport,
   onMerged,
+  onReplaceImported,
   portable,
   demo
 }: {
@@ -1279,11 +1281,12 @@ function LibraryPage({
   onDuplicate: (summaries: BrainSummary[]) => Promise<void>;
   onDelete: (summaries: BrainSummary[]) => void;
   onBuild: () => void;
-  onImport(selection: BrainImportSelection, operationId: string): Promise<void>;
+  onImport(selection: BrainImportSelection, operationId: string): Promise<BrainDocument | null>;
   importProgress?: BrainStorageOperationEvent;
   pendingImportId?: string;
   onExport: (summaries: BrainSummary[], mode?: BrainExportMode) => Promise<void>;
   onMerged: () => void;
+  onReplaceImported(imported: BrainDocument, target: Pick<BrainSummary, "id" | "name">): void;
   portable: Omit<Parameters<typeof PortableWorkspaceControls>[0], "api" | "desktopUpdates" | "summaries">;
   demo: boolean;
 }) {
@@ -1344,21 +1347,22 @@ function LibraryPage({
         <div className="library-hero__copy">
           <div className="eyebrow">
             <span className="eyebrow__line" />
-            Persistent intelligence, locally grown
+            Your own AI. A lasting connection.
           </div>
           <h1>
-            Build minds that
+            An AI that
             <br />
-            <span>keep becoming.</span>
+            <span>grows with you.</span>
           </h1>
           <p>
-            Create a private, adaptive intelligence whose experiences become pathways—not prompt history.
+            Talk, explore, and share a little about yourself. Keep one conversation with an AI that can remember and keep learning.
           </p>
           <div className="library-hero__actions">
             <Button kind="primary" icon="plus" onClick={onBuild} disabled={busy}>
-              Build a new brain
+              Add AI
             </Button>
             <BrainImportControl onImport={onImport} disabled={busy} api={window.omni?.brain}
+              replacementTargets={summaries} onReplaceImported={onReplaceImported}
               progress={importProgress} pendingOperationId={pendingImportId} />
           </div>
         </div>
@@ -1366,20 +1370,20 @@ function LibraryPage({
       </section>
 
       <section className="library-content">
-        <PortableWorkspaceControls api={window.omni?.portable} desktopUpdates={window.omni?.desktopUpdates} summaries={summaries} {...portable} />
-        <details className="brain-settings-disclosure"><summary>Server-hosted brains</summary><RemoteHostingControls page="library" disabled={busy} /></details>
+        <details className="brain-settings-disclosure magnum-library-advanced"><summary>Files, backups & portability</summary><PortableWorkspaceControls api={window.omni?.portable} desktopUpdates={window.omni?.desktopUpdates} summaries={summaries} {...portable} /></details>
+        <details className="brain-settings-disclosure magnum-library-advanced"><summary>Connect a server</summary><RemoteHostingControls page="library" disabled={busy} /></details>
         <div className="section-heading">
           <div>
-            <h2>Your brains</h2>
-            <p>{loading ? "Looking for saved brains…" : `${summaries.length} saved ${summaries.length === 1 ? "brain" : "brains"}`}</p>
+            <h2>Your AIs</h2>
+            <p>{loading ? "Finding your AIs…" : `${summaries.length} saved ${summaries.length === 1 ? "AI" : "AIs"}`}</p>
           </div>
           <div className="library-heading-actions"><label className="search-field">
             <Icon name="search" size={16} />
             <input
               value={query}
               onChange={(event) => { closeExportMenu(); setQuery(event.target.value); }}
-              placeholder="Search brains"
-              aria-label="Search brains"
+              placeholder="Find an AI"
+              aria-label="Find an AI"
             />
           </label>
           {summaries.length || selecting ? <Button disabled={busy} aria-pressed={selecting} onClick={() => {
@@ -1458,8 +1462,11 @@ function LibraryPage({
                   </div>
                   <div className="brain-card__identity">
                     <h3>{brain.name}</h3>
-                    <span>{architectureLabel} · {instanceKindLabel(brain)}{brain.activeMode ? " · Active Mode" : ""}</span>
+                    <span>{brain.activeMode ? "Learning with you" : "Your personal AI"}</span>
                   </div>
+                  <details className="magnum-model-details" onClick={event => event.stopPropagation()} onKeyDown={event => event.stopPropagation()}>
+                  <summary>Details</summary>
+                  <p>{architectureLabel} · {instanceKindLabel(brain)}</p>
                   <p className="brain-card__thought">
                     {instanceOriginDescription(brain)}
                   </p>
@@ -1501,10 +1508,11 @@ function LibraryPage({
                       </span>
                     </div>
                   )}
+                  </details>
                   <div className="brain-card__footer">
                     <span>{relativeTime(brain.updatedAt)}</span>
                     <span className="brain-card__open">
-                      {selecting ? selectedIds.has(brain.id) ? "Selected" : "Select brain" : <>Open mind <Icon name="arrow" size={14} /></>}
+                      {selecting ? selectedIds.has(brain.id) ? "Selected" : "Select AI" : <>Continue chat <Icon name="arrow" size={14} /></>}
                     </span>
                   </div>
                 </article>
@@ -1514,11 +1522,11 @@ function LibraryPage({
         ) : (
           <div className="library-empty">
             <BrandMark size={58} />
-            <h3>{query ? "No matching instances" : "This library is waiting for its first instance"}</h3>
-            <p>{query ? "Try a different name." : "Create one identity and let it keep learning."}</p>
+            <h3>{query ? "No matching AIs" : "Start something that stays with you."}</h3>
+            <p>{query ? "Try a different name." : "Add your AI. We’ll take care of the setup."}</p>
             {!query ? (
               <Button kind="primary" icon="plus" onClick={onBuild}>
-                Build a brain
+                Add AI
               </Button>
             ) : null}
           </div>
@@ -1541,6 +1549,29 @@ function LibraryPage({
       </section>
     </main>
   );
+}
+
+function MagnumImportGuidanceDialog({ brainId, onDismiss }: { brainId: string; onDismiss(): void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+    return () => { dialog.current?.close(); };
+  }, []);
+  return <dialog ref={dialog} className="magnum-help magnum-guidance-dialog" aria-label="Guidance for your imported AI"
+    onCancel={event => { event.preventDefault(); onDismiss(); }}>
+    <MagnumImportedGuidance brainId={brainId} api={window.omni} onPrepare={async () => {
+      const api = window.omni;
+      if (!api) throw new Error("Open the desktop app to teach this AI.");
+      const current = await api.brain.lifecycle(brainId);
+      if (current.resume || current.explicitResumeRequired || current.pausedJobIds.length || current.inheritedExecutions?.pending ||
+          current.inheritedExecutions?.rootMutationHeld || current.inheritedExecutions?.activeExecutionId || current.waitingFor ||
+          !["loaded", "unloaded"].includes(current.phase)) {
+        throw new Error("Open this AI and review its saved work before teaching guidance. Nothing was resumed.");
+      }
+      const state = await api.brain.load({ brainId });
+      if (state.phase !== "loaded") throw new Error(state.error?.message ?? "This AI needs more memory or attention before it can learn.");
+    }} onDismiss={onDismiss} />
+  </dialog>;
 }
 
 function DeleteInstanceDialog({
@@ -2853,17 +2884,17 @@ function WorkspaceShell({
         <button
           className="rail-library"
           onClick={onLibrary}
-          aria-label="Open brain library in a new tab"
+          aria-label="Open your AIs"
         >
           <Icon name="library" size={19} />
-          <span className="rail-label">Brain library</span>
+          <span className="rail-label">Your AIs</span>
         </button>
         <div className="rail-avatar" title={brain.name}>
           <BrandMark size={32} />
           <span />
         </div>
         <nav aria-label="Workspace">
-          {navItems.map((item) => (
+          {navItems.filter(item => item.id === "chat" || item.id === "data").map((item) => (
             <button
               key={item.id}
               className={view === item.id ? "is-active" : ""}
@@ -2874,6 +2905,11 @@ function WorkspaceShell({
               <span className="rail-label">{item.label}</span>
             </button>
           ))}
+          <details className="magnum-rail-more"><summary aria-label="More AI controls">•••<span className="rail-label">More</span></summary>
+            {navItems.filter(item => item.id !== "chat" && item.id !== "data").map(item => <button key={item.id}
+              className={view === item.id ? "is-active" : ""} onClick={() => onView(item.id)} aria-label={item.label}>
+              <Icon name={item.icon} size={19} /><span className="rail-label">{item.label}</span></button>)}
+          </details>
         </nav>
         <div className="workspace-rail__bottom">
           <button
@@ -6354,6 +6390,12 @@ function ChatWorkspace({
           </div>
         ) : null}
         <div className="chat-call-toolbar">
+          <button type="button" aria-expanded={callOpen} aria-controls={domId("chat-call-panel")}
+            onClick={() => setCallOpen(current => !current)} title="Voice, camera and screen sharing">
+            <Icon name="microphone" size={15} /> Call
+            {liveVoiceState?.enabled ? <i aria-label="Call active" /> : null}
+          </button>
+          <details className="magnum-chat-options"><summary>More</summary><div>
           <div className="chat-work-preferences" role="group" aria-label="Chat modes">
             <label title={turnActive ? "Change after the current reply finishes" : "Use extra computation on harder replies"}>
               <input type="checkbox" checked={brain.config.bestWorkEnabled ?? false}
@@ -6372,15 +6414,11 @@ function ChatWorkspace({
             onClick={() => setAgentsOpen(open => !open)} title="Helper agents, Omni forks and allocation">
             <Icon name="agents" size={15} /> Agents
           </button>
-          <button type="button" aria-expanded={callOpen} aria-controls={domId("chat-call-panel")}
-            onClick={() => setCallOpen(current => !current)} title="Voice, camera and screen sharing">
-            <Icon name="microphone" size={15} /> Call
-            {liveVoiceState?.enabled ? <i aria-label="Call active" /> : null}
-          </button>
           <button type="button" aria-expanded={captureOpen} aria-controls={domId("chat-capture-panel")}
             onClick={() => setCaptureOpen(current => !current)} title="Record recent and ongoing spontaneous imagination">
             <Icon name="video" size={15} /> Record
           </button>
+          </div></details>
         </div>
         {chatPreferenceStatus ? <p className="chat-preference-status" role="status" aria-live="polite">{chatPreferenceStatus}</p> : null}
         {window.omni?.agentForks ? <AgentResourceNotice brainId={brain.id} onOpenAllocation={() => onNavigate("settings")} onOpenMainBrain={onOpenMainBrain} /> : null}
@@ -6452,7 +6490,7 @@ function ChatWorkspace({
         </section>}>
         <div className="conversation__date">
           <span />
-          <time>Continuous conversation · started with this identity</time>
+          <time>Your ongoing conversation</time>
           <span />
         </div>
         <div className="message-stream-wrap">
@@ -9520,6 +9558,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
   const [importOperationId, setImportOperationId] = useState<string>();
   const [importProgress, setImportProgress] = useState<BrainStorageOperationEvent>();
   const [importBusy, setImportBusy] = useState(false);
+  const [importedGuidanceId, setImportedGuidanceId] = useState<string | null>(null);
   useEffect(() => window.omni?.brain.onStorageOperation(event => {
     if (event.kind === "import" && event.operationId === importOwner.current) setImportProgress(event);
   }), []);
@@ -9962,7 +10001,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
     }
   };
 
-  const importBrain = async (selection: BrainImportSelection, operationId: string) => {
+  const importBrain = async (selection: BrainImportSelection, operationId: string): Promise<BrainDocument | null> => {
     if (!window.omni) {
       throw new Error("Native brain import is available in the desktop app.");
     }
@@ -9976,8 +10015,10 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
         // Import adds saved data only. Opening/loading is a separate user action, including when Auto-load is configured.
         const next = await window.omni.brain.list();
         setSummaries(next);
-        showToast(`${document.name} was imported into the Brain Library.`);
+        setImportedGuidanceId(document.id);
+        showToast(`${document.name} is in Your AIs. The original file was kept unchanged.`);
       }
+      return document ?? null;
     } catch (error) {
       showToast(error instanceof Error ? error.message : "The native bundle could not be imported."); throw error;
     } finally { if (importOwner.current === operationId) { importOwner.current = null; setImportBusy(false); } }
@@ -10131,6 +10172,14 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
     pendingDeleteTargets.current = targets.slice(1);
     setDeleteTarget(targets[0] ?? null);
   };
+  const confirmImportedReplacement = (imported: BrainDocument, target: Pick<BrainSummary, "id" | "name">): void => {
+    if (deleteTarget || deletingInstance) throw new Error("Finish the current deletion confirmation first. Both AIs have been kept.");
+    const current = summaries.find(summary => summary.id === target.id);
+    if (!current || current.id === imported.id) throw new Error("The replacement target changed. Both AIs have been kept.");
+    pendingDeleteTargets.current = [];
+    setDeleteTarget({ id: current.id, name: current.name, rootId: current.rootId });
+    showToast(`${imported.name} was safely imported. Confirm removal of ${current.name}, or cancel to keep both.`);
+  };
   const exportSelectedBrains = async (selected: BrainSummary[], mode: BrainExportMode = "current"): Promise<void> => {
     if (!window.omni) { showToast("Export requires the connected desktop runtime."); return; }
     let completed = 0;
@@ -10153,7 +10202,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
       {buildVisited || page === "build" ? (
         <div className="workspace-retained-page" hidden={page !== "build"} inert={page !== "build" || undefined}>
           <WorkspacePresentationScope visible={visible && page === "build"} focused={focused && page === "build"}>
-            <SimpleBuildWizard onCancel={() => setPage("library")} onCreate={createBrain} />
+            <MagnumBuildWizard onCancel={() => setPage("library")} onCreate={createBrain} permissions={buildAccessLevels(true)} />
           </WorkspacePresentationScope>
         </div>
       ) : null}
@@ -10167,6 +10216,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
           onExport={exportSelectedBrains}
           onBuild={() => setPage("build")}
           onImport={importBrain}
+          onReplaceImported={confirmImportedReplacement}
           importProgress={importProgress}
           pendingImportId={importBusy ? importOperationId : undefined}
           portable={portableControls}
@@ -10315,6 +10365,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
           onExport={exportSelectedBrains}
           onBuild={() => setPage("build")}
           onImport={importBrain}
+          onReplaceImported={confirmImportedReplacement}
           importProgress={importProgress}
           pendingImportId={importBusy ? importOperationId : undefined}
           portable={portableControls}
@@ -10413,6 +10464,7 @@ function WorkspaceSessionController({ session, activeBrain, setActiveBrain, summ
           onConfirm={() => stopActiveInitialization("cancel")}
         />
       ) : null}
+      {importedGuidanceId && visible && focused && !deleteTarget && !importBusy ? <MagnumImportGuidanceDialog brainId={importedGuidanceId} onDismiss={() => setImportedGuidanceId(null)} /> : null}
       {deleteTarget ? (
         <DeleteInstanceDialog
           key={deleteTarget.id}
@@ -10521,6 +10573,7 @@ export function App() {
   const [modelConnectionsOpen, setModelConnectionsOpen] = useState(false);
   const [addonsOpen, setAddonsOpen] = useState(false);
   const [setupRequested, setSetupRequested] = useState(false);
+  const [externalImportedGuidanceId, setExternalImportedGuidanceId] = useState<string | null>(null);
   const [hostingConnection, setHostingConnection] = useState<{ connected: boolean; hostName: string }>();
   const hostingBootstrapped = useRef(false);
   useEffect(() => {
@@ -10707,6 +10760,7 @@ export function App() {
     const api = window.omni?.brain; if (!api) return;
     const imported = api.onImported(document => {
       if (deletedIds.current.has(document.id)) return;
+      setExternalImportedGuidanceId(document.id);
       setDocuments(current => current[document.id] ? { ...current, [document.id]: document } : current);
       void api.list().then(setSummaries).then(() => showToast(`${document.name} was imported into the Brain Library.`)).catch(error => showToast(error instanceof Error ? error.message : "The Library could not refresh."));
     });
@@ -10784,7 +10838,12 @@ export function App() {
     dispatchTabs({ type: "forget-brain", brainId });
   }, [validNavigationLocation]);
   const pageChanged = useCallback((sessionId: string, page: AppPage): void => setPages(current => current[sessionId] === page ? current : { ...current, [sessionId]: page }), []);
-  const home = useCallback((): void => dispatchTabs({ type: "new-home" }), []);
+  const home = useCallback((): void => {
+    const state = tabsRef.current;
+    const existing = Object.values(state.sessions).find(session => session.kind === "home" && paneForTab(state, session.id));
+    if (existing) dispatchTabs({ type: "focus-tab", tabId: existing.id });
+    else dispatchTabs({ type: "new-home" });
+  }, []);
   useEffect(() => window.omni?.appSettings?.onInterfaceCommand?.(value => {
     const focused = focusedSession(tabsRef.current);
     const command = studioInterfaceCommandForBrain(value, focused.kind === "brain" ? focused.brainId : undefined);
@@ -10837,9 +10896,10 @@ export function App() {
         viewRequest={session.kind === "brain" ? viewRequests[session.brainId] : undefined} {...visibility} />
     } />
     {personalizationOpen ? <PersonalizationPanel api={window.omni?.userProfile} onClose={() => setPersonalizationOpen(false)} /> : null}
+    {externalImportedGuidanceId ? <MagnumImportGuidanceDialog brainId={externalImportedGuidanceId} onDismiss={() => setExternalImportedGuidanceId(null)} /> : null}
     {modelConnectionsOpen ? <ModelConnectionsPanel api={window.omni?.advice} onClose={() => setModelConnectionsOpen(false)} /> : null}
     {addonsOpen ? <ApplicationAddonsPanel api={window.omni?.plugins} onClose={() => setAddonsOpen(false)} /> : null}
-    {onboardingOpen ? <OnboardingTour onClose={outcome => {
+    {onboardingOpen ? <MagnumHelp onClose={outcome => {
       recordOnboardingOutcome(localTutorialStorage(), outcome); setOnboardingOpen(false);
     }} onStartSetup={() => {
       recordOnboardingOutcome(localTutorialStorage(), "completed"); setOnboardingOpen(false); setSetupRequested(true);

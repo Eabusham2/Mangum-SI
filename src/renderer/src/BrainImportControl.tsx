@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import type { BrainStorageOperationEvent, OmniApi } from "../../shared/types";
+import type { BrainDocument, BrainStorageOperationEvent, OmniApi } from "../../shared/types";
+import { importBrainWithOptionalReplacement, type BrainImportReplacementTarget } from "./brainImportReplacement";
 import { Icon } from "./icons";
 import "./brainImportControl.css";
 
@@ -12,16 +13,23 @@ export function nativeBrainImportSelection(url: string, checksum: string): Brain
   return { kind: "url", url: parsed.href, ...(expectedSha256 ? { expectedSha256 } : {}) };
 }
 
-export function BrainImportControl({ disabled = false, onImport, api, progress, pendingOperationId }: {
+export function BrainImportControl({ disabled = false, onImport, api, progress, pendingOperationId,
+  replacementTargets, activeBrainId, onReplaceImported }: {
   disabled?: boolean;
-  onImport(selection: BrainImportSelection, operationId: string): Promise<void>;
-  api?: Pick<OmniApi["brain"], "cancelStorageOperation" | "resumeStorageOperation">;
+  onImport(selection: BrainImportSelection, operationId: string): Promise<BrainDocument | null | void>;
+  api?: Pick<OmniApi["brain"], "cancelStorageOperation" | "resumeStorageOperation"> & Partial<Pick<OmniApi["brain"], "lifecycle">>;
   progress?: BrainStorageOperationEvent;
   pendingOperationId?: string;
+  replacementTargets?: BrainImportReplacementTarget[];
+  activeBrainId?: string;
+  /** Opens the existing permanent-deletion confirmations after native import succeeds. */
+  onReplaceImported?(imported: BrainDocument, target: BrainImportReplacementTarget): void | Promise<void>;
 }) {
   const [urlMode, setUrlMode] = useState(false), [url, setUrl] = useState(""), [checksum, setChecksum] = useState("");
   const [starting, setStarting] = useState(false), [error, setError] = useState("");
+  const [replacementId, setReplacementId] = useState("");
   const busy = starting || Boolean(pendingOperationId);
+  const canReplace = Boolean(replacementTargets?.length && api?.lifecycle && onReplaceImported);
   const owner = useRef<string | null>(null), alive = useRef(true), operationControl = useRef(false);
   const menu = useRef<HTMLDetailsElement>(null);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -29,7 +37,22 @@ export function BrainImportControl({ disabled = false, onImport, api, progress, 
     if (owner.current || pendingOperationId || disabled || !api) return;
     const operationId = globalThis.crypto.randomUUID(); owner.current = operationId;
     setStarting(true); setError("");
-    try { await onImport(selection, operationId); if (alive.current && menu.current) menu.current.open = false; }
+    try {
+      const target = replacementId ? replacementTargets?.find(value => value.id === replacementId) : undefined;
+      if (replacementId && (!target || !canReplace)) throw new Error("The selected replacement target is no longer available. Choose a new import destination.");
+      const result = await importBrainWithOptionalReplacement(() => onImport(selection, operationId), {
+        target: target ? { id: target.id, name: target.name } : undefined,
+        activeBrainId,
+        lifecycle: api.lifecycle,
+        onReplaceImported: onReplaceImported ? (document, selected) => {
+          if (alive.current && owner.current === operationId) return onReplaceImported(document, selected);
+        } : undefined
+      });
+      if (alive.current) {
+        if (result.warning) setError(result.warning);
+        else if (menu.current) menu.current.open = false;
+      }
+    }
     catch (failure) { if (alive.current) setError(failure instanceof Error ? failure.message : "The native brain could not be imported."); }
     finally { if (owner.current === operationId) owner.current = null; if (alive.current) setStarting(false); }
   };
@@ -50,6 +73,15 @@ export function BrainImportControl({ disabled = false, onImport, api, progress, 
       <Icon name="upload" size={16} /><span>{busy ? "Importing…" : "Import brain"}</span><span aria-hidden="true">▾</span>
     </summary>
     <div className="library-export-options brain-import-menu__body">
+      {canReplace ? <label className="brain-import-menu__destination">Import destination
+        <select value={replacementId} disabled={busy || disabled} onChange={event => { setReplacementId(event.currentTarget.value); setError(""); }}>
+          <option value="">New AI (keep existing AIs)</option>
+          {replacementTargets!.map(target => <option key={target.id} value={target.id} disabled={target.id === activeBrainId}>
+            Replace {target.name}{target.id === activeBrainId ? " (currently open)" : ""}
+          </option>)}
+        </select>
+        {replacementId ? <small>Import creates a validated new identity first. Removing the selected AI then requires separate permanent-deletion confirmations. Cancel to keep both.</small> : null}
+      </label> : null}
       <button type="button" className="library-export-option" disabled={busy} onClick={() => void start({ kind: "file" })}>Choose .omni file</button>
       <button type="button" className="library-export-option" disabled={busy} aria-expanded={urlMode} onClick={() => setUrlMode(value => !value)}>Import from URL</button>
       {urlMode ? <form className="brain-import-menu__form" onSubmit={event => {

@@ -13,11 +13,11 @@ const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
 const require = createRequire(import.meta.url);
 function pe(machine: number): Buffer { const bytes = Buffer.alloc(70); bytes.writeUInt16LE(0x5a4d, 0); bytes.writeUInt32LE(64, 60); bytes.writeUInt32LE(0x4550, 64); bytes.writeUInt16LE(machine, 68); return bytes; }
-async function fixture(portable: boolean) {
+async function fixture(portable: boolean, productName = "Omni AGI Studio") {
   const root = await mkdtemp(join(tmpdir(), "omni-portable-packaging-")); roots.push(root);
-  await mkdir(join(root, "resources", "engine-runtime"), { recursive: true }); await writeFile(join(root, "Omni AGI Studio.exe"), pe(0xaa64)); await writeFile(join(root, "resources", "engine-runtime", "omni-engine.exe"), pe(0x8664));
+  await mkdir(join(root, "resources", "engine-runtime"), { recursive: true }); await writeFile(join(root, `${productName}.exe`), pe(0xaa64)); await writeFile(join(root, "resources", "engine-runtime", "omni-engine.exe"), pe(0x8664));
   const source = join(root, "owned-inert-asar"); await mkdir(join(source, "out", "main"), { recursive: true });
-  await writeFile(join(source, "package.json"), JSON.stringify({ version: "1.1.1", main: "out/main/index.js" }));
+  await writeFile(join(source, "package.json"), JSON.stringify({ name: productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio", version: "1.1.1", main: "out/main/index.js" }));
   await writeFile(join(source, "out", "main", "index.js"), portable ? "/* Never executed fixture: omni-portable-launcher omni-portable-workspace portable-destination.json portable-adoption */" : "/* Deliberately stale inert main */");
   // This pinned ASAR version resolves to out.end()'s Writable before its OS
   // handle is closed. A receipt must inspect completed actual archive bytes.
@@ -26,6 +26,18 @@ async function fixture(portable: boolean) {
   return root;
 }
 describe("portable Windows build receipts (owned inert files only)", () => {
+  it("seals Magnum executable identity from packaged metadata without accepting renamed Omni payloads", async () => {
+    const root = await fixture(true, "Magnum AI");
+    const receipts = await import(pathToFileURL(join(process.cwd(), "scripts", "portable-runtime-receipt.mjs")).href);
+    const options = { directory: root, architecture: "arm64", version: "1.1.1", expectedWorkerArchitecture: "x64" };
+    expect(await receipts.writeWindowsPortableRuntimeReceipt(options)).toMatchObject({ executable: "Magnum AI.exe", format: "omni-portable-runtime" });
+    expect(await receipts.verifyWindowsPortableRuntimeReceipt(options)).toMatchObject({ runtimeReceiptVerified: true });
+    const receiptPath = join(root, "resources", "portable-runtime.json");
+    const receipt = JSON.parse(await readFile(receiptPath, "utf8")); receipt.executable = "Omni AGI Studio.exe";
+    await writeFile(receiptPath, JSON.stringify(receipt));
+    await expect(receipts.verifyWindowsPortableRuntimeReceipt(options)).rejects.toThrow(/receipt|identity/);
+  });
+
   beforeEach(() => {
     for (const key of ["GITHUB_ACTIONS", "OMNI_MINI_CUDA_SIDECAR_STAGE", "OMNI_NATIVE_ARM64_CUDA_SIDECAR_STAGE", "OMNI_RELEASE_COMMIT"]) vi.stubEnv(key, "");
   });
@@ -208,9 +220,9 @@ describe("portable Windows build receipts (owned inert files only)", () => {
 });
 
 describe("POSIX portable build receipts (inert native headers and archive)", () => {
-  it.each(["linux", "darwin"] as const)("requires native executable permissions and seals %s from actual package bytes", async platform => {
-    const root = await fixture(true), mac = platform === "darwin";
-    const executable = mac ? "Contents/MacOS/Omni AGI Studio" : "omni-agi-studio";
+  it.each([["linux", "Omni AGI Studio"], ["darwin", "Omni AGI Studio"], ["linux", "Magnum AI"], ["darwin", "Magnum AI"]] as const)("requires native permissions and seals %s %s from actual package bytes", async (platform, productName) => {
+    const root = await fixture(true, productName), mac = platform === "darwin";
+    const executable = mac ? `Contents/MacOS/${productName}` : productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio";
     const resources = mac ? "Contents/Resources" : "resources";
     const native = Buffer.alloc(64);
     if (mac) { native.writeUInt32LE(0xfeedfacf, 0); native.writeUInt32LE(0x0100000c, 4); }

@@ -24,7 +24,7 @@ afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, {
 
 async function fixture(options: { payload?: string; manifestHash?: string; redirect?: string; tag?: string;
   prerelease?: boolean; managed?: boolean; tagCommit?: string; annotated?: boolean; mode?: DesktopUpdateMode;
-  portablePackage?: boolean; macSigning?: string; inPlaceSupported?: boolean; targetRecovery?: boolean } = {}) {
+  portablePackage?: boolean; macSigning?: string; inPlaceSupported?: boolean; targetRecovery?: boolean; disabledReason?: string } = {}) {
   const root = await mkdtemp(join(tmpdir(), "omni-update-test-")); roots.push(root);
   const mode = options.mode ?? (options.managed ? "linux-managed" : "windows-portable");
   const name = mode === "mac-portable-workspace" ? "Omni.AGI.Studio-2.1.0-macOS-arm64.zip" :
@@ -71,6 +71,7 @@ async function fixture(options: { payload?: string; manifestHash?: string; redir
   }
   const service = new DesktopUpdateService({ currentVersion: "2.0.0", mode, arch: "arm64",
     stagingRoot: join(root, "cache"), preferencesPath: storePath, fetch: fetchUpdate, requestQuit,
+    disabledReason: options.disabledReason,
     ...(options.portablePackage ? { portablePackage } : {}),
     prepareInstall: options.managed ? (candidate, path) => prepareDesktopUpdateInstall(candidate, path,
       { executable: "/opt/Omni AGI Studio/omni-agi-studio", resources: root, parentPid: 12345, openPackage }) : prepare });
@@ -78,6 +79,24 @@ async function fixture(options: { payload?: string; manifestHash?: string; redir
 }
 
 describe("desktop stable release updates", () => {
+  it("cannot check or install upstream updates when the product has no release source", async () => {
+    const disabledReason = "Magnum updates require a configured Magnum release source. Install a verified Magnum package manually.";
+    const f = await fixture({ disabledReason });
+    await writeFile(f.storePath, JSON.stringify({ automatic: true }));
+    await f.service.start();
+    for (const state of [await f.service.check(), await f.service.download(), await f.service.savePackage(),
+      await f.service.install(), await f.service.setAutomatic(true)]) {
+      expect(state).toMatchObject({ phase: "disabled", automatic: false, message: disabledReason });
+      expect(state.releaseUrl).toBeUndefined();
+    }
+    expect(f.fetchUpdate).not.toHaveBeenCalled();
+    expect(f.prepare).not.toHaveBeenCalled();
+    expect(f.requestQuit).not.toHaveBeenCalled();
+    expect(await readFile(f.storePath, "utf8")).toBe('{"automatic":true}');
+    await expect(readdir(join(f.root, "cache"))).rejects.toMatchObject({ code: "ENOENT" });
+    f.service.close();
+  });
+
   it("selects the package for the current platform, architecture and installation mode", () => {
     expect(desktopUpdateAssetName("windows-portable", "arm64", "2.1.0")).toBe(archiveName);
     expect(desktopUpdateAssetName("windows-installed", "arm64", "2.1.0")).toBe(archiveName);

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { portableProductFromPackage, portableProductIdentity } from "./portableRuntimeNative.mjs";
 import {
   lstat,
   mkdir,
@@ -144,8 +145,10 @@ function runProtectedProcess(
 
 async function findExecutable(
   root: string,
-  platform: SourceRuntimeStageRequest["platform"]
+  platform: SourceRuntimeStageRequest["platform"],
+  productName: string
 ): Promise<string> {
+  const product = portableProductIdentity(productName);
   const candidates: string[] = [];
   const visit = async (directory: string): Promise<void> => {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -156,11 +159,11 @@ async function findExecutable(
         const normalized = path.split(sep).join("/");
         const matches =
           platform === "win32"
-            ? entry.name === "Omni AGI Studio.exe"
+            ? entry.name === product.windowsExe
             : platform === "linux"
-              ? entry.name === "omni-agi-studio"
+              ? entry.name === product.linuxExe
               : normalized.endsWith(
-                  "/Omni AGI Studio.app/Contents/MacOS/Omni AGI Studio"
+                  `/${product.macApp}/${product.macExe}`
                 );
         if (matches) candidates.push(path);
       }
@@ -178,13 +181,15 @@ async function findExecutable(
 
 function unpackedRoot(
   executablePath: string,
-  platform: SourceRuntimeStageRequest["platform"]
+  platform: SourceRuntimeStageRequest["platform"],
+  productName: string
 ): string {
   if (platform !== "darwin") return dirname(executablePath);
-  const marker = `${sep}Omni AGI Studio.app${sep}`;
+  const product = portableProductIdentity(productName);
+  const marker = `${sep}${product.macApp}${sep}`;
   const index = executablePath.indexOf(marker);
   if (index < 0) throw new Error("The staged macOS executable is outside its app bundle.");
-  return executablePath.slice(0, index + `${sep}Omni AGI Studio.app`.length);
+  return executablePath.slice(0, index + `${sep}${product.macApp}`.length);
 }
 
 export class ElectronSourceRuntimeLifecycle implements SourceRuntimeLifecycle {
@@ -211,6 +216,7 @@ export class ElectronSourceRuntimeLifecycle implements SourceRuntimeLifecycle {
     if (inside(repository, worktree) || repository === worktree) {
       throw new Error("Source runtime staging requires an isolated sibling worktree.");
     }
+    const product = portableProductFromPackage(JSON.parse(await readFile(join(worktree, "package.json"), "utf8")));
     if (!request.changedPaths.length) {
       throw new Error("A runtime cannot be staged for an empty source candidate.");
     }
@@ -359,8 +365,8 @@ export class ElectronSourceRuntimeLifecycle implements SourceRuntimeLifecycle {
         { ELECTRON_RUN_AS_NODE: "1" },
         signal
       );
-      const builtExecutable = await findExecutable(buildOutput, request.platform);
-      const builtRoot = unpackedRoot(builtExecutable, request.platform);
+      const builtExecutable = await findExecutable(buildOutput, request.platform, product.productName);
+      const builtRoot = unpackedRoot(builtExecutable, request.platform, product.productName);
       const executableSuffix = relative(builtRoot, builtExecutable);
       if (
         !executableSuffix ||

@@ -2,12 +2,13 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { PORTABLE_MARKER, PORTABLE_MANIFEST, type PortableRuntimePlatform } from "../shared/portableWorkspace";
-import { isPortableRuntimeSlot, LINUX_PORTABLE_EXE, MAC_PORTABLE_APP, MAC_PORTABLE_EXE, PORTABLE_RUNTIME_CONTROL, portableLinuxLauncher } from "./portableRuntimeNative.mjs";
+import { isPortableRuntimeSlot, portableProductIdentity, PORTABLE_RUNTIME_CONTROL, portableLinuxLauncher } from "./portableRuntimeNative.mjs";
 export interface PortableBootstrap {
   root: string; userDataRoot: string; brainRoot: string; deviceDataRoot: string;
   workspaceId: string; manifestSha256: string; locationSha256: string; platform: PortableRuntimePlatform;
   runtimeSlot?: string;
   runtimeExecutableIdentity?: string;
+  productName?: string;
 }
 
 function optionalStat(path: string): BigIntStats | undefined {
@@ -29,7 +30,7 @@ function smallPortableFile(path: string, owner?: bigint, maxLinks = 1n): string 
     return bytes;
   } finally { closeSync(fd); }
 }
-function assertStablePortableLaunch(root: string, workspaceId: string, slot?: string): void {
+function assertStablePortableLaunch(root: string, workspaceId: string, slot?: string, productName?: string): void {
   const control = join(root, PORTABLE_RUNTIME_CONTROL), directory = optionalStat(control);
   if (!directory && !slot) return;
   if (!directory?.isDirectory() || (directory.mode & 0o077n) !== 0n ||
@@ -43,17 +44,19 @@ function assertStablePortableLaunch(root: string, workspaceId: string, slot?: st
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") live = false; else throw error; }
     if (live) throw new Error("The portable application is finishing an update. Open it again after the update closes.");
   }
-  if (slot && smallPortableFile(join(root, LINUX_PORTABLE_EXE)) !== portableLinuxLauncher(slot)) {
+  if (slot && smallPortableFile(join(root, portableProductIdentity(productName).linuxExe)) !== portableLinuxLauncher(slot, productName)) {
     throw new Error("This is not the currently selected portable runtime slot.");
   }
 }
 /** Before app.ready/session creation; no environment override, lookup scan or executable invocation. */
-export function readPortableBootstrap(input: { platform: string; packaged: boolean; executablePath: string; installedUserDataRoot: string }): PortableBootstrap | undefined {
+export function readPortableBootstrap(input: { platform: string; packaged: boolean; executablePath: string; installedUserDataRoot: string; productName?: string }): PortableBootstrap | undefined {
   const { platform, executablePath } = input;
   if (!input.packaged || (platform !== "win32" && platform !== "linux" && platform !== "darwin")) return undefined;
+  const product = portableProductIdentity(input.productName);
+  if (platform === "win32" && basename(executablePath) !== product.windowsExe) return undefined;
   let launcherDirectory = dirname(executablePath);
   let runtimeSlot: string | undefined;
-  if (platform === "linux" && basename(executablePath) !== LINUX_PORTABLE_EXE) return undefined;
+  if (platform === "linux" && basename(executablePath) !== product.linuxExe) return undefined;
   if (platform === "linux" && basename(dirname(launcherDirectory)) === PORTABLE_RUNTIME_CONTROL) {
     const slot = basename(launcherDirectory);
     if (!isPortableRuntimeSlot(slot)) throw new Error("This portable runtime is not in an admitted slot.");
@@ -64,7 +67,7 @@ export function readPortableBootstrap(input: { platform: string; packaged: boole
   }
   if (platform === "darwin") {
     const contents = dirname(launcherDirectory), bundle = dirname(contents);
-    if (join(basename(contents), basename(launcherDirectory), basename(executablePath)) !== MAC_PORTABLE_EXE || basename(bundle) !== MAC_PORTABLE_APP) return undefined;
+    if (join(basename(contents), basename(launcherDirectory), basename(executablePath)) !== product.macExe || basename(bundle) !== product.macApp) return undefined;
     launcherDirectory = dirname(bundle);
   }
   const root = realpathSync(launcherDirectory), path = join(root, PORTABLE_MARKER);
@@ -82,7 +85,7 @@ export function readPortableBootstrap(input: { platform: string; packaged: boole
   if (!marker || Object.keys(marker).sort().join(",") !== "format,id,manifest,manifestSha256,version" || marker.format !== "omni-portable-launcher" || marker.version !== 1 || marker.manifest !== PORTABLE_MANIFEST || typeof marker.id !== "string" || /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.exec(marker.id)?.[0] !== marker.id || typeof marker.manifestSha256 !== "string" || /^[a-f0-9]{64}$/.exec(marker.manifestSha256)?.[0] !== marker.manifestSha256) throw new Error("The portable marker has an unsupported shape.");
   const userDataRoot = join(root, "data"), brainRoot = join(userDataRoot, "brains");
   if (platform !== "win32") {
-    assertStablePortableLaunch(root, marker.id, runtimeSlot);
+    assertStablePortableLaunch(root, marker.id, runtimeSlot, product.productName);
     for (const directory of [userDataRoot, brainRoot, join(brainRoot, ".blobs")]) {
       try { if (!lstatSync(directory).isDirectory()) throw new Error("Portable data must use real directories, not symlinks."); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
@@ -90,7 +93,7 @@ export function readPortableBootstrap(input: { platform: string; packaged: boole
   }
   const locationSha256 = createHash("sha256").update(platform === "win32" ? root.toLocaleLowerCase() : root).digest("hex");
   const executable = platform === "win32" ? undefined : optionalStat(executablePath);
-  return { root, userDataRoot, brainRoot, platform,
+  return { root, userDataRoot, brainRoot, platform, productName: product.productName,
     deviceDataRoot: join(input.installedUserDataRoot, "portable-devices", marker.id, locationSha256),
     workspaceId: marker.id, manifestSha256: marker.manifestSha256, locationSha256, ...(runtimeSlot ? { runtimeSlot } : {}),
     ...(executable ? { runtimeExecutableIdentity: [executable.dev, executable.ino, executable.size, executable.mtimeNs, executable.ctimeNs].join(":") } : {}) };

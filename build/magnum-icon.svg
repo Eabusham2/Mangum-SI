@@ -1,0 +1,141 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"
+     role="img" aria-labelledby="title desc" color="#b7d8e3">
+  <title id="title">Liquid Glass prism diamond</title>
+  <desc id="desc">A translucent glass rhombus with softly rounded, polished edges and a rainbow glint on the upper-left rim. A fine ray angles down and right across the open center.</desc>
+  <defs>
+    <clipPath id="band" clipPathUnits="userSpaceOnUse">
+      <path clip-rule="evenodd" fill-rule="evenodd"
+            d="M125 13.71 Q128 8 131 13.71
+               L189.90 125.90 Q191 128 189.90 130.10
+               L131 242.29 Q128 248 125 242.29
+               L66.10 130.10 Q65 128 66.10 125.90 Z
+               M129.35 52.61 Q128 50.04 126.65 52.61
+               L87.75 126.69 Q87.06 128 87.75 129.31
+               L126.65 203.39 Q128 205.96 129.35 203.39
+               L168.25 129.31 Q168.94 128 168.25 126.69 Z"/>
+    </clipPath>
+    <clipPath id="silhouette">
+      <path d="M125 13.71 Q128 8 131 13.71
+               L189.90 125.90 Q191 128 189.90 130.10
+               L131 242.29 Q128 248 125 242.29
+               L66.10 130.10 Q65 128 66.10 125.90 Z"/>
+    </clipPath>
+    <linearGradient id="glass-profile" gradientUnits="userSpaceOnUse"
+                    x1="96.5" y1="68" x2="113.8" y2="77.08">
+      <stop stop-color="#293b4a" stop-opacity=".52"/>
+      <stop offset=".035" stop-color="#effbff" stop-opacity=".97"/>
+      <stop offset=".085" stop-color="white" stop-opacity=".76"/>
+      <stop offset=".17" stop-color="#edf8fc" stop-opacity=".29"/>
+      <stop offset=".32" stop-color="#eaf8fb" stop-opacity=".07"/>
+      <stop offset=".54" stop-color="#577381" stop-opacity=".035"/>
+      <stop offset=".71" stop-color="#2b3d4a" stop-opacity=".12"/>
+      <stop offset=".83" stop-color="#1d303d" stop-opacity=".36"/>
+      <stop offset=".91" stop-color="#283e49" stop-opacity=".52"/>
+      <stop offset=".97" stop-color="#f2fbff" stop-opacity=".77"/>
+      <stop offset="1" stop-color="#d1e4ec" stop-opacity=".32"/>
+    </linearGradient>
+    <linearGradient id="glass-reflection" gradientUnits="userSpaceOnUse"
+                    x1="105" y1="22" x2="158" y2="222">
+      <stop stop-color="white" stop-opacity=".28"/>
+      <stop offset=".15" stop-color="white" stop-opacity=".02"/>
+      <stop offset=".32" stop-color="#deebff" stop-opacity=".08"/>
+      <stop offset=".41" stop-color="white" stop-opacity=".31"/>
+      <stop offset=".435" stop-color="white" stop-opacity=".10"/>
+      <stop offset=".58" stop-color="#152536" stop-opacity=".09"/>
+      <stop offset=".74" stop-color="#2b3947" stop-opacity=".03"/>
+      <stop offset=".88" stop-color="#eefff9" stop-opacity=".22"/>
+      <stop offset="1" stop-color="white" stop-opacity=".06"/>
+    </linearGradient>
+    <linearGradient id="silver-edge" gradientUnits="userSpaceOnUse"
+                    x1="85" y1="25" x2="178" y2="221">
+      <stop stop-color="white" stop-opacity=".93"/>
+      <stop offset=".32" stop-color="white" stop-opacity=".22"/>
+      <stop offset=".53" stop-color="white" stop-opacity=".69"/>
+      <stop offset=".68" stop-color="white" stop-opacity=".08"/>
+      <stop offset="1" stop-color="white" stop-opacity=".88"/>
+    </linearGradient>
+    <linearGradient id="prism" x1=".13" y1=".77" x2=".88" y2=".24">
+      <stop stop-color="#a96bff"/>
+      <stop offset=".19" stop-color="#597fff"/>
+      <stop offset=".36" stop-color="#51dfff"/>
+      <stop offset=".49" stop-color="#9af6cf"/>
+      <stop offset=".62" stop-color="#fff49a"/>
+      <stop offset=".77" stop-color="#ffa382"/>
+      <stop offset="1" stop-color="#ed68c9"/>
+    </linearGradient>
+    <radialGradient id="falloff">
+      <stop stop-color="white"/>
+      <stop offset=".36" stop-color="white"/>
+      <stop offset=".64" stop-color="white" stop-opacity=".85"/>
+      <stop offset=".82" stop-color="white" stop-opacity=".44"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="spot" maskUnits="userSpaceOnUse" x="86" y="45" width="46" height="40">
+      <ellipse cx="109.12" cy="65" rx="21.85" ry="17" fill="url(#falloff)"/>
+    </mask>
+    <radialGradient id="pink-haze">
+      <stop stop-color="#fff4d8" stop-opacity=".85"/>
+      <stop offset=".25" stop-color="#ffc1b7" stop-opacity=".48"/>
+      <stop offset=".55" stop-color="#ff93c7" stop-opacity=".18"/>
+      <stop offset=".8" stop-color="#ec91d6" stop-opacity=".04"/>
+      <stop offset="1" stop-color="#ec91d6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blue-haze">
+      <stop stop-color="#d9fffd" stop-opacity=".88"/>
+      <stop offset=".25" stop-color="#8beaff" stop-opacity=".48"/>
+      <stop offset=".55" stop-color="#7abfff" stop-opacity=".20"/>
+      <stop offset=".8" stop-color="#a896ff" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#a896ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="long-ray" gradientUnits="userSpaceOnUse" x1="106" y1="60" x2="79" y2="152">
+      <stop stop-color="#fff8ed"/>
+      <stop offset=".14" stop-color="#75dcff"/>
+      <stop offset=".53" stop-color="#809bfa" stop-opacity=".91"/>
+      <stop offset=".87" stop-color="#ae91ed" stop-opacity=".64"/>
+      <stop offset="1" stop-color="#b89deb" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glare">
+      <stop stop-color="#ffffff"/>
+      <stop offset=".25" stop-color="#ffffef" stop-opacity=".9"/>
+      <stop offset=".58" stop-color="#fff5e5" stop-opacity=".37"/>
+      <stop offset="1" stop-color="#fffcf1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Edit the root color attribute to tint the glass. -->
+  <g clip-path="url(#band)">
+    <rect x="64" y="8" width="128" height="240" fill="currentColor"
+          style="fill:var(--glass-tint, currentColor)" fill-opacity=".26"/>
+    <g fill="url(#glass-profile)">
+      <rect x="64" y="8" width="64" height="120"/>
+      <rect x="64" y="8" width="64" height="120" transform="translate(256 0) scale(-1 1)"/>
+      <rect x="64" y="8" width="64" height="120" transform="translate(0 256) scale(1 -1)"/>
+      <rect x="64" y="8" width="64" height="120" transform="rotate(180 128 128)"/>
+    </g>
+    <rect x="64" y="8" width="128" height="240" fill="url(#glass-reflection)"/>
+    <path fill="url(#silver-edge)"
+          d="M127.9 12.1 C130.8 15 144.4 42.4 156.4 68.6
+             C147.2 52.1 137.4 30.5 131 22.6 Q128.7 20 127.9 12.1 Z
+             M188.7 126.7 C187.8 131.9 180.3 144.8 173.6 157.7
+             C176.5 149.4 185 135 188.7 126.7 Z
+             M126.7 240.1 C120.4 229.8 111.8 211.7 105.8 197.8
+             C110.9 207.4 121.4 228.9 126.7 240.1 Z"/>
+  </g>
+  <circle cx="112.12" cy="61.5" r="33" fill="url(#pink-haze)"/>
+  <circle cx="105.62" cy="69.5" r="34" fill="url(#blue-haze)"/>
+  <g clip-path="url(#band)">
+    <ellipse cx="109.12" cy="65" rx="21.85" ry="17" fill="url(#prism)" mask="url(#spot)"/>
+  </g>
+  <g clip-path="url(#silhouette)">
+    <path transform="translate(109.12 65) rotate(-39.7170) translate(-106 -60)"
+          d="M104.4 59.5 Q104.2 65.4 102 72.4 L78.6 152.4
+             L104.9 72.6 Q106.9 66.7 108 60.4 Z" fill="url(#long-ray)"/>
+  </g>
+  <g clip-path="url(#band)">
+    <circle cx="109.12" cy="65" r="7.6" fill="url(#glare)"/>
+    <path transform="translate(109.12 65) rotate(-39.7170) translate(-106 -60)"
+          d="M112.4 38.2 Q107.6 56.2 107.1 57.6 Q109 58.9 122.8 56.2
+             Q109.3 60 107.4 61.2 Q105.7 65 99.2 83.1
+             Q104.7 63.1 104.6 61.4 Q102.8 60.8 92 63.4
+             Q103.4 59.9 104.8 58.7 Q106.5 55.9 112.4 38.2 Z" fill="#fffef7"/>
+  </g>
+</svg>

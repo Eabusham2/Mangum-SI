@@ -27,12 +27,12 @@ const origin = "a".repeat(64), brainId = "00000000-1111-2222-3333-444444444444";
 const disk = () => calculateDiskSpaceReport({ diskTotalBytes: 200 * 1024 ** 3, diskFreeBytes: 150 * 1024 ** 3 });
 const io: PortableIoHooks = { admit: bytes => { if (bytes > 16 * 1024 ** 2) throw new Error("Synthetic metadata exceeds fixture RAM budget"); }, checkDisk: async () => disk() };
 function pe(arch: "x64" | "arm64"): Buffer { const data = Buffer.alloc(70); data.writeUInt16LE(0x5a4d, 0); data.writeUInt32LE(64, 0x3c); data.writeUInt32LE(0x4550, 64); data.writeUInt16LE(arch === "x64" ? 0x8664 : 0xaa64, 68); return data; }
-async function runtime(root: string): Promise<void> {
+async function runtime(root: string, productName = "Omni AGI Studio"): Promise<void> {
   await mkdir(join(root, "resources", "engine-runtime"), { recursive: true });
-  await writeFile(join(root, "Omni AGI Studio.exe"), pe("arm64")); await writeFile(join(root, "resources", "engine-runtime", "omni-engine.exe"), pe("x64"));
+  await writeFile(join(root, `${productName}.exe`), pe("arm64")); await writeFile(join(root, "resources", "engine-runtime", "omni-engine.exe"), pe("x64"));
   const asar = Buffer.from("Synthetic non-executable ASAR fixture; no Electron application/model is launched."); await writeFile(join(root, "resources", "app.asar"), asar);
   await writeFile(join(root, "resources", "portable-runtime.json"), JSON.stringify({ format: "omni-portable-runtime", version: 1, portableProtocol: 1, appVersion: "1.1.1", sourceCommit: null,
-    platform: "win32", architecture: "arm64", workerArchitecture: "x64", executable: "Omni AGI Studio.exe", appAsar: { path: "resources/app.asar", bytes: asar.length, sha256: portableSha256(asar) } }));
+    platform: "win32", architecture: "arm64", workerArchitecture: "x64", executable: `${productName}.exe`, appAsar: { path: "resources/app.asar", bytes: asar.length, sha256: portableSha256(asar) } }));
 }
 interface FakePayload { brain: BrainDocument; history: string; context: string; rawSource: string }
 function fakeBrain(): BrainDocument {
@@ -64,15 +64,15 @@ function fakeRepository(root: string, importCalls: { count: number }, onExport?:
     }
   };
 }
-async function fixture() {
+async function fixture(productName = "Omni AGI Studio") {
   const root = await mkdtemp(join(tmpdir(), "omni-portable-host-")); roots.push(root);
   const source = join(root, "source"), windows = join(root, "windows"), output = join(root, "portable-output"), host = join(root, "device-host");
-  await mkdir(join(source, brainId), { recursive: true }); await mkdir(host); await runtime(windows);
+  await mkdir(join(source, brainId), { recursive: true }); await mkdir(host); await runtime(windows, productName);
   await writeFile(join(source, brainId, "brain.json"), JSON.stringify(fakeBrain())); await writeFile(join(source, brainId, "history.fixture"), "Full synthetic history, emitted Ponder fixture and completed effect receipt");
   await writeFile(join(source, brainId, "context.fixture"), "Exact synthetic saved cursor and pending progress=3, not neural state");
   const imports = { count: 0 }; let preferences: ToolRuntimePreferences = { approvalTimeoutSeconds: 137 }, fits = true;
   const declared: Array<[string, number]> = [];
-  const dependencies: PortableWorkspaceDependencies = { repository: fakeRepository(source, imports), userDataRoot: host, deviceDataRoot: host, io,
+  const dependencies: PortableWorkspaceDependencies = { productName, repository: fakeRepository(source, imports), userDataRoot: host, deviceDataRoot: host, io,
     toolsPreferences: () => preferences, setToolsPreferences: async value => { preferences = value; }, assertUnloaded: vi.fn(),
     stagingRepository: path => fakeRepository(path, imports), planDestination: async () => ({ allowed: fits, resources: { sharedStoragePoolBytes: 123456, mandatoryFreeDiskBytes: 20 * 1024 ** 3 } }) as WorkingMemoryResourcePlan,
     declareReservation: (id, bytes) => { declared.push([id, bytes]); },
@@ -82,16 +82,16 @@ async function fixture() {
   return { root, source, windows, output, host, imports, dependencies, service, session, declared, preferences: () => preferences, setFits: (value: boolean) => { fits = value; },
     create: (id = "portable-create") => service.create({ brainId, requestId: id, runtimeDirectory: windows, destination: output, presentation }, session(id).hooks),
     destination: async (path = output, localHost = host) => {
-      const boot = readPortableBootstrap({ platform: "win32", packaged: true, executablePath: join(path, "Omni AGI Studio.exe"), installedUserDataRoot: localHost })!;
+      const boot = readPortableBootstrap({ productName, platform: "win32", packaged: true, executablePath: join(path, `${productName}.exe`), installedUserDataRoot: localHost })!;
       const repo = fakeRepository(boot.brainRoot, imports); await repo.initialize();
       const deps = { ...dependencies, bootstrap: boot, userDataRoot: boot.userDataRoot, deviceDataRoot: boot.deviceDataRoot, repository: repo };
       return { boot, repo, service: new PortableWorkspaceService(deps), deps };
     } };
 }
 
-async function posixRuntime(root: string, platform: "linux" | "darwin", build: { version: string; sourceCommit: string | null } = { version: "1.1.1", sourceCommit: null }) {
+async function posixRuntime(root: string, platform: "linux" | "darwin", build: { version: string; sourceCommit: string | null } = { version: "1.1.1", sourceCommit: null }, productName = "Omni AGI Studio") {
   const mac = platform === "darwin", directory = mac ? join(root, "Selected.app") : join(root, "extracted");
-  const executable = mac ? "Contents/MacOS/Omni AGI Studio" : "omni-agi-studio";
+  const executable = mac ? `Contents/MacOS/${productName}` : productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio";
   const resources = mac ? "Contents/Resources" : "resources";
   const bytes = Buffer.alloc(64);
   if (mac) {
@@ -125,6 +125,39 @@ async function posixRuntime(root: string, platform: "linux" | "darwin", build: {
 }
 
 describe("POSIX portable workspace native layout (inert fixtures only)", () => {
+  it("copies and reopens a Magnum workspace with the same sealed protocol and private destination review", async () => {
+    const f = await fixture("Magnum AI");
+    await writeFile(join(f.windows, "resources", "magnum-icon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>");
+    await f.create("magnum-copy");
+    const destination = await f.destination();
+    await destination.service.initialize();
+    expect(await destination.service.status()).toMatchObject({ portable: true, state: "preparation-required" });
+    await destination.service.prepare({ requestId: "magnum-adoption" }, f.session("magnum-adoption").hooks);
+    expect(await destination.service.status()).toMatchObject({ portable: true, state: "review-required" });
+    const manifest = JSON.parse(await readFile(join(f.output, "portable-workspace.json"), "utf8"));
+    expect(manifest).toMatchObject({ format: "omni-portable-workspace", version: 1, runtime: { executable: "Magnum AI.exe" } });
+    expect(await readdir(f.output)).toContain("Magnum AI.exe");
+    expect(await readdir(f.output)).not.toContain("Omni AGI Studio.exe");
+  });
+
+  it.each(["linux", ...(process.platform === "darwin" ? ["darwin" as const] : [])] as const)("copies and reopens the exact Magnum %s native layout without weakening its seal", async platform => {
+    const f = await fixture("Magnum AI"), pkg = await posixRuntime(f.root, platform, undefined, "Magnum AI");
+    const service = new PortableWorkspaceService(f.dependencies);
+    await service.create({ brainId, requestId: "magnum-native-copy", runtimeDirectory: pkg.directory, destination: f.output, presentation }, f.session("magnum-native-copy").hooks);
+    const executable = platform === "darwin" ? "Magnum AI.app/Contents/MacOS/Magnum AI" : "magnum-ai";
+    const boot = readPortableBootstrap({ productName: "Magnum AI", platform, packaged: true,
+      executablePath: join(f.output, executable), installedUserDataRoot: f.host })!;
+    const repository = fakeRepository(boot.brainRoot, f.imports); await repository.initialize();
+    const destination = new PortableWorkspaceService({ ...f.dependencies, bootstrap: boot, repository,
+      userDataRoot: boot.userDataRoot, deviceDataRoot: boot.deviceDataRoot });
+    await destination.initialize();
+    expect(await destination.status()).toMatchObject({ portable: true, state: "preparation-required" });
+    const manifest = JSON.parse(await readFile(join(f.output, "portable-workspace.json"), "utf8"));
+    expect(manifest.runtime.executable).toBe(executable);
+    expect(readPortableBootstrap({ productName: "Omni AGI Studio", platform, packaged: true,
+      executablePath: join(f.output, executable), installedUserDataRoot: f.host })).toBeUndefined();
+  });
+
   it.runIf(process.platform === "darwin")("uses the exact original or replacement runtime seal at the same boot path across an interrupted exchange", async () => {
     const f = await fixture(), oldPkg = await posixRuntime(f.root, "darwin");
     const previous = await f.service.create({ brainId, requestId: "seal-old", runtimeDirectory: oldPkg.directory,

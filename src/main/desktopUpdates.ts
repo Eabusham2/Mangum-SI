@@ -45,6 +45,8 @@ export interface PreparedDesktopUpdate {
 }
 interface Options {
   currentVersion: string;
+  /** Fail closed when a product does not yet have its own verified release source. */
+  disabledReason?: string;
   mode?: DesktopUpdateMode;
   arch: string;
   stagingRoot: string;
@@ -158,11 +160,11 @@ export class DesktopUpdateService {
   constructor(private readonly options: Options) {
     this.getResponse = options.fetch ?? fetch;
     const portablePackage = isPortableWorkspaceUpdateMode(options.mode);
-    const supported = !!options.mode && (!portablePackage || !!options.portablePackage) && (options.arch === "x64" || options.arch === "arm64") &&
+    const supported = !options.disabledReason && !!options.mode && (!portablePackage || !!options.portablePackage) && (options.arch === "x64" || options.arch === "arm64") &&
       stableVersion.exec(options.currentVersion)?.[0] === options.currentVersion;
-    this.state = { currentVersion: options.currentVersion, automatic: true, phase: supported ? "idle" : "disabled",
+    this.state = { currentVersion: options.currentVersion, automatic: !options.disabledReason, phase: supported ? "idle" : "disabled",
       ...(supported && portablePackage ? { portablePackage: true } : {}),
-      ...(supported ? {} : { message: "Updates are available in supported packaged desktop builds." }) };
+      ...(supported ? {} : { message: options.disabledReason ?? "Updates are available in supported packaged desktop builds." }) };
   }
   get(): DesktopUpdateState { return { ...this.state }; }
   private update(state: Partial<DesktopUpdateState>): void {
@@ -176,6 +178,7 @@ export class DesktopUpdateService {
   }
 
   initialize(): Promise<void> {
+    if (this.options.disabledReason) return Promise.resolve();
     return this.preferences ??= (async () => {
       try {
         const info = await lstat(this.options.preferencesPath);
@@ -186,6 +189,7 @@ export class DesktopUpdateService {
     })();
   }
   async start(): Promise<void> {
+    if (this.options.disabledReason) return;
     await this.initialize();
     if (this.lifetime.signal.aborted) return;
     await this.pruneDownloads().catch(() => undefined);
@@ -230,6 +234,7 @@ export class DesktopUpdateService {
   }
   async setAutomatic(enabled: boolean): Promise<DesktopUpdateState> {
     if (typeof enabled !== "boolean") throw new Error("Invalid automatic-check setting.");
+    if (this.options.disabledReason) return this.get();
     await this.initialize();
     const path = this.options.preferencesPath;
     const write = this.preferenceWrites.then(async () => {

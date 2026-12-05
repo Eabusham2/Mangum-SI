@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256"
+     role="img" aria-labelledby="title desc">
+  <title id="title">Prism diamond in white</title>
+  <desc id="desc">A rounded white diamond with a rainbow sparkle centered on its upper-left band. A tapered ray points steeply down and right into the opening.</desc>
+  <defs>
+    <clipPath id="band" clipPathUnits="userSpaceOnUse">
+      <path clip-rule="evenodd" fill-rule="evenodd"
+            d="M125 13.71 Q128 8 131 13.71
+               L189.90 125.90 Q191 128 189.90 130.10
+               L131 242.29 Q128 248 125 242.29
+               L66.10 130.10 Q65 128 66.10 125.90 Z
+               M129.35 52.61 Q128 50.04 126.65 52.61
+               L87.75 126.69 Q87.06 128 87.75 129.31
+               L126.65 203.39 Q128 205.96 129.35 203.39
+               L168.25 129.31 Q168.94 128 168.25 126.69 Z"/>
+    </clipPath>
+    <clipPath id="silhouette">
+      <path d="M125 13.71 Q128 8 131 13.71
+               L189.90 125.90 Q191 128 189.90 130.10
+               L131 242.29 Q128 248 125 242.29
+               L66.10 130.10 Q65 128 66.10 125.90 Z"/>
+    </clipPath>
+    <linearGradient id="prism" x1=".13" y1=".77" x2=".88" y2=".24">
+      <stop stop-color="#a96bff"/>
+      <stop offset=".19" stop-color="#597fff"/>
+      <stop offset=".36" stop-color="#51dfff"/>
+      <stop offset=".49" stop-color="#9af6cf"/>
+      <stop offset=".62" stop-color="#fff49a"/>
+      <stop offset=".77" stop-color="#ffa382"/>
+      <stop offset="1" stop-color="#ed68c9"/>
+    </linearGradient>
+    <radialGradient id="falloff">
+      <stop stop-color="white"/>
+      <stop offset=".36" stop-color="white"/>
+      <stop offset=".64" stop-color="white" stop-opacity=".85"/>
+      <stop offset=".82" stop-color="white" stop-opacity=".44"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="spot" maskUnits="userSpaceOnUse" x="86" y="45" width="46" height="40">
+      <ellipse cx="109.12" cy="65" rx="21.85" ry="17" fill="url(#falloff)"/>
+    </mask>
+    <radialGradient id="pink-haze">
+      <stop stop-color="#fff4d8" stop-opacity=".85"/>
+      <stop offset=".25" stop-color="#ffc1b7" stop-opacity=".48"/>
+      <stop offset=".55" stop-color="#ff93c7" stop-opacity=".18"/>
+      <stop offset=".8" stop-color="#ec91d6" stop-opacity=".04"/>
+      <stop offset="1" stop-color="#ec91d6" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="blue-haze">
+      <stop stop-color="#d9fffd" stop-opacity=".88"/>
+      <stop offset=".25" stop-color="#8beaff" stop-opacity=".48"/>
+      <stop offset=".55" stop-color="#7abfff" stop-opacity=".20"/>
+      <stop offset=".8" stop-color="#a896ff" stop-opacity=".05"/>
+      <stop offset="1" stop-color="#a896ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="long-ray" gradientUnits="userSpaceOnUse" x1="106" y1="60" x2="79" y2="152">
+      <stop stop-color="#fff8ed"/>
+      <stop offset=".14" stop-color="#75dcff"/>
+      <stop offset=".53" stop-color="#809bfa" stop-opacity=".91"/>
+      <stop offset=".87" stop-color="#ae91ed" stop-opacity=".64"/>
+      <stop offset="1" stop-color="#b89deb" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glare">
+      <stop stop-color="#ffffff"/>
+      <stop offset=".25" stop-color="#ffffef" stop-opacity=".9"/>
+      <stop offset=".58" stop-color="#fff5e5" stop-opacity=".37"/>
+      <stop offset="1" stop-color="#fffcf1" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="256" height="256" fill="white" clip-path="url(#band)"/>
+  <circle cx="112.12" cy="61.5" r="33" fill="url(#pink-haze)"/>
+  <circle cx="105.62" cy="69.5" r="34" fill="url(#blue-haze)"/>
+  <g clip-path="url(#band)">
+    <ellipse cx="109.12" cy="65" rx="21.85" ry="17" fill="url(#prism)" mask="url(#spot)"/>
+  </g>
+  <g clip-path="url(#silhouette)">
+    <path transform="translate(109.12 65) rotate(-39.7170) translate(-106 -60)"
+          d="M104.4 59.5 Q104.2 65.4 102 72.4 L78.6 152.4
+             L104.9 72.6 Q106.9 66.7 108 60.4 Z" fill="url(#long-ray)"/>
+  </g>
+  <g clip-path="url(#band)">
+    <circle cx="109.12" cy="65" r="7.6" fill="url(#glare)"/>
+    <path transform="translate(109.12 65) rotate(-39.7170) translate(-106 -60)"
+          d="M112.4 38.2 Q107.6 56.2 107.1 57.6 Q109 58.9 122.8 56.2
+             Q109.3 60 107.4 61.2 Q105.7 65 99.2 83.1
+             Q104.7 63.1 104.6 61.4 Q102.8 60.8 92 63.4
+             Q103.4 59.9 104.8 58.7 Q106.5 55.9 112.4 38.2 Z" fill="#fffef7"/>
+  </g>
+</svg>

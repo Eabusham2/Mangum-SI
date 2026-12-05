@@ -3,6 +3,7 @@ import { access, readFile } from "node:fs/promises";
 import { verifyReleaseTagBinding } from "../../scripts/release-tag-state.mjs";
 import { stableReleaseVersion } from "../../scripts/release-version-policy.mjs";
 import { stableWindowsReleaseMode } from "../../scripts/windows-arm64-release-mode.mjs";
+import { portableProductFromPackage } from "../../src/main/portableRuntimeNative.mjs";
 
 function option(name) {
   const inline = process.argv.find((entry) => entry.startsWith(`${name}=`));
@@ -16,6 +17,7 @@ function requireValue(condition, message) {
 }
 
 const packageDocument = JSON.parse(await readFile("package.json", "utf8"));
+const productIdentity = portableProductFromPackage(packageDocument);
 const packageLock = JSON.parse(await readFile("package-lock.json", "utf8"));
 const { tag: expectedTag, androidVersionCode } = stableReleaseVersion(packageDocument.version);
 const requestedTag = option("--tag") ?? process.env.OMNI_RELEASE_TAG;
@@ -34,8 +36,8 @@ if (requestedTag) {
 }
 requireValue(packageDocument.build?.asar === true, "Release packages must enable ASAR.");
 requireValue(
-  packageDocument.build?.appId === "ai.omniagi.studio",
-  "Release appId must remain ai.omniagi.studio."
+  packageDocument.build?.appId === productIdentity.appId && packageDocument.build?.productName === productIdentity.productName,
+  "Release appId and productName must match the recognized package identity."
 );
 requireValue(
   packageDocument.build?.mac?.hardenedRuntime === true &&

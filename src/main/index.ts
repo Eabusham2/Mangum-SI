@@ -25,6 +25,8 @@ import {
   screen
 } from "electron";
 import { IPC } from "../shared/ipc";
+import { MAGNUM_EDITION, PRODUCT_APP_ID, PRODUCT_NAME, PRODUCT_SHORT_NAME } from "../shared/productBrand";
+import { resolveProductUserDataRoot } from "./productDataPaths";
 import { UnlearningSourceFenceStore } from "./unlearningSourceFenceStore";
 import { PersistentCacheAuthStore } from "./persistentCacheAuthStore";
 import { remoteHostRequested, readRemoteHostBootstrap } from "./remoteHostBootstrap";
@@ -352,10 +354,16 @@ let nativeReplyRecovery: ((receipt: import("../shared/nativeAgents").NativeAgent
 let disposeNativeAgentsIpc: (() => void) | undefined;
 const nativeSpawnCleanup = new Set<import("./agentForkService").AgentForkLease>();
 const nativeRecoveredReplyAcks = new Set<string>();
-const installedUserDataRoot = app.getPath("userData");
-const portableBootstrapInput = { platform: process.platform, packaged: app.isPackaged,
-  executablePath: process.execPath, installedUserDataRoot: process.platform === "win32" && process.env.LOCALAPPDATA
-    ? join(resolve(process.env.LOCALAPPDATA), "OmniAGI") : installedUserDataRoot };
+// Establish product-private paths before reading any installed or device data.
+// Inherited OMNI_AGI_DATA_DIR is intentionally not an override for Magnum.
+app.setName(PRODUCT_NAME);
+const installedUserDataRoot = resolveProductUserDataRoot(app.getPath("appData"));
+mkdirSync(installedUserDataRoot, { recursive: true, mode: 0o700 });
+if (!lstatSync(installedUserDataRoot).isDirectory() || lstatSync(installedUserDataRoot).isSymbolicLink()) throw new Error(`${PRODUCT_NAME} user data must be a real folder, not a link.`);
+app.setPath("userData", installedUserDataRoot);
+app.setPath("sessionData", installedUserDataRoot);
+const portableBootstrapInput = { productName: PRODUCT_NAME, platform: process.platform, packaged: app.isPackaged,
+  executablePath: process.execPath, installedUserDataRoot };
 const portableBootstrap = readPortableBootstrap(portableBootstrapInput);
 if (portableBootstrap) {
   mkdirSync(portableBootstrap.userDataRoot, { recursive: true, mode: 0o700 });
@@ -364,6 +372,7 @@ if (portableBootstrap) {
   app.setPath("sessionData", portableBootstrap.userDataRoot);
 }
 const deviceDataRoot = portableBootstrap?.deviceDataRoot ?? installedUserDataRoot;
+const productIconPath = app.isPackaged ? join(process.resourcesPath, "magnum-icon.svg") : join(app.getAppPath(), "build", "magnum-icon.svg");
 const developmentRendererUrl = process.env.ELECTRON_RENDERER_URL;
 let mainWindow: BrowserWindow | undefined;
 let trustedStudioWebContentsId: number | undefined;
@@ -730,7 +739,7 @@ async function reviewManagedBetaBrains(repository: BrainRepository): Promise<voi
     title: "Stable v1 found incompatible beta brains",
     message: `${candidates.length} app-managed beta brain${candidates.length === 1 ? "" : "s"} cannot be opened by stable v1.`,
     detail:
-      "Keep them on disk, or permanently delete only the exact directories shown below. Omni AGI Studio does not search for or delete external .omni files.\n\n" +
+      `Keep them on disk, or permanently delete only the exact directories shown below. ${PRODUCT_NAME} does not search for or delete external .omni files.\n\n` +
       directoryList +
       hidden,
     buttons: ["Keep beta data", "Permanently delete beta data…"],
@@ -783,7 +792,8 @@ async function createWindow(): Promise<BrowserWindow> {
     minWidth: 360,
     minHeight: 480,
     show: false,
-    title: "Omni AGI Studio",
+    title: PRODUCT_NAME,
+    icon: productIconPath,
     backgroundColor: nativeBackground,
     autoHideMenuBar: true,
     ...(process.platform === "darwin"
@@ -883,7 +893,7 @@ async function showOrCreateMainWindow(): Promise<void> {
 async function bootstrap(): Promise<void> {
   const remoteServer = await readRemoteHostBootstrap();
   if (remoteServer) remoteHostProtocols.install(session.defaultSession.protocol);
-  if (process.platform === "win32") app.setAppUserModelId("ai.omniagi.studio");
+  if (process.platform === "win32") app.setAppUserModelId(PRODUCT_APP_ID);
   const appPath = app.getAppPath();
   sharedResources = new SharedResourceRegistry(
     join(deviceDataRoot, "shared-resources.sqlite3")
@@ -1366,7 +1376,7 @@ async function bootstrap(): Promise<void> {
     join(app.getPath("userData"), "tool-preferences.json")
   );
   await toolPreferences.initialize();
-  const portableWorkspace = new PortableWorkspaceService({ repository, userDataRoot: app.getPath("userData"), deviceDataRoot, bootstrap: portableBootstrap,
+  const portableWorkspace = new PortableWorkspaceService({ productName: PRODUCT_NAME, repository, userDataRoot: app.getPath("userData"), deviceDataRoot, bootstrap: portableBootstrap,
     io: { checkDisk: (path, bytes) => requireDiskWrite(path, { operationWriteBytes: bytes }), admit: bytes => {
       if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > Math.min(freemem(), getHeapStatistics().heap_size_limit - process.memoryUsage().heapUsed) / 8) throw new Error("Portable transfer awaits metadata RAM headroom.");
     } }, toolsPreferences: () => toolPreferences.get(), setToolsPreferences: async value => { await toolPreferences.set(value); },
@@ -1821,7 +1831,7 @@ async function bootstrap(): Promise<void> {
   service.addInstanceRecoveryBoundary(async id => { mapBasemaps.forget(id); });
   for (const brain of await repository.list()) {
     await service.ensureToolPermission(brain.id, "integration.calendar", "ask");
-    await service.ensureToolPermission(brain.id, "studio.configure", "ask", undefined, "Omni interface settings");
+    await service.ensureToolPermission(brain.id, "studio.configure", "ask", undefined, `${PRODUCT_SHORT_NAME} interface settings`);
     await service.ensureToolPermission(brain.id, "utility.calculate", "ask");
     await service.ensureToolPermission(brain.id, "utility.convert", "ask");
     await service.ensureToolPermission(brain.id, "system.location", "ask");
@@ -2316,7 +2326,7 @@ async function bootstrap(): Promise<void> {
     selectFiles: async request => {
       const runtime = await dialog.showOpenDialog({ title: `Select installed ${request.runner} · its --help will be executed without a model`, properties: ["openFile"] });
       if (runtime.canceled || !runtime.filePaths[0]) return null;
-      const model = await dialog.showOpenDialog({ title: "Select local GGUF teacher · no download or Omni identity replacement", properties: ["openFile"], filters: [{ name: "GGUF", extensions: ["gguf"] }] });
+      const model = await dialog.showOpenDialog({ title: "Select local GGUF teacher · no download or native identity replacement", properties: ["openFile"], filters: [{ name: "GGUF", extensions: ["gguf"] }] });
       return model.canceled || !model.filePaths[0] ? null : { runtimePath: runtime.filePaths[0], modelPath: model.filePaths[0] };
     },
     requireLoaded: id => service.requireInstanceLoaded(id), isLoaded: async id => (await service.instanceStatus(id)).phase === "loaded",
@@ -3153,7 +3163,7 @@ async function bootstrap(): Promise<void> {
       const window = mainWindow;
       if (!window || window.isDestroyed() || !window.isVisible() || quitCleanupInProgress) return false;
       const decision = await dialog.showMessageBox(window, {
-        type: "warning", title: "Omni AGI Studio — companion access", message: "Approve this companion access change?",
+        type: "warning", title: `${PRODUCT_NAME} — companion access`, message: "Approve this companion access change?",
         detail: review.detail, buttons: ["Decline", "Approve exact change"], defaultId: 0, cancelId: 0, noLink: true, signal
       });
       return decision.response === 1 && mainWindow === window && !window.isDestroyed() && !signal.aborted && !quitCleanupInProgress;
@@ -3183,7 +3193,7 @@ async function bootstrap(): Promise<void> {
     await assertCurrent();
     const name = (value: string) => value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim().slice(0, 120);
     const decision = await dialog.showMessageBox(window, {
-      type: "question", title: "Omni AGI Studio — spill storage",
+      type: "question", title: `${PRODUCT_NAME} — spill storage`,
       message: "Choose additional spill folders for this brain?",
       detail: `${name(review.deviceName) || "A paired companion"} requested this for ${name(review.brainName) || "the selected brain"}. Only folders you select here will be authorized. Existing drive grants remain unchanged.`,
       buttons: ["Decline", "Choose folders"], defaultId: 0, cancelId: 0, noLink: true, signal: guard.signal
@@ -3284,6 +3294,9 @@ async function bootstrap(): Promise<void> {
       protectedRoots: [repository.root, app.getPath("userData"), deviceDataRoot],
       appImage: process.platform === "linux" ? process.env.APPIMAGE : undefined, openPackage: (file: string) => shell.openPath(file) };
     desktopUpdates = new DesktopUpdateService({ currentVersion: app.getVersion(), arch: process.arch,
+      disabledReason: MAGNUM_EDITION
+        ? "Magnum AI updates are unavailable until a Magnum release source is configured. Install only a verified Magnum AI package; Omni updates cannot be installed here."
+        : undefined,
       mode: desktopUpdateMode({ ...host, packaged: app.isPackaged, platform: process.platform, portableWorkspace: !!portableBootstrap }),
       stagingRoot: join(deviceDataRoot, "desktop-updates"), preferencesPath: join(deviceDataRoot, "desktop-update-preferences.json"),
       ...(sealedWorkspaceRoot ? { portablePackage: {
@@ -3315,11 +3328,11 @@ async function bootstrap(): Promise<void> {
       confirmInstall: async state => {
         const window = mainWindow;
         if (!window || window.isDestroyed() || quitCleanupInProgress) return false;
-        const result = await dialog.showMessageBox(window, { type: "question", title: "Omni AGI Studio update",
-          message: `Install Omni AGI Studio ${state.availableVersion}?`,
+        const result = await dialog.showMessageBox(window, { type: "question", title: `${PRODUCT_NAME} update`,
+          message: `Install ${PRODUCT_NAME} ${state.availableVersion}?`,
           detail: state.portableInPlace
-            ? "Omni will finish saving and replace only the verified runtime. Saved folders and approval stay unchanged. This in-place update is authorized for this device and path only; create a verified new copy if you plan to move the workspace."
-            : "Omni will finish saving before an in-place update. Your system installer may ask you to complete the installation.",
+            ? `${PRODUCT_SHORT_NAME} will finish saving and replace only the verified runtime. Saved folders and approval stay unchanged. This in-place update is authorized for this device and path only; create a verified new copy if you plan to move the workspace.`
+            : `${PRODUCT_SHORT_NAME} will finish saving before an in-place update. Your system installer may ask you to complete the installation.`,
           buttons: ["Not now", "Install update"], defaultId: 0, cancelId: 0, noLink: true });
         return result.response === 1;
       }
@@ -3622,7 +3635,7 @@ async function bootstrap(): Promise<void> {
       join(deviceDataRoot, "background-runtime.json")
     ),
     scheduler: idleCognition,
-    tray: new ElectronBackgroundTray(join(appPath, "build", "icon.svg")),
+    tray: new ElectronBackgroundTray(productIconPath),
     hasVisibleWindows: () =>
       Boolean(mainWindow && !mainWindow.isDestroyed()),
     openStudio: showOrCreateMainWindow,
@@ -3718,7 +3731,7 @@ if (!hasSingleInstanceLock) {
   });
 
   app.whenReady().then(bootstrap).catch((error) => {
-    console.error("Failed to start Omni AGI Studio:", error);
+    console.error(`Failed to start ${PRODUCT_NAME}:`, error);
     app.quit();
   });
 
@@ -3841,7 +3854,7 @@ if (!hasSingleInstanceLock) {
       engine?.setTrustedBackendRequestProvider(undefined);
       // Never hand an installer live files or bypass the saved-work veto above.
       try { await desktopUpdates?.performAfterShutdown(); }
-      catch (error) { dialog.showErrorBox("Omni update could not start", error instanceof Error ? error.message : String(error)); }
+      catch (error) { dialog.showErrorBox(`${PRODUCT_SHORT_NAME} update could not start`, error instanceof Error ? error.message : String(error)); }
       quitAfterCleanup = true; app.quit();
     })().catch(error => {
       releaseRemoteHostingAdmission?.();
@@ -3853,7 +3866,7 @@ if (!hasSingleInstanceLock) {
       triggerWatchRuntime?.resumeAdmissions();
       automationRuntime?.resumeAdmissions();
       quitCleanupInProgress = false;
-      void desktopUpdates?.cancelInstall("Omni couldn’t finish saving. Finish or pause the active work, then retry the update.").catch(() => undefined);
+      void desktopUpdates?.cancelInstall(`${PRODUCT_SHORT_NAME} couldn’t finish saving. Finish or pause the active work, then retry the update.`).catch(() => undefined);
       console.error("Quit paused; saved execution boundary not confirmed:", error);
       dialog.showErrorBox("Work has not reached a saved boundary", error instanceof Error ? error.message : String(error));
     });

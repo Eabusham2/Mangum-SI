@@ -25,7 +25,7 @@ export function RendererStartupGate({ bridge, search, onReload, children }: {
   return <main className="content-page" aria-label="Studio startup">
     <section className="surface" role="alert">
       <h1>Desktop connection unavailable</h1>
-      <p>Studio’s desktop connection did not initialize. Reload this window to retry, or restart Omni AGI Studio.</p>
+      <p>Magnum’s desktop connection did not initialize. Reload this window to retry, or restart Magnum AI.</p>
       <button className="button" type="button" onClick={onReload}>Reload window</button>
     </section>
   </main>;

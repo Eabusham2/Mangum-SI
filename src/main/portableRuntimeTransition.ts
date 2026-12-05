@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { PortableWorkspaceManifest } from "../shared/portableWorkspace";
 import type { PortableBootstrap } from "./portableBootstrap";
 import { portableContains, portableFile, portableReadJson, type PortableIoHooks } from "./portableWorkspaceFiles";
-import { PORTABLE_RUNTIME_CONTROL, isPortableRuntimeSlot } from "./portableRuntimeNative.mjs";
+import { PORTABLE_RUNTIME_CONTROL, isPortableRuntimeSlot, portableProductIdentity } from "./portableRuntimeNative.mjs";
 
 export const portableRuntimeTransitionFormat = "omni-portable-runtime-transition";
 export const portableRuntimeAuthorityName = "portable-runtime-authority.json";
@@ -31,7 +31,7 @@ const matches = (value: unknown, pattern: RegExp): value is string => typeof val
 const sha = /^[a-f0-9]{64}$/;
 const arch = (value: unknown) => value === "x64" || value === "arm64";
 
-function seal(value: unknown, platform: "linux" | "darwin", replacement: boolean): PortableRuntimeSeal {
+function seal(value: unknown, platform: "linux" | "darwin", replacement: boolean, productName?: string): PortableRuntimeSeal {
   if (!record(value) || !exact(value, value.release === undefined ? "receiptSha256,runtime,slot" : "receiptSha256,release,runtime,slot") ||
       (value.slot !== null && (platform !== "linux" || !isPortableRuntimeSlot(value.slot))) ||
       (replacement && platform === "linux" && value.slot === null) || !matches(value.receiptSha256, sha) ||
@@ -40,7 +40,8 @@ function seal(value: unknown, platform: "linux" | "darwin", replacement: boolean
       !Array.isArray(value.runtime.files) || !value.runtime.files.length || value.runtime.files.length > 100_000) {
     throw new Error("The portable runtime transition has an invalid seal.");
   }
-  const expectedExecutable = platform === "darwin" ? "Omni AGI Studio.app/Contents/MacOS/Omni AGI Studio" : "omni-agi-studio";
+  const product = portableProductIdentity(productName);
+  const expectedExecutable = platform === "darwin" ? `${product.macApp}/${product.macExe}` : product.linuxExe;
   if (value.runtime.executable !== expectedExecutable) throw new Error("The portable runtime transition changes the launcher identity.");
   if (replacement || value.release !== undefined) {
     const release = value.release;
@@ -94,8 +95,8 @@ export async function readPortableRuntimeTransition(boot: PortableBootstrap, io:
       value.manifestSha256 !== boot.manifestSha256 || value.platform !== boot.platform) {
     throw new Error("The portable runtime transition belongs to another workspace or manifest.");
   }
-  const previous = seal(value.previous, boot.platform, false);
-  const replacement = seal(value.replacement, boot.platform, true) as PortableRuntimeTransition["replacement"];
+  const previous = seal(value.previous, boot.platform, false, boot.productName);
+  const replacement = seal(value.replacement, boot.platform, true, boot.productName) as PortableRuntimeTransition["replacement"];
   if (previous.receiptSha256 === replacement.receiptSha256 || previous.slot !== null && previous.slot === replacement.slot) {
     throw new Error("The portable runtime transition cannot distinguish its previous and replacement runtimes.");
   }

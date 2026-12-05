@@ -14,7 +14,7 @@ import type { OmniPluginPackage } from "../shared/plugins";
 import type { PortableBootstrap } from "./portableBootstrap";
 import { withPortableSavedDataRead } from "./portableWorkspaceReadScope";
 import { portableContains, portableDirectoryIdentity, portableExists, portableFile, portableFiles, portableOwnsDirectory, portableReadJson, portableRelative, portableRuntimeFile, portableSha256, portableTreeSha256, portableWriteJson, publishPortableDirectory, windowsPortableArchitecture, type PortableDirectoryIdentity, type PortableIoHooks } from "./portableWorkspaceFiles";
-import { LINUX_PORTABLE_EXE, MAC_PORTABLE_APP, POSIX_PORTABLE_LAYOUT, PORTABLE_RUNTIME_CONTROL, WINDOWS_PORTABLE_EXE, isPortableRuntimeSlot, posixPortableArchitecture, posixPortablePaths } from "./portableRuntimeNative.mjs";
+import { POSIX_PORTABLE_LAYOUT, PORTABLE_RUNTIME_CONTROL, isPortableRuntimeSlot, portableProductIdentity, posixPortableArchitecture, posixPortablePaths } from "./portableRuntimeNative.mjs";
 import { portableRuntimeTransitionFormat, readPortableRuntimeTransition, selectPortableRuntimeSeal, type PortableRuntimeSeal, type PortableRuntimeTransition } from "./portableRuntimeTransition";
 
 interface RuntimeReceipt { format: "omni-portable-runtime"; version: 1; portableProtocol: 1; runtimeLayout?: typeof POSIX_PORTABLE_LAYOUT;
@@ -23,6 +23,8 @@ interface RuntimeReceipt { format: "omni-portable-runtime"; version: 1; portable
 type PortableRepository = Pick<BrainRepository, "get" | "save" | "exportBundle" | "importBundle" | "brainDirectory" | "initialize" |
   "configurePluginPortability" | "assertUnlearningSnapshotAllowed">;
 export interface PortableWorkspaceDependencies {
+  /** An exact recognized product, never a user-chosen executable name. */
+  productName?: string;
   repository: PortableRepository;
   userDataRoot: string;
   /** Device-private and not part of the copied folder. */
@@ -52,14 +54,15 @@ interface CreateReceipt { format: "omni-portable-create-receipt"; version: 1; re
 interface AdoptionState { manifestSha256: string; brainId: string; preparedSha256?: string; published: boolean; outputOwner?: PortableDirectoryIdentity }
 interface DestinationReceipt { format: "omni-portable-destination"; version: 1; workspaceId: string; manifestSha256: string; locationSha256: string;
   brainId: string; originChecksum: string; completedSteps: string[]; approved: boolean; approvedPoolBytes?: number; sourceDriveSelectionsDiscarded: boolean }
-const topFiles = new Set(["Omni AGI Studio.exe", "chrome_100_percent.pak", "chrome_200_percent.pak", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "ffmpeg.dll", "icudtl.dat", "libEGL.dll", "libGLESv2.dll", "resources.pak", "snapshot_blob.bin", "v8_context_snapshot.bin", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll", "LICENSE", "LICENSES.chromium.html"]);
-const linuxTopFiles = new Set([LINUX_PORTABLE_EXE, "chrome-sandbox", "chrome_crashpad_handler", "chrome_100_percent.pak", "chrome_200_percent.pak", "icudtl.dat", "libEGL.so", "libGLESv2.so", "libffmpeg.so", "libvk_swiftshader.so", "libvulkan.so.1", "resources.pak", "snapshot_blob.bin", "v8_context_snapshot.bin", "vk_swiftshader_icd.json", "LICENSE", "LICENSE.electron.txt", "LICENSES.chromium.html", "version"]);
+const topFiles = new Set(["chrome_100_percent.pak", "chrome_200_percent.pak", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "ffmpeg.dll", "icudtl.dat", "libEGL.dll", "libGLESv2.dll", "resources.pak", "snapshot_blob.bin", "v8_context_snapshot.bin", "vk_swiftshader.dll", "vk_swiftshader_icd.json", "vulkan-1.dll", "LICENSE", "LICENSES.chromium.html"]);
+const linuxTopFiles = new Set(["chrome-sandbox", "chrome_crashpad_handler", "chrome_100_percent.pak", "chrome_200_percent.pak", "icudtl.dat", "libEGL.so", "libGLESv2.so", "libffmpeg.so", "libvk_swiftshader.so", "libvulkan.so.1", "resources.pak", "snapshot_blob.bin", "v8_context_snapshot.bin", "vk_swiftshader_icd.json", "LICENSE", "LICENSE.electron.txt", "LICENSES.chromium.html", "version"]);
 const macContents = new Set(["Info.plist", "PkgInfo", "CodeResources", "Frameworks", "MacOS", "Resources", "_CodeSignature", "Library"]);
-const resourceNames = new Set(["app.asar", "app.asar.unpacked", "app-update.yml", "portable-runtime.json", "engine-runtime", "engine", "catalog", "tools", "licenses", "LICENSE.md", "COMMERCIAL_LICENSE.md", "THIRD_PARTY_NOTICES.md"]);
-const runtimeCommit = (platform: PortableRuntimePlatform) => platform === "win32" ? WINDOWS_PORTABLE_EXE : posixPortablePaths(platform).commit;
-function runtimeEntry(platform: PortableRuntimePlatform): ((name: string) => boolean) | undefined {
-  if (platform === "darwin") return name => name.startsWith(`${MAC_PORTABLE_APP}/`);
-  if (platform === "linux") return name => linuxTopFiles.has(name) || name.startsWith("locales/") || name.startsWith("resources/");
+const resourceNames = new Set(["app.asar", "app.asar.unpacked", "app-update.yml", "portable-runtime.json", "magnum-icon.svg", "engine-runtime", "engine", "catalog", "tools", "licenses", "LICENSE.md", "COMMERCIAL_LICENSE.md", "THIRD_PARTY_NOTICES.md"]);
+const runtimeCommit = (platform: PortableRuntimePlatform, productName?: string) => platform === "win32" ? portableProductIdentity(productName).windowsExe : posixPortablePaths(platform, productName).commit;
+function runtimeEntry(platform: PortableRuntimePlatform, productName?: string): ((name: string) => boolean) | undefined {
+  const product = portableProductIdentity(productName);
+  if (platform === "darwin") return name => name.startsWith(`${product.macApp}/`);
+  if (platform === "linux") return name => name === product.linuxExe || linuxTopFiles.has(name) || name.startsWith("locales/") || name.startsWith("resources/");
   return undefined;
 }
 function runtimeLinkTarget(platform: "linux" | "darwin", names: string[]): (name: string) => boolean {
@@ -73,8 +76,8 @@ function runtimePlatform(value: unknown): PortableRuntimePlatform {
   if (value !== "win32" && value !== "linux" && value !== "darwin") throw new Error("The selected application has an unsupported portable runtime platform.");
   return value;
 }
-function workspaceExecutable(runtime: RuntimeReceipt): string {
-  return runtime.platform === "darwin" ? `${MAC_PORTABLE_APP}/${runtime.executable}` : runtime.executable;
+function workspaceExecutable(runtime: RuntimeReceipt, productName?: string): string {
+  return runtime.platform === "darwin" ? `${portableProductIdentity(productName).macApp}/${runtime.executable}` : runtime.executable;
 }
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const nativeCopy = promisify(execFile);
@@ -90,6 +93,7 @@ function matchesVerifiedRuntime(runtime: RuntimeReceipt, verified?: VerifiedPort
 
 /** Creation uses exact saved archives and only main-chosen paths; no native Load. */
 export class PortableWorkspaceService {
+  private readonly product: ReturnType<typeof portableProductIdentity>;
   private current: PortableWorkspaceStatus = { portable: false, state: "installed" };
   private initialized?: Promise<void>;
   private manifest?: PortableWorkspaceManifest;
@@ -100,6 +104,7 @@ export class PortableWorkspaceService {
   private readonly creating = new Map<string, { sha: string; promise: Promise<PortableWorkspaceCreateResult> }>();
   private preparing?: { requestId: string; promise: Promise<PortableWorkspaceStatus> };
   constructor(private readonly dependencies: PortableWorkspaceDependencies) {
+    this.product = portableProductIdentity(dependencies.productName);
     if (dependencies.bootstrap) this.current = { portable: true, state: "review-required", workspaceId: dependencies.bootstrap.workspaceId };
   }
   assertRuntimeAllowed(): void { if (this.current.portable && this.current.state !== "ready") throw new Error(this.current.error ?? "This portable folder waits for current-device destination and resource review. Its saved brain remains intact and Unloaded."); }
@@ -133,12 +138,12 @@ export class PortableWorkspaceService {
       const retained = await portableReadJson<CreateReceipt>(privateRoot, receiptName, this.dependencies.io);
       if (retained.format !== "omni-portable-create-receipt" || retained.version !== 1 || retained.requestSha256 !== requestSha256 || retained.destination !== input.destination) throw new Error("Portable request receipt belongs to different operands.");
       if (!["preparing", "complete"].includes(retained.state)) throw new Error(retained.error ?? "The earlier portable request is terminal and was not replayed.");
-      const platform = runtimePlatform(retained.runtimePlatform ?? "win32"), commit = runtimeCommit(platform);
+      const platform = runtimePlatform(retained.runtimePlatform ?? "win32"), commit = runtimeCommit(platform, this.product.productName);
       if (retained.state === "preparing" && retained.outputOwner && retained.preparedTreeSha256 && retained.result &&
           !await portableExists(join(input.destination, commit))) {
         if (retained.stage !== join(dirname(input.destination), `.omni-portable-${retained.workspaceId}`)) throw new Error("Portable publication staging path changed.");
         const recoveringIo = { ...this.dependencies.io, signal: operation.signal, checkDisk: (path: string, bytes: number) => operation.checkDisk(path, bytes), checkpoint: () => operation.checkpoint() };
-        await publishPortableDirectory(retained.stage, input.destination, commit, recoveringIo, async () => undefined, retained.outputOwner, retained.preparedTreeSha256, runtimeEntry(platform));
+        await publishPortableDirectory(retained.stage, input.destination, commit, recoveringIo, async () => undefined, retained.outputOwner, retained.preparedTreeSha256, runtimeEntry(platform, this.product.productName));
       }
       if (retained.manifestSha256 && await portableExists(join(input.destination, PORTABLE_MARKER))) {
         const marker = await portableReadJson<{ id: string; manifestSha256: string }>(input.destination, PORTABLE_MARKER, this.dependencies.io);
@@ -201,7 +206,7 @@ export class PortableWorkspaceService {
           equal(copied, expected);
           if (copied.mode !== expected.mode || copied.kind !== expected.kind) throw new Error(`Native bundle metadata differs for ${name}.`);
         }
-        if (platform === "darwin") copied.path = `${MAC_PORTABLE_APP}/${copied.path}`;
+        if (platform === "darwin") copied.path = `${this.product.macApp}/${copied.path}`;
         files.push(copied); bytes += copied.bytes;
         await operation.checkpoint({ phase: "portable-runtime", label: "Copying the selected native application", filesCompleted: files.length, filesTotal: names.length,
           logicalBytesCompleted: bytes, physicalBytesAdded: bytes });
@@ -222,7 +227,7 @@ export class PortableWorkspaceService {
         themePackage = await portableWriteJson(join(stage, "portable", "theme.json"), value, io, true); themePackage.path = "portable/theme.json"; bytes += themePackage.bytes;
       }
       const manifest: PortableWorkspaceManifest = { format: "omni-portable-workspace", version: 1, id: workspaceId, createdAt: new Date().toISOString(),
-        runtime: { platform, architecture: runtime.architecture, workerArchitecture: runtime.workerArchitecture, executable: workspaceExecutable(runtime), files },
+        runtime: { platform, architecture: runtime.architecture, workerArchitecture: runtime.workerArchitecture, executable: workspaceExecutable(runtime, this.product.productName), files },
         selected: { brainId: brain.id, name: brain.name, originChecksum: brain.originChecksum, bundle }, settings: settingsFile, ...(themePackage ? { themePackage } : {}),
         authority: "destination-review-required", reservation: { policy: "destination-local-planner", requestedPoolBytes: brain.config.storagePoolBytes, mode: brain.config.storagePoolMode, shippedPaddingBytes: 0 }, savedContent: "unsanitized-private-archive" };
       const manifestFile = await portableWriteJson(join(stage, PORTABLE_MANIFEST), manifest, io, true);
@@ -234,7 +239,7 @@ export class PortableWorkspaceService {
       await operation.checkpoint({ phase: "portable-publication", label: "Publishing the verified portable folder", filesCompleted: result.files, filesTotal: result.files, logicalBytesCompleted: bytes, logicalBytesTotal: bytes, physicalBytesAdded: bytes });
       await verifyParent();
       operation.signal.throwIfAborted(); if (await portableExists(input.destination)) throw new Error("Portable destination appeared before publication; nothing was overwritten.");
-      await publishPortableDirectory(stage, input.destination, runtimeCommit(platform), io, async owner => {
+      await publishPortableDirectory(stage, input.destination, runtimeCommit(platform, this.product.productName), io, async owner => {
         outputOwner = owner; receipt.outputOwner = owner; await portableWriteJson(receiptPath, receipt, this.dependencies.io);
       }); published = true;
       // The folder is now real. A late Stop never converts it into a non-effect.
@@ -249,7 +254,7 @@ export class PortableWorkspaceService {
     }
   }
   private workspaceRuntimeRoot(root: string, platform: PortableRuntimePlatform): string {
-    return platform === "darwin" ? join(root, MAC_PORTABLE_APP) : root;
+    return platform === "darwin" ? join(root, this.product.macApp) : root;
   }
   private async copyMacRuntime(root: string, destination: string, names: string[], io: PortableIoHooks, operation: BrainStorageOperationHooks, allowLinkTarget: (path: string) => boolean): Promise<Map<string, PortableFile>> {
     if (process.platform !== "darwin") throw new Error("Create the portable macOS app copy on a Mac so its native bundle metadata can be preserved.");
@@ -294,7 +299,7 @@ export class PortableWorkspaceService {
           }
           continue;
         }
-        if (entry.isFile() && allowed.has(entry.name)) collect(entry.name);
+        if (entry.isFile() && (allowed.has(entry.name) || entry.name === (platform === "win32" ? this.product.windowsExe : this.product.linuxExe))) collect(entry.name);
         else if (entry.isDirectory() && ["locales", "resources"].includes(entry.name)) {
           if (entry.name === "resources") await validateResources(entry.name);
           for await (const name of portableFiles(root, entry.name, platform === "linux" ? path => path.startsWith("resources/engine-runtime/") : undefined)) collect(name);
@@ -306,7 +311,7 @@ export class PortableWorkspaceService {
   private async readRuntime(root: string, io = this.dependencies.io, expected?: PortableRuntimePlatform): Promise<RuntimeReceipt> {
     if (!(await lstat(root)).isDirectory()) throw new Error("The selected portable application must be a real directory.");
     const layout = expected ?? (basename(root).endsWith(".app") ? "darwin"
-      : await portableExists(join(root, LINUX_PORTABLE_EXE)) ? "linux" : "win32");
+      : await portableExists(join(root, this.product.linuxExe)) ? "linux" : "win32");
     const mac = layout === "darwin";
     const resources = mac ? "Contents/Resources" : "resources";
     for (const directory of (mac ? ["Contents", "Contents/MacOS", resources, `${resources}/engine-runtime`] : [resources, `${resources}/engine-runtime`])) {
@@ -314,7 +319,7 @@ export class PortableWorkspaceService {
     }
     const receiptName = layout === "win32" ? "resources/portable-runtime.json" : posixPortablePaths(layout).receipt;
     const runtime = await portableReadJson<RuntimeReceipt>(root, receiptName, io), platform = runtimePlatform(runtime.platform);
-    const executable = platform === "win32" ? WINDOWS_PORTABLE_EXE : posixPortablePaths(platform).executable;
+    const executable = platform === "win32" ? this.product.windowsExe : posixPortablePaths(platform, this.product.productName).executable;
     if (runtime.format !== "omni-portable-runtime" || runtime.version !== 1 || runtime.portableProtocol !== 1 ||
       platform !== layout ||
       (platform !== "win32" && runtime.runtimeLayout !== POSIX_PORTABLE_LAYOUT) || runtime.executable !== executable ||
@@ -328,7 +333,7 @@ export class PortableWorkspaceService {
   private async verifyNativeRuntimeFiles(workspace: string, platform: "darwin" | "linux", manifest: PortableWorkspaceManifest,
     root = this.workspaceRuntimeRoot(workspace, platform)): Promise<void> {
     const io = this.dependencies.io;
-    const prefix = platform === "darwin" ? `${MAC_PORTABLE_APP}/` : "";
+    const prefix = platform === "darwin" ? `${this.product.macApp}/` : "";
     if (!Array.isArray(manifest.runtime?.files) || manifest.runtime.platform !== platform) throw new Error("Portable manifest has no native runtime file inventory.");
     const names = await this.runtimeNames(root, platform, io);
     if (names.length !== manifest.runtime.files.length) throw new Error("Portable runtime file set differs from the workspace manifest.");
@@ -359,7 +364,7 @@ export class PortableWorkspaceService {
     const seal = selectPortableRuntimeSeal(boot, manifest.runtime, verified.sha256, transition?.transition);
     const runtime = await this.readRuntime(root, io, boot.platform);
     if (seal.release) matchesVerifiedRuntime(runtime, { ...seal.release, platform: boot.platform, architecture: seal.runtime.architecture });
-    if (seal.runtime.platform !== runtime.platform || seal.runtime.executable !== workspaceExecutable(runtime) ||
+    if (seal.runtime.platform !== runtime.platform || seal.runtime.executable !== workspaceExecutable(runtime, this.product.productName) ||
         seal.runtime.architecture !== runtime.architecture || seal.runtime.workerArchitecture !== runtime.workerArchitecture) {
       throw new Error("Portable manifest differs from the native runtime receipt.");
     }
@@ -384,13 +389,13 @@ export class PortableWorkspaceService {
     const names = await this.runtimeNames(directory, boot.platform, io), allowed = runtimeLinkTarget(boot.platform, names), files: PortableFile[] = [];
     for (const name of names.sort()) {
       const entry = await portableRuntimeFile(directory, name, io, undefined, allowed);
-      if (boot.platform === "darwin") entry.path = `${MAC_PORTABLE_APP}/${entry.path}`;
+      if (boot.platform === "darwin") entry.path = `${this.product.macApp}/${entry.path}`;
       files.push(entry);
     }
     const receiptSha256 = (await portableFile(directory, posixPortablePaths(boot.platform).receipt, io)).sha256;
     if (receiptSha256 === previous.receiptSha256) throw new Error("The replacement has the same portable runtime receipt.");
     return { previousJournalSha256, transition: { format: portableRuntimeTransitionFormat, version: 1, workspaceId: boot.workspaceId, manifestSha256: boot.manifestSha256, platform: boot.platform,
-      previous, replacement: { slot, receiptSha256, runtime: { platform: runtime.platform, executable: workspaceExecutable(runtime),
+      previous, replacement: { slot, receiptSha256, runtime: { platform: runtime.platform, executable: workspaceExecutable(runtime, this.product.productName),
         architecture: runtime.architecture, workerArchitecture: runtime.workerArchitecture, files },
         release: { appVersion: release.appVersion, sourceCommit: release.sourceCommit, archiveSha256: release.archiveSha256 } } } };
   }
@@ -404,7 +409,7 @@ export class PortableWorkspaceService {
     id(manifest.selected.brainId); file(manifest.selected.bundle); file(manifest.settings);
     if (boot.platform === "win32") {
       const runtime = await this.readRuntime(boot.root, this.dependencies.io, boot.platform);
-      if (manifest.runtime?.platform !== runtime.platform || manifest.runtime.executable !== workspaceExecutable(runtime) ||
+      if (manifest.runtime?.platform !== runtime.platform || manifest.runtime.executable !== workspaceExecutable(runtime, this.product.productName) ||
           manifest.runtime.architecture !== runtime.architecture || manifest.runtime.workerArchitecture !== runtime.workerArchitecture) throw new Error("Portable manifest differs from the native runtime receipt.");
     } else this.mountedRuntime = (await this.readMountedRuntime(boot, manifest)).seal;
     this.manifest = manifest;

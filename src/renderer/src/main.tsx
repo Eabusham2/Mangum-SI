@@ -4,6 +4,7 @@ import { App } from "./App";
 import { RendererStartupGate } from "./RendererStartupGate";
 import { SideChatDetachedWindow } from "./SideChatPanel";
 import "./styles.css";
+import "./magnum.css";
 
 const detached = /^#side-chat=([0-9a-f-]+)$/.exec(window.location.hash)?.[1];
 ReactDOM.createRoot(document.getElementById("root")!).render(

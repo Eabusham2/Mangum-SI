@@ -8,22 +8,44 @@ export const LINUX_PORTABLE_EXE = "omni-agi-studio";
 export const MAC_PORTABLE_EXE = "Contents/MacOS/Omni AGI Studio";
 export const PORTABLE_RUNTIME_CONTROL = ".omni-portable-runtime";
 
+/** Recognized product identities, never arbitrary executable paths. */
+export function portableProductIdentity(productName = "Omni AGI Studio") {
+  if (productName !== "Omni AGI Studio" && productName !== "Magnum AI") throw new Error("Unsupported portable product identity.");
+  return { productName, packageName: productName === "Magnum AI" ? "magnum-ai" : "omni-agi-studio",
+    appId: productName === "Magnum AI" ? "ai.magnum.studio" : "ai.omniagi.studio",
+    macApp: `${productName}.app`, windowsExe: `${productName}.exe`,
+    linuxExe: productName === "Magnum AI" ? "magnum-ai" : LINUX_PORTABLE_EXE,
+    macExe: `Contents/MacOS/${productName}` };
+}
+
+export function portableProductFromPackage(packaged) {
+  if (!packaged || typeof packaged !== "object" || Array.isArray(packaged)) throw new Error("Unsupported packaged portable product identity.");
+  // Old v1 packages can omit the npm name. Their only admitted identity is Omni.
+  const product = packaged.name === undefined || packaged.name === "omni-agi-studio" ? portableProductIdentity()
+    : packaged.name === "magnum-ai" ? portableProductIdentity("Magnum AI") : undefined;
+  if (!product || packaged.build !== undefined && (packaged.build?.productName !== product.productName || packaged.build?.appId !== product.appId)) {
+    throw new Error("Unsupported packaged portable product identity.");
+  }
+  return product;
+}
+
 export function isPortableRuntimeSlot(value) {
   return typeof value === "string" && /^slot-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.exec(value)?.[0] === value;
 }
 
 /** Only a validated immutable relative slot can be placed into this program. */
-export function portableLinuxLauncher(slot) {
+export function portableLinuxLauncher(slot, productName) {
   if (!isPortableRuntimeSlot(slot)) throw new Error("Invalid portable runtime slot.");
   return '#!/bin/sh\nset -eu\nlauncher=$(/usr/bin/readlink -f -- "$0")\n' +
-    'exec "${launcher%/*}/' + PORTABLE_RUNTIME_CONTROL + '/' + slot + '/' + LINUX_PORTABLE_EXE + '" "$@"\n';
+    'exec "${launcher%/*}/' + PORTABLE_RUNTIME_CONTROL + '/' + slot + '/' + portableProductIdentity(productName).linuxExe + '" "$@"\n';
 }
 
-export function posixPortablePaths(platform) {
-  if (platform === "darwin") return { resources: "Contents/Resources", receipt: "Contents/Resources/portable-runtime.json", executable: MAC_PORTABLE_EXE, commit: MAC_PORTABLE_APP };
+export function posixPortablePaths(platform, productName) {
+  const product = portableProductIdentity(productName);
+  if (platform === "darwin") return { resources: "Contents/Resources", receipt: "Contents/Resources/portable-runtime.json", executable: product.macExe, commit: product.macApp };
   // Existing Linux archive updaters admit resources/tools, not arbitrary
   // new names at the top level of resources.
-  if (platform === "linux") return { resources: "resources", receipt: "resources/tools/portable-runtime.json", executable: LINUX_PORTABLE_EXE, commit: LINUX_PORTABLE_EXE };
+  if (platform === "linux") return { resources: "resources", receipt: "resources/tools/portable-runtime.json", executable: product.linuxExe, commit: product.linuxExe };
   throw new Error("Unsupported portable POSIX application platform.");
 }
 
