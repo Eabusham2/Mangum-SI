@@ -127,6 +127,29 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
                 self.assertLessEqual(len(result.error), 320)
                 provider.assert_not_called()
 
+    def test_numeric_native_probe_evidence_survives_only_the_typed_internal_error(self):
+        import managed_memory_inventory as inventory
+        from .test_managed_memory_inventory_entrypoint import NumericDarwin
+        library = NumericDarwin("permission", failed_pid=11)
+        def observe():
+            return inventory.observe_managed_memory(10, required_pids=(10, 11), pass_provider=inventory._darwin_pass)
+        sampler = ManagedProcessMemorySampler(worker_pid=11, owner_pid="10", owner_scope="brain-worker-family",
+            provider=observe, owner_inventory_provider=lambda: self.custody_frame(1))
+        with patch.object(inventory, "_darwin_api", return_value=library):
+            result = sampler.sample(force=True)
+        self.assertFalse(result.verified)
+        for detail in ("pid=11", "errno=1", "received=0", "expected=", "root=0", "required=1", "present=-1"):
+            self.assertIn(detail, result.error)
+        self.assertLessEqual(len(result.error), 320)
+        self.assertEqual(library.root_reads, 1)
+        # An unrelated OS exception cannot smuggle attributes into diagnostics.
+        untrusted = OSError("/private/sensitive/path")
+        untrusted.failed_pid = 123
+        sampler.provider = Mock(side_effect=untrusted)
+        rejected = sampler.sample(force=True)
+        self.assertNotIn("pid=123", rejected.error)
+        self.assertNotIn("sensitive", rejected.error)
+
     def test_trusted_app_root_sums_only_main_renderer_gpu_and_owned_children(self):
         table = parse_posix_process_table(b"1 0 100\n10 1 1000\n11 10 2000\n12 10 3000\n13 11 4000\n20 1 99999\n21 20 99999\n")
         result = managed_family_sample(table, 10, 11, "managed-app-process-family")

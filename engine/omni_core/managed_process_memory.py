@@ -98,6 +98,16 @@ def _sampling_failure(reason, error):
     args = error.args
     detail = args[0] if len(args) == 1 and type(args[0]) is str and len(args[0]) <= 160 else None
     suffix = ": " + detail if detail in _OBSERVATION_VALIDATION_MESSAGES else ""
+    probe_type = getattr(sys.modules.get("managed_memory_inventory"), "_DarwinProcessProbeError", None)
+    if probe_type is not None and type(error) is probe_type:
+        pid, code, received, expected = error.failed_pid, error.probe_errno, error.received_bytes, error.expected_bytes
+        if (type(pid) is int and 1 <= pid <= (1 << 31) - 1
+                and all(type(value) is int and -(1 << 31) <= value <= (1 << 31) - 1 for value in (code, received))
+                and type(expected) is int and 0 < expected <= (1 << 20)
+                and type(error.is_root) is bool and type(error.is_required) is bool
+                and type(error.present) is int and error.present in (-1, 0, 1)):
+            suffix += " [pid=%d errno=%d received=%d expected=%d root=%d required=%d present=%d]" % (
+                pid, code, received, expected, error.is_root, error.is_required, error.present)
     return ("managed process family residency unavailable (%s; %s%s); admission must pause" %
         (reason, kind, suffix))[:320]
 

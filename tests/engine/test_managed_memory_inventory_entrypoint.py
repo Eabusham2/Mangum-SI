@@ -71,6 +71,25 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
                 self.assertEqual(library.root_reads, 1)
                 self.assertEqual(library.queries[12], 1)
 
+    def test_native_probe_failure_retains_numeric_pid_errno_sizes_and_required_relation(self):
+        for mode in ("present", "permission", "short"):
+            for pid in (10, 11, 12):
+                with self.subTest(mode=mode, pid=pid):
+                    library = NumericDarwin(mode, failed_pid=pid)
+                    with patch.object(M, "_darwin_api", return_value=library):
+                        with self.assertRaises(OSError) as failed:
+                            M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+                    error = failed.exception
+                    expected = ctypes.sizeof(M._DarwinInfo)
+                    self.assertEqual(getattr(error, "failed_pid", None), pid)
+                    self.assertEqual(error.probe_errno, errno.EPERM if mode == "permission" else errno.ESRCH)
+                    self.assertEqual(error.received_bytes, expected - 1 if mode == "short" else 0)
+                    self.assertEqual(error.expected_bytes, expected)
+                    self.assertEqual(error.is_root, pid == 10)
+                    self.assertEqual(error.is_required, pid in (10, 11))
+                    self.assertEqual(error.present, 1 if mode == "present" and pid != 10 else -1)
+                    self.assertEqual(library.root_reads, 1)
+
     def test_required_root_or_worker_disappearance_cannot_be_retried_as_a_smaller_family(self):
         for pid in (10, 11):
             with self.subTest(pid=pid):

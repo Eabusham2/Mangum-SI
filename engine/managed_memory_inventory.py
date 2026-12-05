@@ -87,6 +87,15 @@ class _DarwinFamilyChanged(ValueError):
         self.missing_pid, self.observed_rows = missing_pid, observed_rows or {}
 
 
+class _DarwinProcessProbeError(OSError):
+    """Closed numeric evidence from one failed native read; never an admission."""
+    def __init__(self, pid, error, received, expected, root_pid, present=-1):
+        super().__init__("Darwin managed identity/residency is unavailable")
+        self.failed_pid, self.probe_errno = pid, error
+        self.received_bytes, self.expected_bytes = received, expected
+        self.is_root, self.is_required, self.present = pid == root_pid, None, present
+
+
 def observe_managed_memory(root_pid: int, *, required_pids=(),
                            pass_provider: Callable[[int, Callable[[], None]], ObservationPass] | None = None,
                            now: Callable[[], float] = time.monotonic) -> ManagedMemoryInventory:
@@ -129,6 +138,9 @@ def observe_managed_memory(root_pid: int, *, required_pids=(),
             if len(presence) > MAX_ROWS:
                 raise ValueError("managed process presence inventory exceeds its envelope")
             return ManagedMemoryInventory(root_pid, result, presence)
+        except _DarwinProcessProbeError as failed:
+            failed.is_required = failed.failed_pid in required
+            raise  # Evidence only: present/denied/ABI/required failures never gain a retry.
         except _DarwinFamilyChanged as changed:
             same_required(changed.observed_rows, complete=False)
             if changed.missing_pid in required:
@@ -260,10 +272,12 @@ def _darwin_pass(root_pid: int, within_window) -> ObservationPass:
             # An exited descendant is topology churn, not a zero-RSS row. Only
             # a fresh complete PID list can prove exit; present/denied/ABI reads
             # retain their original failure instead of silently dropping a PID.
-            if (received == 0 and expected_parent is not None and error in (0, errno.ESRCH)
-                    and pid not in pids(1, 0)):
-                raise _DarwinFamilyChanged(missing_pid=pid, observed_rows=rows)
-            raise OSError("Darwin managed identity/residency is unavailable")
+            present = -1
+            if received == 0 and expected_parent is not None and error in (0, errno.ESRCH):
+                present = int(pid in pids(1, 0))
+                if not present:
+                    raise _DarwinFamilyChanged(missing_pid=pid, observed_rows=rows)
+            raise _DarwinProcessProbeError(pid, error, received, size, root_pid, present)
         within_window()
         if info.bsd.pid != pid or expected_parent is not None and info.bsd.parent_pid != expected_parent:
             raise ValueError("Darwin managed process parent/incarnation changed")
