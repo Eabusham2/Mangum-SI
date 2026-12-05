@@ -85,11 +85,12 @@ async function pendingUltraFixture() {
     await plans.create(brain.id, plan, [{ kind: "selection", selectionId: "owned-lesson" }]);
   })).rejects.toBe(boundary);
   const brain = await repository.get(String(request.mock.calls[0]![1].brainId));
+  const initialTimeout = request.mock.calls[0]![2];
   expect(brain.config.nativeArchitecture?.formatVersion).toBe(3);
   expect(brain.readiness.recovery?.foundation).toEqual({ hardwareTier: "ultra-workstation", modalities: [], origin: "ground-up" });
   request.mockClear(); budgetsAtDispatch.length = 0;
   return { root, repository, registry, planner, plans, service, engine, request, boundary, brain, foundation, file, selections,
-    budgetsAtDispatch, setAvailableBytes: (bytes: number) => { available = bytes; } };
+    budgetsAtDispatch, initialTimeout, setAvailableBytes: (bytes: number) => { available = bytes; } };
 }
 
 it("re-admits a no-Root Ultra foundation with its recorded geometry and Main-owned current source bytes", async () => {
@@ -97,8 +98,9 @@ it("re-admits a no-Root Ultra foundation with its recorded geometry and Main-own
   await writeFile(f.file, Buffer.alloc(2 * MIB, "a"));
   await f.selections.put({ ...(await f.selections.get("owned-lesson"))!, bytes: 2 * MIB });
   await expect(f.service.resumeFoundation(f.brain.id, f.foundation)).rejects.toBe(f.boundary);
-  const [method, params] = f.request.mock.calls[0]!;
+  const [method, params, timeout] = f.request.mock.calls[0]!;
   expect(method).toBe("create");
+  expect([f.initialTimeout, timeout]).toEqual([ENGINE_REQUEST_NO_DEADLINE, ENGINE_REQUEST_NO_DEADLINE]);
   expect(params).toMatchObject({ brainId: f.brain.id, config: f.brain.config,
     hardwareTier: f.foundation.hardwareTier, modalities: f.foundation.modalities,
     origin: "ground-up", nativeArchitecture: f.brain.config.nativeArchitecture });
