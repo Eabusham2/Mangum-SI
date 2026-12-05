@@ -4,18 +4,21 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
+import ast
 import gc
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import threading
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 import weakref
+import uuid
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,6 +74,108 @@ class UltraStateStoreCases(unittest.TestCase):
         encoded = S._canonical(manifest)
         path.write_bytes(encoded)
         return S.StatePointer(pointer.owner_scope, pointer.generation, pointer.revision, hashlib.sha256(encoded).hexdigest())
+
+    def test_derived_cache_preparation_creates_private_parents_without_touching_siblings(self):
+        parent = self.directory / "engine" / "state" / "live-substrate-cache"
+        target = parent / ("c" * 32)
+        self.assertEqual(S._prepare_cache_directory(target), target)
+        kept = target / "owned.txt"
+        kept.write_text("keep")
+        self.assertEqual(S._prepare_cache_directory(target), target)
+        self.assertEqual(kept.read_text(), "keep")
+        if os.name == "posix":
+            for path in (parent, target):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        strict = self.directory / "missing-authority" / "checkpoint"
+        with self.assertRaisesRegex(S.UltraStateError, "parent directory must already exist"):
+            S.UltraStateStore(strict, "brain:fixture")
+        self.assertFalse(strict.parent.exists())
+
+    def test_derived_cache_preparation_refuses_symlink_ancestors_files_and_traversal(self):
+        outside = self.directory / "outside"
+        outside.mkdir()
+        link = self.directory / "linked-cache"
+        link.symlink_to(outside, target_is_directory=True)
+        regular = self.directory / "not-a-directory"
+        regular.write_text("keep")
+        for path in (link / "child" / "cache", regular / "child", self.directory / ".." / "escape"):
+            with self.subTest(path=path), self.assertRaises(S.UltraStateError):
+                S._prepare_cache_directory(path)
+        self.assertEqual(tuple(outside.iterdir()), ())
+        self.assertEqual(regular.read_text(), "keep")
+
+    @unittest.skipUnless(os.name == "posix", "needs directory descriptors")
+    def test_derived_cache_preparation_does_not_follow_a_replaced_parent(self):
+        parent, outside = self.directory / "cache-parent", self.directory / "outside"
+        parent.mkdir(); outside.mkdir()
+        moved = self.directory / "original-parent"
+        child = S._Directory.child
+        changed = False
+
+        def replace_parent(directory, name, **options):
+            nonlocal changed
+            if directory.path == parent and not changed:
+                changed = True
+                parent.rename(moved)
+                parent.symlink_to(outside, target_is_directory=True)
+            return child(directory, name, **options)
+
+        with patch.object(S._Directory, "child", replace_parent):
+            with self.assertRaises(S.UltraStateError):
+                S._prepare_cache_directory(parent / "session" / "pages")
+        self.assertTrue(changed)
+        self.assertEqual(tuple(outside.iterdir()), ())
+
+    def _rollback_cache_boundary(self, relative, class_name, *, refuse_disk=False):
+        # Run the unchanged production method with inert closure metadata and
+        # the real StateStore, stopping before any neural source is inspected.
+        path = ROOT / "engine/omni_core" / relative
+        tree = ast.parse(path.read_text())
+        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+        method = next(node for node in owner.body if isinstance(node, ast.FunctionDef) and node.name == "_capture_disk")
+        class ReachedNeuralCapture(RuntimeError): pass
+        def neural_boundary(*_args): raise ReachedNeuralCapture()
+        namespace = dict(Path=Path, uuid=uuid, UltraStateStore=S.UltraStateStore,
+            _safe_ancestors=S._safe_ancestors, _prepare_cache_directory=S._prepare_cache_directory,
+            UltraNativeNeuralStateError=ValueError, UltraNativeRollbackError=ValueError,
+            UltraNativeNeuralState=SimpleNamespace(_size=lambda _closure: 0),
+            checkpoint=SimpleNamespace(_locked=neural_boundary))
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[method], type_ignores=[])), str(path), "exec"), namespace)
+        joint = class_name == "UltraNativeNeuralMutationSnapshot"
+        directory = self.directory / ("joint" if joint else "projection") / "new-transaction" / "neural"
+        source = SimpleNamespace(metadata_budget=4096, max_nodes=64, scope="brain:inert-cache", _admissions=[],
+            _retired=[], _state_store=None, _admit=lambda *_args: object(), _inspect=neural_boundary,
+            closure=SimpleNamespace(projections=(), recurrences=()) if joint else ((), (), (), ()))
+        reservations = []
+        def reserve_disk(size, purpose):
+            self.assertFalse(directory.exists(), "cache was created before its disk admission")
+            reservations.append((size, purpose))
+            if refuse_disk: raise Pressure("inert disk refusal")
+        arguments = (None, {}, [], directory, reserve_disk, None, 8) if joint else (None, 0, directory, reserve_disk, None, 8)
+        try:
+            with self.assertRaises(Pressure if refuse_disk else ReachedNeuralCapture):
+                namespace["_capture_disk"](source, *arguments)
+            self.assertTrue(reservations)
+            if refuse_disk:
+                self.assertFalse(directory.exists())
+                self.assertIsNone(source._state_store)
+            else:
+                self.assertTrue(directory.is_dir())
+                self.assertEqual(source._state_store.root.parent, directory)
+                self.assertIsNone(source._state_store.current_pointer())
+        finally:
+            if source._state_store is not None: source._state_store.discard_ephemeral()
+
+    def test_joint_rollback_prepares_missing_cache_parents_after_disk_admission(self):
+        self._rollback_cache_boundary("ultra_native_neural_state.py", "UltraNativeNeuralMutationSnapshot")
+
+    def test_projection_rollback_prepares_nested_cache_parents_after_disk_admission(self):
+        self._rollback_cache_boundary("ultra_native_rollback.py", "UltraNativeMutationSnapshot")
+
+    def test_refused_rollback_disk_admission_creates_no_cache_parents(self):
+        for relative, name in (("ultra_native_neural_state.py", "UltraNativeNeuralMutationSnapshot"),
+                               ("ultra_native_rollback.py", "UltraNativeMutationSnapshot")):
+            with self.subTest(relative=relative): self._rollback_cache_boundary(relative, name, refuse_disk=True)
 
     def test_compositional_types_round_trip_without_executable_or_base64_data(self):
         snapshot = {"nil": None, "bool": True, "int": -(2 ** 128), "float": -0.0, "text": "hello \U0001f9e0",

@@ -258,8 +258,6 @@ export class LearningCoordinator {
       } else if (input.kind === "selection") {
         const selection = await this.options.selectedResources?.get(input.selectionId);
         if (!selection) throw new Error("The selected learning material is no longer available.");
-        if (selection.state !== "selected" && (selection.brainId !== brainId || selection.learningTaskId !== id))
-          throw new Error("Another Build or Learn task already owns this selected material.");
         sources.push({ id: sourceId, kind: "selection", label: selection.label, state: "pending",
           spec: { kind: "selection", selectionId: input.selectionId } });
       } else sources.push({ id: sourceId, kind: "web", label: input.url, state: "pending", crawlId: sourceId.slice(0, 32), spec: { ...input } });
@@ -277,8 +275,9 @@ export class LearningCoordinator {
       for (const source of sources) if (source.kind === "selection") {
         const selectionId = learningId(source.spec.selectionId, "selected learning material");
         const before = await this.options.selectedResources!.get(selectionId);
-        await this.options.selectedResources!.claimForLearning(selectionId, brainId, id);
-        if (before?.state === "selected") provisional.push(selectionId);
+        const claimed = await this.options.selectedResources!.claimForLearning(selectionId, brainId, id);
+        source.spec = { ...source.spec, selectionId: claimed.id };
+        if (before?.state === "selected" || claimed.id !== selectionId) provisional.push(claimed.id);
       }
       saved = store.create(task, sources, claims);
     } catch (error) {
@@ -379,10 +378,12 @@ export class LearningCoordinator {
               if (!selections) throw new Error("Selected learning material is unavailable in this runtime.");
               const selectionId = learningId(source.spec.selectionId, "selected learning material");
               const selection = await selections.claimForLearning(selectionId, active.brainId, active.taskId);
+              if (selection.id !== selectionId)
+                source = store.updateSource(active.taskId, source.id, { spec: { ...source.spec, selectionId: selection.id } });
               const manifest = selection.manifestId ? await this.options.manifest(active.brainId, selection.manifestId)
                 : await this.options.prepare(active.brainId, selection.paths, signal);
               if (manifest.brainId !== active.brainId) throw new Error("Selected source manifest belongs to another instance.");
-              await selections.commitManifest(selectionId, manifest.id);
+              await selections.commitManifest(selection.id, manifest.id);
               manifestId = manifest.id;
               source = store.updateSource(active.taskId, source.id, { manifestId, spec: { ...source.spec, manifestSha256: manifest.manifestHash } });
             }
@@ -402,8 +403,8 @@ export class LearningCoordinator {
             const result = await this.options.ingest(active.brainId, manifestId, store.get(active.taskId).epochs, control);
             if (source.kind === "selection" && result.coverage.complete && !result.paused && !store.get(active.taskId).inheritedFrom) {
               const selectionId = learningId(source.spec.selectionId, "selected learning material");
-              await this.options.selectedResources!.claimForLearning(selectionId, active.brainId, active.taskId);
-              await this.options.selectedResources!.complete(selectionId);
+              const selection = await this.options.selectedResources!.claimForLearning(selectionId, active.brainId, active.taskId);
+              await this.options.selectedResources!.complete(selection.id);
             }
             source = store.updateSource(active.taskId, source.id, { coverage: result.coverage,
               state: result.coverage.complete && !result.paused ? "complete" : "paused", error: result.pauseReason });

@@ -1,13 +1,18 @@
 /** Main Build boundary control flow; no native Worker is launched. */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrainService } from "../src/main/brainService";
 import { BrainRepository } from "../src/main/brainRepository";
+import { BuildInitializationPlanStore, type InitialFoundationPlan } from "../src/main/buildInitializationPlan";
+import { BuildResourceSelectionStore } from "../src/main/buildResourceSelections";
 import { ENGINE_REQUEST_NO_DEADLINE, type EngineSupervisor } from "../src/main/engineSupervisor";
 import { makeMiniNativeArchitecture } from "../src/main/miniNativeArchitecture";
 import { GIB, MIB, ResourcePlanner } from "../src/main/resourcePlanner";
+import { PersonalizedBuildMaterialService } from "../src/main/personalizedBuildMaterial";
+import { SharedResourceRegistry } from "../src/main/sharedResourceRegistry";
+import { UserProfileService } from "../src/main/userProfileService";
 import { DEFAULT_CONFIG, type CreateBrainRequest, type WorkingMemoryResourcePlan } from "../src/shared/types";
 
 describe("new-build backend headroom before persistence", () => {
@@ -32,6 +37,134 @@ describe("new-build backend headroom before persistence", () => {
     expect(request).not.toHaveBeenCalled();
   });
 });
+
+const ultraFixtures: Array<{ root: string; registry: SharedResourceRegistry }> = [];
+afterEach(async () => {
+  for (const { root, registry } of ultraFixtures.splice(0)) {
+    registry.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+async function pendingUltraFixture() {
+  const root = await mkdtemp(join(tmpdir(), "omni-ultra-pending-main-"));
+  const registry = new SharedResourceRegistry(join(root, "resources.sqlite3"));
+  ultraFixtures.push({ root, registry });
+  const repository = new BrainRepository(join(root, "brains"));
+  let available = 14 * GIB;
+  const planner = new ResourcePlanner(root, {
+    readResources: async () => ({ totalMemoryBytes: 16 * GIB, availableMemoryBytes: available,
+      diskTotalBytes: 256 * GIB, diskFreeBytes: 24 * GIB }),
+    benchmark: async () => ({ measuredAt: "2026-11-07T00:00:00Z", sampleBytes: 4 * MIB,
+      memoryBytesPerSecond: 12 * GIB, storageBytesPerSecond: 300 * MIB, cacheHit: true })
+  });
+  const selections = new BuildResourceSelectionStore(join(root, "selections.json"));
+  const file = join(root, "lesson.txt"), now = new Date(0).toISOString();
+  await writeFile(file, "An owned initial lesson.");
+  await selections.put({ id: "owned-lesson", label: "Owned Lesson", kind: "files", paths: [file], bytes: 24,
+    state: "selected", itemCount: 1, fileCount: 1, createdAt: now, updatedAt: now });
+  const boundary = new Error("Stop at Ultra Worker dispatch");
+  const budgetsAtDispatch: number[] = [];
+  const request = vi.fn(async (_method: string, _params: Record<string, unknown>, _timeout: number) => {
+    budgetsAtDispatch.push(registry.status().globalRamCeilingBytes ?? 0);
+    throw boundary;
+  });
+  const engine = { request } as unknown as EngineSupervisor;
+  const service = new BrainService(repository, engine, planner, undefined, registry);
+  const plans = new BuildInitializationPlanStore(repository);
+  service.setPersonalizedBuildMaterials(new PersonalizedBuildMaterialService({ selections,
+    profile: new UserProfileService(join(root, "profile")), directory: join(root, "private-build-materials") }));
+  let foundation!: InitialFoundationPlan;
+  await expect(service.create({ hardwareTier: "ultra-workstation", personalized: false,
+    config: { ...DEFAULT_CONFIG, name: "Pending Ultra boundary", architectureChoice: "ultra" },
+    initialResources: [{ kind: "selection", selectionId: "owned-lesson" }],
+    workingMemory: { mode: "manual", requestedItems: "32", requestedContextTokens: "2048",
+      storagePoolMode: "manual", storagePoolBytes: String(3 * GIB) } }, undefined,
+  async (brain, plan) => {
+    foundation = plan;
+    await plans.create(brain.id, plan, [{ kind: "selection", selectionId: "owned-lesson" }]);
+  })).rejects.toBe(boundary);
+  const brain = await repository.get(String(request.mock.calls[0]![1].brainId));
+  expect(brain.config.nativeArchitecture?.formatVersion).toBe(3);
+  expect(brain.readiness.recovery?.foundation).toEqual({ hardwareTier: "ultra-workstation", modalities: [], origin: "ground-up" });
+  request.mockClear(); budgetsAtDispatch.length = 0;
+  return { root, repository, registry, planner, plans, service, engine, request, boundary, brain, foundation, file, selections,
+    budgetsAtDispatch, setAvailableBytes: (bytes: number) => { available = bytes; } };
+}
+
+it("re-admits a no-Root Ultra foundation with its recorded geometry and Main-owned current source bytes", async () => {
+  const f = await pendingUltraFixture(), plan = vi.spyOn(f.planner, "plan");
+  await writeFile(f.file, Buffer.alloc(2 * MIB, "a"));
+  await f.selections.put({ ...(await f.selections.get("owned-lesson"))!, bytes: 2 * MIB });
+  await expect(f.service.resumeFoundation(f.brain.id, f.foundation)).rejects.toBe(f.boundary);
+  const [method, params] = f.request.mock.calls[0]!;
+  expect(method).toBe("create");
+  expect(params).toMatchObject({ brainId: f.brain.id, config: f.brain.config,
+    hardwareTier: f.foundation.hardwareTier, modalities: f.foundation.modalities,
+    origin: "ground-up", nativeArchitecture: f.brain.config.nativeArchitecture });
+  expect((await f.repository.get(f.brain.id)).config).toEqual(f.brain.config);
+  expect((await plan.mock.results[0]!.value).resources.trainingSourceBytes).toBe(2 * MIB);
+  expect(f.budgetsAtDispatch[0]).toBeGreaterThan(0);
+  expect(f.registry.status().activeRuntimeBudgets).toEqual([]);
+});
+
+it("refuses a changed Ultra foundation or missing Main-owned source inventory before dispatch", async () => {
+  const f = await pendingUltraFixture();
+  await expect(f.service.resumeFoundation(f.brain.id, { ...f.foundation, modalities: ["audio"] }))
+    .rejects.toThrow(/original.*initialization plan/i);
+  const withoutInventory = new BrainService(f.repository, f.engine, f.planner, undefined, f.registry);
+  await expect(withoutInventory.resumeFoundation(f.brain.id, f.foundation)).rejects.toThrow(/Main-owned byte inventory/i);
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it.each(["foundation", "failed-foundation"] as const)(
+  "recovers a dropped Ultra readiness seed only from its validated %s journal", async phase => {
+    const f = await pendingUltraFixture();
+    await f.repository.save({ ...f.brain, readiness: { ...f.brain.readiness, recovery: undefined } });
+    if (phase === "failed-foundation") await f.plans.fail(f.brain.id, "foundation", new Error("Interrupted before the first checkpoint"));
+    await expect(f.service.resumeFoundation(f.brain.id, f.foundation)).rejects.toBe(f.boundary);
+    expect(f.request.mock.calls[0]?.[1]).toMatchObject({ config: f.brain.config, nativeArchitecture: f.brain.config.nativeArchitecture });
+    expect(f.registry.status().activeRuntimeBudgets).toEqual([]);
+  });
+
+it("refuses a wrong-identity Ultra recovery journal and still rejects unknown recovery tiers", async () => {
+  const f = await pendingUltraFixture(), brain = structuredClone(f.brain);
+  brain.readiness.recovery!.foundation.hardwareTier = "unknown-tier" as "micro";
+  await f.repository.save(brain);
+  expect((await f.repository.get(brain.id)).readiness.recovery).toBeUndefined();
+  const journal = await f.plans.get(brain.id);
+  await writeFile(join(f.repository.brainDirectory(brain.id), "initialization.json"), JSON.stringify({ ...journal, brainId: "another-mind" }));
+  await expect(f.service.resumeFoundation(brain.id, f.foundation)).rejects.toThrow(/recovery plan/i);
+  expect(f.request).not.toHaveBeenCalled();
+});
+
+it("refuses a pending Ultra retry under live resource pressure without changing its descriptor", async () => {
+  const f = await pendingUltraFixture();
+  f.setAvailableBytes(MIB);
+  await expect(f.service.resumeFoundation(f.brain.id, f.foundation)).rejects.toThrow(/cannot retry safely|10% headroom/i);
+  expect(f.request).not.toHaveBeenCalled();
+  expect((await f.repository.get(f.brain.id)).config).toEqual(f.brain.config);
+  expect(f.registry.status().activeRuntimeBudgets).toEqual([]);
+});
+
+it.each(["ready", "learned", "merged", "initial-learning", "failed-initial-learning", "running-task", "material-manifest", "corrupt-root"] as const)(
+  "never treats an Ultra %s with a missing or invalid checkpoint as a new foundation", async state => {
+    const f = await pendingUltraFixture(), brain = structuredClone(f.brain);
+    if (state === "ready") brain.readiness.state = "ready";
+    if (state === "learned") brain.counters.plasticityEvents = 1;
+    if (state === "merged") brain.lineage.parentIds = ["parent-one", "parent-two"];
+    if (state === "initial-learning") await f.plans.foundationReady(brain.id);
+    if (state === "failed-initial-learning") await f.plans.fail(brain.id, "initial-learning", new Error("Interrupted learning"));
+    if (state === "running-task") await f.plans.taskState(brain.id, "owned-lesson", "running");
+    if (state === "material-manifest") await f.plans.taskState(brain.id, "owned-lesson", "pending", { manifestId: "started-material" });
+    if (state === "corrupt-root") {
+      const engineDirectory = join(f.repository.brainDirectory(brain.id), "engine");
+      await mkdir(engineDirectory);
+      await writeFile(join(engineDirectory, "brain.json"), "not an authenticated checkpoint");
+    } else await f.repository.save(brain);
+    await expect(f.service.resumeFoundation(brain.id, f.foundation)).rejects.toThrow();
+    expect(f.request).not.toHaveBeenCalled();
+  });
 
 function miniBuildFixture(planner?: ResourcePlanner) {
   const create = vi.fn(async () => { throw new Error("Mini Build must not reach persistence"); });

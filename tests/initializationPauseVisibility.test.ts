@@ -392,7 +392,7 @@ describe("paused initial-learning visibility and recovery", () => {
     expect(recovered.readiness.state).toBe("ready");
     expect(service.previewDataset).toHaveBeenCalledTimes(1);
     expect(service.ingestManifest).toHaveBeenCalledTimes(2);
-    expect(await selections.get("preserved-selection")).toBeUndefined();
+    expect(await selections.get("preserved-selection")).toMatchObject({ state: "complete", manifestId: "preserved-fixture-manifest" });
   });
 
   it("cold-starts the exact split state from the same manifest with visible progress and synchronized counters", async () => {
@@ -511,7 +511,7 @@ describe("paused initial-learning visibility and recovery", () => {
     });
     expect(jobs.isInitializing(split.brainId)).toBe(false);
     expect(await plans.get(split.brainId)).toBeUndefined();
-    expect(await selections.get(split.selectionId)).toBeUndefined();
+    expect(await selections.get(split.selectionId)).toMatchObject({ state: "complete", manifestId: split.manifestId });
   });
 
   it("cold-starts the exact split state and converges both outer and plan failures when learning pauses again", async () => {

@@ -1773,6 +1773,7 @@ function SimpleBuildWizard({
   }, step > 0);
   const [name, setName] = useState("Nova");
   const [building, setBuilding] = useState(false);
+  const [createError, setCreateError] = useState("");
   const [detectedHardware, setDetectedHardware] = useState<SystemHardwareProfile | null>(null);
   const [hardwareError, setHardwareError] = useState("");
   const [hardwareAttempt, setHardwareAttempt] = useState(0);
@@ -2055,6 +2056,7 @@ function SimpleBuildWizard({
       storageBytesPerSecond: memoryPlan?.offload.benchmark.storageBytesPerSecond ?? 0,
       extendedWorkingMemory: workingMemoryMode === "extended"
     } as BrainConfig;
+    setCreateError("");
     setBuilding(true);
     try {
       await onCreate(extendedConfig, {
@@ -2063,6 +2065,8 @@ function SimpleBuildWizard({
         initialTraining: extras.initialResources.length > 0 || extras.personalized,
         personalizedSourceBytes: memoryPlan?.personalization?.sourceBytes ?? 0
       });
+    } catch (error) {
+      setCreateError(conciseUiMessage(error, "This brain could not be created. Review the allocation and try again."));
     } finally {
       setBuilding(false);
     }
@@ -2304,7 +2308,7 @@ function SimpleBuildWizard({
                         ? extras.architectureChoice === "mini"
                           ? `${formatBytes(memoryPlan.context.evidence.contextOffloadBudgetBytes ?? 0)} on primary storage for chat context after Build`
                           : `${formatBytes(memoryPlan.resources.configuredMemorySpillBytes)} on-demand spill · about ${memoryPlan.offload.estimatedSlowdownPercent}% slower for memory-heavy work`
-                        : `Keeps ${formatBytes(memoryPlan.resources.mandatoryFreeDiskBytes)} free plus ${formatBytes(memoryPlan.resources.checkpointHeadroomBytes)} checkpoint headroom`
+                        : `Configured primary-drive reserve: ${formatBytes(memoryPlan.resources.mandatoryFreeDiskBytes)} · checkpoint headroom: ${formatBytes(memoryPlan.resources.checkpointHeadroomBytes)} · projected free after plan: ${formatBytes(memoryPlan.diskSpace.projectedRemainingBytes)}`
                       : memoryPlan.blockers.join(" ")}
                   </small>
                 </span>
@@ -2691,6 +2695,7 @@ function SimpleBuildWizard({
             onClick={() => setSetupGuideOpen(true)}>Setup guide</Button> : null}
           {stageContent[step]}
         </div>
+        {createError ? <p className="builder-note builder-note--warning" role="alert">{createError}</p> : null}
         <footer className="builder-footer">
           <span>
             Step {step + 1} of {simpleBuildSteps.length}

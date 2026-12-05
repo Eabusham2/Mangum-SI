@@ -578,6 +578,8 @@ class AdaptiveBrain:
             _basic_restore_plan.store if basic_native and _loading_checkpoint else MutableStateStore(
             self.engine_path / "state", self.brain_id, self.resource_policy
         ))
+        from .ultra_state_store import _prepare_cache_directory
+        _prepare_cache_directory(self._live_paging_cache_directory)
         self._initialize_controller_limits()
         # Basic's canonical activity remains CPU-owned even when its exact
         # encoded projection is sent to a qualified optional coprocessor.

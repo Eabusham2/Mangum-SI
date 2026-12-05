@@ -1791,7 +1791,7 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
     if (await buildSelections.isMobileSelection(id))
       throw new Error("Private mobile material belongs to its paired device or owned Build.");
     if (dependencies.stagedLearningText?.owns(id)) return dependencies.stagedLearningText.discard(id);
-    return dependencies.starterMaterials ? dependencies.starterMaterials.discard(id) : buildSelections.delete(id);
+    return dependencies.starterMaterials ? dependencies.starterMaterials.discard(id) : Boolean(await buildSelections.deleteSelected(id));
   });
   handle(
     IPC.data.startBuildResource,
@@ -1807,18 +1807,23 @@ export function registerIpcHandlers(dependencies: IpcDependencies): () => void {
         throw new Error("Private personalized material is taught only by its owned initial-learning Build.");
       if (await buildSelections.isMobileSelection(selectionId))
         throw new Error("Private mobile material is taught only by its owned initial Build.");
-      const selection = await buildSelections.get(selectionId);
-      if (!selection) {
-        throw new Error("The selected build resource is no longer available.");
-      }
-      await buildSelections.claim(selectionId, brainId);
-      const job = jobs.startBuildResource(
-        { ...request, brainId, selectionId },
+      const selection = await buildSelections.claim(selectionId, brainId);
+      if (selection.state === "complete")
+        throw new Error("This Build consumer has already completed. Use a new Learn task to learn this material again.");
+      const activeJob = selection.runtimeJobId && jobs.list(brainId).find(job => job.id === selection.runtimeJobId &&
+        ["queued", "running", "cancelling"].includes(job.state));
+      if (activeJob) return activeJob;
+      const job = selection.manifestId ? jobs.startIngestion({ ...request, brainId, manifestId: selection.manifestId, resume: true }) : jobs.startBuildResource(
+        { ...request, brainId, selectionId: selection.id },
         selection.paths,
-        (manifestId) => buildSelections.commitManifest(selectionId, manifestId),
-        () => buildSelections.complete(selectionId)
+        (manifestId) => buildSelections.commitManifest(selection.id, manifestId),
+        () => buildSelections.complete(selection.id)
       );
-      await buildSelections.attachRuntimeJob(selectionId, job.id);
+      await buildSelections.attachRuntimeJob(selection.id, job.id);
+      void jobs.wait(job.id, undefined, 0).then(async finished => {
+        if (finished.state === "complete") await buildSelections.complete(selection.id);
+        else await buildSelections.releaseForRetry(selection.id, brainId);
+      }).catch(() => undefined);
       return job;
     }
   );

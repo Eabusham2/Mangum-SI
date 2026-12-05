@@ -14,7 +14,7 @@ raise their normal resource-pause exception before materialization.
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -255,6 +255,37 @@ class _Directory:
 
     def __enter__(self): return self
     def __exit__(self, *_): self.close()
+
+
+def _prepare_cache_directory(path):
+    """Create derived-cache parents, never relax a saved-state reader's checks.
+
+    Each POSIX component is opened relative to the held parent descriptor so a
+    replaced path cannot redirect mkdir through a symlink. Windows retains the
+    same conservative reparse and ancestor checks as the state-store adapter.
+    This creates directories only; payload writes still need their normal RCC
+    admission and exclusive ownership receipts.
+    """
+    absolute = Path(path).absolute()
+    if ".." in absolute.parts or absolute == Path(absolute.anchor):
+        raise UltraStateError("cache root must be a specific nontraversing directory")
+    anchor = Path(absolute.anchor)
+    info = anchor.lstat()
+    if _unsafe_link(info) or not stat.S_ISDIR(info.st_mode):
+        raise UltraStateError("cache directories cannot traverse symlinks/reparse points")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with ExitStack() as owned:
+        current = owned.enter_context(_Directory(anchor, os.open(anchor, flags) if os.name != "nt" else None))
+        for name in absolute.parts[1:]:
+            try:
+                child = current.child(name)
+            except FileNotFoundError:
+                try:
+                    child = current.child(name, create=True)
+                except FileExistsError:
+                    child = current.child(name)  # A concurrent creator is not authority to follow a link.
+            current = owned.enter_context(child)
+        return _safe_ancestors(absolute)
 
 
 def _canonical(value):

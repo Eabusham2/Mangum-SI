@@ -37,7 +37,7 @@ from .acceleration import acceleration_enabled
 from .ultra_connections import (UltraConnectionMatrix, UltraParallelContacts, UltraConnectionUpdate,
     UltraContact, UltraConnectionError, ULTRA_CONNECTION_FORMAT, ULTRA_CONNECTION_VERSION,
     ULTRA_STRENGTH_CODEBOOK, MAX_LOCAL_UPDATES, MAX_TILE_CONTACTS, _parallel_append_records)
-from .ultra_state_store import (UltraStateStore, VerifiedBlob, _Directory, _safe_ancestors,
+from .ultra_state_store import (UltraStateStore, VerifiedBlob, _Directory, _prepare_cache_directory,
     _ORIGINAL_BLOB_MATERIALIZE, _PACKED_READ_AHEAD)
 from .ultra_temporal import ResourceHooks, UltraTemporalPause, UltraTemporalCleanupError
 from . import ultra_connections as _packed_codec
@@ -450,8 +450,7 @@ class UltraPagePool:
         self._retired_pins, self._retired_cache, self._retired_batches, self._retired_clients = deque(), deque(), deque(), deque()
         self._pin_count, self._cache_used, self._closed, self._busy = 0, 0, False, False
         self._lock = threading.RLock()
-        self.root = _safe_ancestors(root)
-        self.root.mkdir(mode=0o700, exist_ok=True)
+        self.root = _prepare_cache_directory(root)
 
     def _reserve_disk(self, callback, size, purpose):
         if self._in_callback: raise RuntimeError("packed disk admission cannot recursively reenter callbacks")

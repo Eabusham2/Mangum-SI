@@ -170,7 +170,7 @@ import { declaredLocalTeacherCapabilityPack } from "./localTeacherCapabilityPack
 import { declaredTeacherStatsCapabilityPack } from "./teacherStatsCapabilityPack";
 import { readSystemStatsSnapshot } from "./systemStatsService";
 import { localTeacherChildPids } from "./localTeacherRunner";
-import { checkpointLearningBeforeQuit } from "./learningShutdown";
+import { checkpointLearningBeforeQuit, neverBornFailedFoundationCanSkipShutdown } from "./learningShutdown";
 import { committedNativeLearningTask, factCheckNativeTask, specificLearnNativeTask } from "./learningNativeTask";
 import { requireDiskWrite } from "./diskSpace";
 import { ChatActionController } from "./chatActionController";
@@ -396,6 +396,7 @@ let modelCatalogRuntime: ModelCatalogService | undefined;
 let engine: EngineSupervisor | undefined;
 let brainRepository: BrainRepository | undefined;
 let brainService: BrainService | undefined;
+let runtimeJobs: RuntimeJobManager | undefined;
 let agentForkMonitor: ReturnType<typeof setInterval> | undefined;
 let sharedResources: SharedResourceRegistry | undefined;
 let spillPoolAuthority: SpillPoolAuthority | undefined;
@@ -1260,6 +1261,7 @@ async function bootstrap(): Promise<void> {
     if (summary.activeMode) service.selectCompletedActionLearningOwner(summary.id);
   }
   const jobs = new RuntimeJobManager(service, engine, mediaArtifacts);
+  runtimeJobs = jobs;
   const pluginBackends = new PluginBackendService({ plugins,
     installationRoot: join(deviceDataRoot, "trusted-backend-addons"),
     brainRoot: async id => { await repository.get(id, false); return repository.brainDirectory(id); },
@@ -3797,6 +3799,13 @@ if (!hasSingleInstanceLock) {
       if (brainRepository && brainService) await checkpointLearningBeforeQuit({
         owners: () => brainRepository!.list(), status: id => brainService!.instanceStatus(id),
         unload: id => brainService!.unloadInstance(id), isLearning: id => learningCoordinator?.isLearning(id) ?? false,
+        canSkipNeverBornFoundation: async id => neverBornFailedFoundationCanSkipShutdown(
+          await brainRepository!.get(id, false), brainRepository!.brainDirectory(id), () =>
+            !engine?.independentBrainWorkers || !sharedResources || !runtimeJobs || !initializationCoordinator ||
+            initializationCoordinator.isBusy() || runtimeJobs.isLearning(id) ||
+            (learningCoordinator?.isLearning(id) ?? false) || brainService!.instanceLifecycle.isLoaded(id) ||
+            engine.pidForBrain(id) !== undefined || engine.ownedManagedProcessIds(id).length > 0 ||
+            sharedResources.activeRuntimeEpoch(id) !== undefined),
         closeLearning: async () => { await learningCoordinator?.close(); }, stopWorker: async () => { await engine?.stop(); }
       });
       else { await learningCoordinator?.close(); await engine?.stop(); }

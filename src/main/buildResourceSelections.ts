@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, sep } from "node:path";
 import type { BuildResourceSelection } from "../shared/types";
@@ -13,7 +13,9 @@ export interface StoredBuildResourceSelection extends BuildResourceSelection {
   brainId?: string;
   runtimeJobId?: string;
   manifestId?: string;
-  /** A later Learn task owns the same source custody as an initial Build. */
+  /** Additional consumers reference one physical source, never its mutable cursor. */
+  sourceId?: string;
+  /** A later Learn task has its own manifest and progress, even on the same brain. */
   learningTaskId?: string;
   /** Private pairing owner; this is never returned by the Studio picker. */
   mobileDeviceId?: string;
@@ -75,6 +77,9 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
       (typeof selection.manifestId !== "string" || !SAFE_ID.test(selection.manifestId))) ||
     (selection.learningTaskId !== undefined &&
       (typeof selection.learningTaskId !== "string" || !SAFE_ID.test(selection.learningTaskId))) ||
+    (selection.sourceId !== undefined &&
+      (typeof selection.sourceId !== "string" || !SAFE_ID.test(selection.sourceId) || selection.sourceId === selection.id ||
+        selection.state === "selected" || selection.mobileDeviceId !== undefined || selection.id.startsWith("personalized-"))) ||
     (selection.mobileDeviceId !== undefined && (typeof selection.mobileDeviceId !== "string" ||
       !SAFE_ID.test(selection.mobileDeviceId) || selection.kind !== "files" || selection.paths.length !== 1 ||
       selection.learningTaskId !== undefined))
@@ -112,6 +117,7 @@ function validateSelection(value: unknown): StoredBuildResourceSelection {
       ? { runtimeJobId }
       : {}),
     ...(manifestId ? { manifestId } : {}),
+    ...(selection.sourceId ? { sourceId: selection.sourceId as string } : {}),
     ...(selection.mobileDeviceId ? { mobileDeviceId: selection.mobileDeviceId as string } : {}),
     ...(selection.learningTaskId ? { learningTaskId: selection.learningTaskId as string } : {})
   };
@@ -137,6 +143,23 @@ export class BuildResourceSelectionStore {
     }));
   }
 
+  private hasPrivateCustody(selection: StoredBuildResourceSelection): boolean {
+    return selection.id.startsWith("personalized-") || this.hasMobileCustody(selection);
+  }
+
+  private sourceFor(selection: StoredBuildResourceSelection): StoredBuildResourceSelection {
+    const source = selection.sourceId ? this.selections.get(selection.sourceId) : selection;
+    if (!source || source.sourceId || selection.sourceId && (this.hasPrivateCustody(source) || this.hasPrivateCustody(selection) ||
+        source.kind !== selection.kind || source.paths.length !== selection.paths.length ||
+        source.paths.some((path, index) => path !== selection.paths[index])))
+      throw new Error("The shared Build resource source reference is invalid.");
+    return source;
+  }
+
+  private hasReferences(id: string): boolean {
+    return [...this.selections.values()].some(selection => selection.sourceId === id);
+  }
+
   async isMobileSelection(id: string): Promise<boolean> {
     await this.initialize();
     const selection = this.selections.get(id);
@@ -154,7 +177,7 @@ export class BuildResourceSelectionStore {
   async list(): Promise<BuildResourceSelection[]> {
     await this.initialize();
     return [...this.selections.values()]
-      .filter((selection) => selection.state === "selected" && !this.hasMobileCustody(selection))
+      .filter((selection) => !selection.sourceId && !this.hasPrivateCustody(selection))
       .sort((left, right) => left.createdAt.localeCompare(right.createdAt))
       .map(({
         paths: _paths,
@@ -164,6 +187,7 @@ export class BuildResourceSelectionStore {
         brainId: _brainId,
         runtimeJobId: _runtimeJobId,
         manifestId: _manifestId,
+        sourceId: _sourceId,
         learningTaskId: _learningTaskId,
         mobileDeviceId: _mobileDeviceId,
         ...selection
@@ -189,12 +213,14 @@ export class BuildResourceSelectionStore {
   async put(selection: StoredBuildResourceSelection): Promise<void> {
     await this.initialize();
     const validated = validateSelection(selection);
+    this.sourceFor(validated);
     this.selections.set(validated.id, validated);
     await this.persist();
   }
 
   async delete(id: string): Promise<boolean> {
     await this.initialize();
+    if (this.hasReferences(id)) throw new Error("Other learning consumers still reference this Build source.");
     const deleted = this.selections.delete(id);
     if (deleted) await this.persist();
     return deleted;
@@ -207,7 +233,7 @@ export class BuildResourceSelectionStore {
     if (!selection) return undefined;
     if (this.hasMobileCustody(selection) && (!mobileDeviceId || selection.mobileDeviceId !== mobileDeviceId))
       throw new Error("This private mobile Build selection belongs to another source owner.");
-    if (selection.state !== "selected") throw new Error("Initial learning already owns this material; it cannot be detached now.");
+    if (selection.state !== "selected" || this.hasReferences(id)) throw new Error("Initial learning already owns this material; it cannot be detached now.");
     this.selections.delete(id);
     await this.persist();
     return cloneSelection(selection);
@@ -215,36 +241,62 @@ export class BuildResourceSelectionStore {
 
   async claim(id: string, brainId: string): Promise<StoredBuildResourceSelection> {
     if (!SAFE_ID.test(brainId)) throw new Error("Invalid Build brain id.");
-    return this.update(id, (selection) => {
-      if (selection.learningTaskId) throw new Error("A Learn task already owns this selected material.");
-      if (
-        selection.state !== "selected" &&
-        (selection.state !== "preparing" || selection.brainId !== brainId)
-      ) {
-        throw new Error("The Build resource is already claimed by another brain.");
-      }
-      return {
-        ...selection,
-        state: "preparing",
-        brainId,
-        updatedAt: new Date().toISOString()
-      };
-    });
+    return this.claimConsumer(id, brainId);
   }
 
   async claimForLearning(id: string, brainId: string, taskId: string): Promise<StoredBuildResourceSelection> {
     if (!SAFE_ID.test(brainId) || !SAFE_ID.test(taskId)) throw new Error("Invalid learning source owner.");
-    return this.update(id, selection => {
-      if (this.hasMobileCustody(selection)) throw new Error("Mobile Build selections belong only to their owned initial Build.");
-      if (selection.state !== "selected" && (selection.brainId !== brainId || selection.learningTaskId !== taskId))
-        throw new Error("Another Build or Learn task already owns this selected material.");
-      return { ...selection, brainId, learningTaskId: taskId,
-        state: selection.state === "selected" ? "preparing" : selection.state, updatedAt: new Date().toISOString() };
-    });
+    return this.claimConsumer(id, brainId, taskId);
+  }
+
+  private async claimConsumer(id: string, brainId: string, learningTaskId?: string): Promise<StoredBuildResourceSelection> {
+    await this.initialize();
+    const selected = this.selections.get(id);
+    if (!selected) throw new Error("The selected Build resource is no longer available.");
+    const source = this.sourceFor(selected);
+    if (learningTaskId && this.hasPrivateCustody(source))
+      throw new Error("Private personalized and mobile Build selections belong only to their owned initial Build.");
+    const existing = [...this.selections.values()].find(selection =>
+      (selection.sourceId ?? selection.id) === source.id && selection.brainId === brainId && selection.learningTaskId === learningTaskId);
+    // Return the original consumer verbatim, including complete/retryable state.
+    // Recovery must never borrow another consumer's manifest or rewind this one.
+    if (existing) {
+      await this.writeQueue;
+      const committed = this.selections.get(existing.id);
+      if (!committed) throw new Error("The selected Build resource consumer is no longer available.");
+      return cloneSelection(committed);
+    }
+    if (source.state !== "selected" && this.hasPrivateCustody(source))
+      throw new Error("The Build resource is already claimed by another brain.");
+    const now = new Date().toISOString();
+    let consumer: StoredBuildResourceSelection;
+    if (source.state === "selected") {
+      consumer = { ...cloneSelection(source), brainId, ...(learningTaskId ? { learningTaskId } : {}), state: "preparing", updatedAt: now };
+    } else {
+      const consumerId = `resource-${createHash("sha256").update(JSON.stringify([source.id, brainId, learningTaskId ?? null])).digest("hex")}`;
+      if (this.selections.has(consumerId)) throw new Error("A shared Build resource consumer ID is already in use.");
+      // Only source metadata is shared. Lifecycle fields are deliberately new.
+      consumer = { id: consumerId, sourceId: source.id, kind: source.kind, label: source.label, itemCount: source.itemCount,
+        ...(source.bytes !== undefined ? { bytes: source.bytes } : {}), ...(source.fileCount !== undefined ? { fileCount: source.fileCount } : {}),
+        ...(source.starterMaterial ? { starterMaterial: { ...source.starterMaterial } } : {}), paths: [...source.paths],
+        createdAt: now, updatedAt: now, state: "preparing", brainId, ...(learningTaskId ? { learningTaskId } : {}) };
+    }
+    this.selections.set(consumer.id, validateSelection(consumer));
+    await this.persist();
+    return cloneSelection(consumer);
   }
 
   /** Only a failed task admission can return its never-prepared new claim. */
   async releaseLearningClaim(id: string, brainId: string, taskId: string): Promise<void> {
+    await this.initialize();
+    const current = this.selections.get(id);
+    if (current?.sourceId) {
+      if (current.brainId !== brainId || current.learningTaskId !== taskId || current.state !== "preparing" || current.manifestId || current.runtimeJobId)
+        throw new Error("The learning source claim is no longer provisional.");
+      this.selections.delete(id);
+      await this.persist();
+      return;
+    }
     await this.update(id, selection => {
       if (selection.brainId !== brainId || selection.learningTaskId !== taskId || selection.state !== "preparing" || selection.manifestId || selection.runtimeJobId)
         throw new Error("The learning source claim is no longer provisional.");
@@ -274,6 +326,9 @@ export class BuildResourceSelectionStore {
       if (!selection.brainId) {
         throw new Error("The Build resource must be claimed before its manifest is committed.");
       }
+      if (selection.manifestId && selection.manifestId !== manifestId)
+        throw new Error("This Build resource consumer already owns a different manifest.");
+      if (selection.state === "complete") return selection;
       return {
         ...selection,
         state: "training",
@@ -299,16 +354,16 @@ export class BuildResourceSelectionStore {
   /**
    * Releases transient RuntimeJob ownership after a recoverable initialization
    * stop without discarding the source paths or committed manifest. The brain
-   * keeps exclusive ownership, so a later retry can resume the same cursor but
+   * keeps its independent ownership, so a later retry resumes the same cursor but
    * no stale process-local job id is presented as active after restart/failure.
    */
   async releaseForRetry(id: string, brainId: string): Promise<void> {
     if (!SAFE_ID.test(brainId)) throw new Error("Invalid Build brain id.");
     await this.update(id, (selection) => {
-      if (selection.state === "complete") return selection;
-      if (selection.brainId && selection.brainId !== brainId) {
+      if (selection.brainId !== brainId) {
         throw new Error("The Build resource is claimed by another brain.");
       }
+      if (selection.state === "complete") return selection;
       const {
         runtimeJobId: _runtimeJobId,
         ...retained
@@ -375,6 +430,7 @@ export class BuildResourceSelectionStore {
       }
       this.selections.set(selection.id, selection);
     }
+    for (const selection of this.selections.values()) this.sourceFor(selection);
   }
 
   private async persist(): Promise<void> {

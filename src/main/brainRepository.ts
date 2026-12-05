@@ -2989,7 +2989,7 @@ function normalizeBrain(value: unknown, miniSource?: SavedMiniConnectedSource): 
     : undefined;
   const readinessRecovery =
     recoveryFoundation &&
-    ["micro", "personal", "gpu", "workstation"].includes(
+    ["micro", "personal", "gpu", "workstation", "ultra-workstation"].includes(
       String(recoveryFoundation.hardwareTier)
     ) &&
     Array.isArray(recoveryFoundation.modalities) &&
@@ -3012,7 +3012,7 @@ function normalizeBrain(value: unknown, miniSource?: SavedMiniConnectedSource): 
     )
       ? {
           foundation: {
-            hardwareTier: recoveryFoundation.hardwareTier as "micro" | "personal" | "gpu" | "workstation",
+            hardwareTier: recoveryFoundation.hardwareTier as "micro" | "personal" | "gpu" | "workstation" | "ultra-workstation",
             modalities: [...new Set(recoveryFoundation.modalities.map(String))] as Array<"vision" | "image" | "audio" | "video">,
             origin: "ground-up" as const,
             ...(basicBirth === undefined ? {} : { basicBirthArchitectureSha256: basicBirth })

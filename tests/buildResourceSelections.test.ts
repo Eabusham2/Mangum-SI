@@ -51,7 +51,9 @@ describe("initial Build resource persistence", () => {
     await afterRendererReload.complete("selection-a");
 
     const afterMainRestart = new BuildResourceSelectionStore(index);
-    await expect(afterMainRestart.list()).resolves.toEqual([]);
+    await expect(afterMainRestart.list()).resolves.toEqual([
+      { id: "selection-a", kind: "folder", label: "dataset", itemCount: 1 }
+    ]);
     await expect(afterMainRestart.listTasks("brain-a")).resolves.toMatchObject([
       {
         id: "selection-a",
@@ -121,6 +123,7 @@ describe("initial Build resource persistence", () => {
     await expect(restored.deleteSelected(id, "phone-b")).rejects.toThrow(/mobile/i);
     await expect(restored.get(id)).resolves.toMatchObject({ mobileDeviceId: "phone-a", state: "selected" });
     await restored.claim(id, "original-build");
+    await expect(restored.claim(id, "other-build")).rejects.toThrow(/another brain/i);
     await expect(restored.listMobileSelections("phone-a")).resolves.toEqual([]);
     await expect(restored.deleteSelected(id, "phone-a")).rejects.toThrow(/owns this material/);
     await restored.commitManifest(id, "original-dataset");
@@ -128,6 +131,93 @@ describe("initial Build resource persistence", () => {
     await expect(new BuildResourceSelectionStore(index, dir).get(id)).resolves.toMatchObject({
       state: "complete", brainId: "original-build", manifestId: "original-dataset", paths
     });
+  });
+
+  it("shares source bytes through independent durable consumer references without changing a failed original owner", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-shared-build-selection-"));
+    roots.push(root);
+    const index = join(root, "pending.json"), now = new Date().toISOString();
+    const original = { id: "shared-source", kind: "files" as const, label: "Shared source", itemCount: 1,
+      paths: [join(root, "source.txt")], createdAt: now, updatedAt: now,
+      state: "retryable" as const, brainId: "failed-original", manifestId: "original-cursor" };
+    const store = new BuildResourceSelectionStore(index);
+    await store.put(original);
+
+    const [first, same] = await Promise.all([store.claim(original.id, "new-build"), store.claim(original.id, "new-build")]);
+    expect(first.id).toBe(same.id);
+    expect(first.id).not.toBe(original.id);
+    expect(first).toMatchObject({ sourceId: original.id, brainId: "new-build", state: "preparing", paths: original.paths });
+    expect(first.manifestId).toBeUndefined();
+    expect(first.runtimeJobId).toBeUndefined();
+    await store.commitManifest(first.id, "new-cursor");
+    await store.attachRuntimeJob(first.id, "new-job");
+    await store.releaseForRetry(first.id, "new-build");
+
+    const restarted = new BuildResourceSelectionStore(index);
+    expect(await restarted.claim(original.id, "new-build")).toMatchObject({ id: first.id, state: "retryable", manifestId: "new-cursor" });
+    expect((await restarted.get(first.id))?.runtimeJobId).toBeUndefined();
+    expect(await restarted.claim(original.id, "failed-original")).toEqual(original);
+    await expect(restarted.releaseForRetry(original.id, "new-build")).rejects.toThrow(/another brain/i);
+    await expect(restarted.delete(original.id)).rejects.toThrow(/consumer|reference/i);
+    await restarted.complete(first.id);
+    expect(await restarted.get(original.id)).toEqual(original);
+    expect(await restarted.list()).toEqual([{ id: original.id, kind: "files", label: "Shared source", itemCount: 1 }]);
+    expect(JSON.stringify(await restarted.list())).not.toContain("sourceId");
+    expect((await restarted.listTasks("new-build")).map(item => item.id)).toEqual([first.id]);
+  });
+
+  it("gives each Learn task its own cursor and only releases that task's provisional reference", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-shared-learning-selection-"));
+    roots.push(root);
+    const store = new BuildResourceSelectionStore(join(root, "pending.json")), now = new Date().toISOString();
+    await store.put({ id: "material", kind: "files", label: "Material", itemCount: 1, paths: [join(root, "material.txt")],
+      createdAt: now, updatedAt: now, state: "selected" });
+    const build = await store.claim("material", "brain");
+    await store.commitManifest(build.id, "build-cursor");
+    const first = await store.claimForLearning("material", "brain", "learn-first");
+    const second = await store.claimForLearning("material", "brain", "learn-second");
+    expect(new Set([build.id, first.id, second.id]).size).toBe(3);
+    expect(first.manifestId).toBeUndefined(); expect(second.manifestId).toBeUndefined();
+    await store.commitManifest(first.id, "learn-cursor");
+    await store.complete(first.id);
+    expect(await store.claimForLearning("material", "brain", "learn-first")).toMatchObject({ id: first.id, state: "complete", manifestId: "learn-cursor" });
+    await store.releaseLearningClaim(second.id, "brain", "learn-second");
+    expect(await store.get(second.id)).toBeUndefined();
+    expect(await store.claimForLearning("material", "brain", "learn-second")).toMatchObject({ id: second.id, state: "preparing" });
+    expect(await store.get(build.id)).toMatchObject({ manifestId: "build-cursor", state: "training" });
+    await expect(store.commitManifest(first.id, "replacement-cursor")).rejects.toThrow(/manifest/i);
+    expect(await store.get(first.id)).toMatchObject({ manifestId: "learn-cursor", state: "complete" });
+  });
+
+  it("never shares private personalized selections or their ownership with Learn", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-private-build-selection-"));
+    roots.push(root);
+    const index = join(root, "pending.json"), store = new BuildResourceSelectionStore(index), now = new Date().toISOString();
+    const id = "personalized-22222222-2222-4222-8222-222222222222";
+    await store.put({ id, kind: "files", label: "Private profile", itemCount: 1, paths: [join(root, "private.txt")],
+      createdAt: now, updatedAt: now, state: "selected" });
+    expect(await store.list()).toEqual([]);
+    await expect(store.claimForLearning(id, "brain-b", "learn-private")).rejects.toThrow(/private|personalized/i);
+    await store.claim(id, "brain-a");
+    await expect(new BuildResourceSelectionStore(index).claim(id, "brain-b")).rejects.toThrow(/another brain/i);
+    expect(await store.get(id)).toMatchObject({ brainId: "brain-a", state: "preparing" });
+  });
+
+  it("keeps a source with another consumer even when its first provisional Learn admission is rolled back", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-shared-provisional-selection-"));
+    roots.push(root);
+    const index = join(root, "pending.json"), store = new BuildResourceSelectionStore(index), now = new Date().toISOString();
+    await store.put({ id: "provisional-source", kind: "files", label: "Reading", itemCount: 1, paths: [join(root, "reading.txt")],
+      createdAt: now, updatedAt: now, state: "selected" });
+    const first = await store.claimForLearning("provisional-source", "brain-a", "learn-a");
+    const second = await store.claimForLearning("provisional-source", "brain-b", "learn-b");
+    await store.releaseLearningClaim(first.id, "brain-a", "learn-a");
+    expect(await store.get("provisional-source")).toMatchObject({ state: "selected" });
+    await expect(store.deleteSelected("provisional-source")).rejects.toThrow(/already owns/i);
+    const restarted = new BuildResourceSelectionStore(index);
+    expect(await restarted.get(second.id)).toMatchObject({ sourceId: "provisional-source", brainId: "brain-b", learningTaskId: "learn-b" });
+    await restarted.releaseLearningClaim(second.id, "brain-b", "learn-b");
+    expect(await restarted.deleteSelected("provisional-source")).toMatchObject({ id: "provisional-source" });
   });
 
   it("returns an observable job before hashing and transitions into training only after commit", async () => {

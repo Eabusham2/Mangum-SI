@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,7 @@ import { makeWebLearningPolicy, decideWebSource, publicationFromHtml } from "../
 import { admittedExperienceLearning } from "../src/main/admittedExperienceLearning";
 import { factCheckNativeTask } from "../src/main/learningNativeTask";
 import { LearningTaskStore } from "../src/main/learningTaskStore";
+import { BuildResourceSelectionStore } from "../src/main/buildResourceSelections";
 import type { DatasetManifest, TrainingCoverage, IngestResult } from "../src/shared/types";
 
 const coverage = (id: string, processed = 3, complete = true): TrainingCoverage => ({ schemaVersion: 1, manifestId: id,
@@ -68,6 +69,38 @@ describe("durable ordinary learning coordination without training a model", () =
     await coordinator.resume("brain", task.id); const done = await settle(task.id, "complete");
     expect(done.sources[0]?.manifestId).toBe(id); expect(options.prepare).toHaveBeenCalledTimes(1);
     expect((options.ingest as ReturnType<typeof vi.fn>).mock.calls.map(call => call[1])).toEqual([id, id]);
+  });
+
+  it("shares a failed Build's material across independent Learn tasks and resumes only the requesting task's cursor after restart", async () => {
+    const index = join(root, "materials.json"), path = join(root, "shared.txt"), now = new Date().toISOString();
+    await writeFile(path, "one physical source, independent consumers");
+    const original = { id: "shared-material", kind: "files" as const, label: "Shared reading", itemCount: 1,
+      paths: [path], createdAt: now, updatedAt: now, state: "retryable" as const,
+      brainId: "failed-build", manifestId: "failed-build-cursor" };
+    options.selectedResources = new BuildResourceSelectionStore(index);
+    await (options.selectedResources as BuildResourceSelectionStore).put(original);
+    let calls = 0;
+    options.ingest = vi.fn(async (_brainId, manifestId) => ({ coverage: coverage(manifestId, ++calls === 1 ? 1 : 3, calls > 1), paused: calls === 1 }));
+    const request = { brainId: "brain", requestId: "shared-reading-one", inputs: [{ kind: "selection" as const, selectionId: original.id }] };
+    const first = await coordinator.start(request), paused = await settle(first.id, "paused");
+    const firstReference = (await (options.selectedResources as BuildResourceSelectionStore).listTasks("brain"))[0]!.id;
+    expect(firstReference).not.toBe(original.id);
+    expect(paused.sources[0]?.manifestId).toBe("manifest-0");
+    await coordinator.close();
+    options.selectedResources = new BuildResourceSelectionStore(index);
+    coordinator = new LearningCoordinator(options); await coordinator.recover("brain");
+    expect((await coordinator.start(request)).sources[0]?.manifestId).toBe("manifest-0");
+    expect((await (options.selectedResources as BuildResourceSelectionStore).listTasks("brain"))[0]?.id).toBe(firstReference);
+    await coordinator.resume("brain", first.id); await settle(first.id, "complete");
+    const second = await coordinator.start({ ...request, requestId: "shared-reading-two" });
+    const done = await settle(second.id, "complete");
+    const references = await (options.selectedResources as BuildResourceSelectionStore).listTasks("brain");
+    expect(references.find(item => item.learningTaskId === second.id)?.id).not.toBe(firstReference);
+    expect(done.sources[0]?.manifestId).toBe("manifest-1");
+    expect((options.ingest as ReturnType<typeof vi.fn>).mock.calls.map(call => call[1])).toEqual(["manifest-0", "manifest-0", "manifest-1"]);
+    expect(await options.selectedResources.get(original.id)).toEqual(original);
+    expect(await options.selectedResources.get(String(firstReference))).toMatchObject({ state: "complete", manifestId: "manifest-0", learningTaskId: first.id });
+    expect(await readFile(path, "utf8")).toBe("one physical source, independent consumers");
   });
 
   it("keeps jobs serialized per brain and unload waits for the source boundary without aborting it", async () => {

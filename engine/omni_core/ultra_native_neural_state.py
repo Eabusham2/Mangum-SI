@@ -31,7 +31,7 @@ from torch import nn
 from . import ultra_native_checkpoint as projection
 from .ultra_native_factory import OWNER_REGISTRY, RECURRENCE_REGISTRY, REGISTRY_DOMAIN
 from .ultra_native_rollback import _stream_paged_leaves, _stream_owner, _stream_matrix, _stream_buffer, _Admission
-from .ultra_state_store import UltraStateStore, VerifiedBlob, StatePointer, UltraStateCommitUncertain, ByteSource, _safe_ancestors
+from .ultra_state_store import UltraStateStore, VerifiedBlob, StatePointer, UltraStateCommitUncertain, ByteSource, _prepare_cache_directory
 from .ultra_temporal import ResourceHooks
 from .ultra_torch import UltraTorchMatrixOwner
 from .ultra_spiking import UltraSTDPSynapses
@@ -1847,7 +1847,7 @@ class UltraNativeNeuralMutationSnapshot:
                 raise UltraNativeNeuralStateError("single-file drive grants cannot authorize a joint multi-file StateStore")
         self._admissions.append(self._admit(self.metadata_budget * 32 + chunk_bytes * 8 + 32768,
             "Ultra bounded joint disk rollback transfer"))
-        target = _safe_ancestors(Path(directory).absolute()) / ("ultra-neural-rollback-" + uuid.uuid4().hex)
+        directory = Path(directory).absolute()
         probe = disk_reserve(4096, "Ultra first joint rollback immutable file")
         first, spill = [], None
         if probe is None: disk_reserve(payload * 2 + self.metadata_budget * 2 + 262144, "Ultra joint rollback storage")
@@ -1862,6 +1862,7 @@ class UltraNativeNeuralMutationSnapshot:
                     return first.pop()
                 return disk_reserve(size, purpose)
         try:
+            target = _prepare_cache_directory(directory) / ("ultra-neural-rollback-" + uuid.uuid4().hex)
             self._state_store = UltraStateStore.create_ephemeral(target, self.scope, metadata_budget_bytes=self.metadata_budget,
                 payload_budget_bytes=max(1, payload * 3), chunk_bytes=chunk_bytes, max_nodes=self.max_nodes, reserve_spill=spill)
         except BaseException as error:

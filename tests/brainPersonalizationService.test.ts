@@ -70,6 +70,22 @@ async function fixture(personalized = false, notes = "Explicit current facts A ð
 }
 
 describe("explicit private user-facts refresh and persistent one-time prompts", () => {
+  it("inventories claimed and retryable Build facts only for their saved owner while fresh Builds remain selected-only", async () => {
+    const f = await fixture(true), material = (await f.materials.stage(true))!;
+    const resources = [{ kind: "selection" as const, selectionId: material.selectionId }];
+    await expect(f.materials.selectedSourceBytes(resources)).resolves.toBe(material.bytes);
+    await f.materials.claim(material.selectionId, f.brainId);
+    await expect(f.materials.selectedSourceBytes(resources, f.brainId)).resolves.toBe(material.bytes);
+    await expect(f.materials.selectedSourceBytes(resources)).rejects.toThrow(/snapshot changed/i);
+    await expect(f.materials.selectedSourceBytes(resources, "different-brain")).rejects.toThrow(/snapshot changed/i);
+    await f.materials.prepareRetry(material.selectionId, f.brainId);
+    await expect(f.materials.selectedSourceBytes(resources, f.brainId)).resolves.toBe(material.bytes);
+    await expect(f.materials.selectedSourceBytes(resources)).rejects.toThrow(/snapshot changed/i);
+    await expect(f.materials.selectedSourceBytes(resources, "different-brain")).rejects.toThrow(/snapshot changed/i);
+    expect((await f.selections.get(material.selectionId))?.state).toBe("retryable");
+    expect(f.jobs.startBuildResource).not.toHaveBeenCalled();
+  });
+
   it("learns attachment-only profiles through ordinary jobs and offers each saved media change once", async () => {
     const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
     const files: PersonalizedProfileAttachmentFile[] = [];

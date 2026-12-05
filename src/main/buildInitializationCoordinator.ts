@@ -151,11 +151,7 @@ export class BuildInitializationCoordinator {
           const plan = await this.plans.get(persisted.id);
           for (const task of plan?.tasks ?? []) {
             if (task.kind !== "selection") continue;
-            const selection = await this.selections.get(task.selectionId);
-            if (!selection) {
-              throw new Error(`Initial dataset selection ${task.selectionId} is unavailable.`);
-            }
-            await this.selections.claim(task.selectionId, persisted.id);
+            await this.claimTask(persisted.id, task);
           }
         }
       );
@@ -216,10 +212,9 @@ export class BuildInitializationCoordinator {
         .filter((task) => task.kind === "selection")
         .map(async (task) => {
           await this.personalized?.retire(task.selectionId);
-          // The dataset cursor retains the original source path so replay can
-          // verify and read it. Keep ownership metadata for phone-owned bytes.
-          if (!await this.selections.isMobileSelection(task.selectionId))
-            await this.selections.delete(task.selectionId);
+          // Ordinary source roots and completed consumer references remain
+          // available to other Builds/Learn and to each owner's replay cursor.
+          // Personalized snapshots alone are retired by their private owner.
         }),
       this.plans.remove(brainId)
     ]);
@@ -377,13 +372,7 @@ export class BuildInitializationCoordinator {
     if (task.kind === "web") {
       job = this.jobs.startCrawl({ ...task.request, resume: true });
     } else {
-      const selection = await this.selections.get(task.selectionId);
-      if (!selection || (selection.brainId && selection.brainId !== brainId)) {
-        throw new Error("An initial dataset selection is unavailable for recovery.");
-      }
-      if (selection.state === "selected" || selection.state === "preparing") {
-        await this.selections.claim(task.selectionId, brainId);
-      }
+      const selection = await this.claimTask(brainId, task);
       if (selection.state === "complete") {
         await this.plans.taskState(brainId, task.id, "complete", {
           manifestId: selection.manifestId
@@ -515,6 +504,19 @@ export class BuildInitializationCoordinator {
     const plan = await this.plans.get(brainId);
     if (!plan) throw new Error("This mind has no initialization recovery plan.");
     return plan;
+  }
+
+  private async claimTask(brainId: string, task: Extract<InitialLearningTask, { kind: "selection" }>) {
+    const selection = await this.selections.claim(task.selectionId, brainId);
+    if (selection.id !== task.selectionId) {
+      // Keep the task ID stable for old recovery records, but commit its exact
+      // consumer reference before any manifest creation or neural work.
+      await this.plans.update(brainId, current => ({ ...current, tasks: current.tasks.map(item =>
+        item.id === task.id && item.kind === "selection" ? { ...item, selectionId: selection.id, manifestId: selection.manifestId } : item) }));
+      task.selectionId = selection.id;
+      task.manifestId = selection.manifestId;
+    }
+    return selection;
   }
 
   private async ensurePlan(brain: BrainDocument): Promise<BuildInitializationPlan> {

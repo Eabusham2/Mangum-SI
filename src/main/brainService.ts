@@ -5849,7 +5849,7 @@ export class BrainService {
       throw new Error("Disk-backed Mini needs its durable originally selected initialization plan.");
     }
     const bytes = this.personalizedBuildMaterials
-      ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(recovery.resources),
+      ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(recovery.resources, brain.id),
         recovery.resources.filter(source => source.kind === "web").length * INITIAL_WEB_CRAWL_RESERVE_BYTES)
       : 0;
     const plan = await this.resourcePlanner!.planPendingMiniBuild(brain.config, Math.max(bytes, durable.foundation.diskBudget?.selectedDatasetBytes ?? 0), brain.id);
@@ -8848,6 +8848,8 @@ export class BrainService {
       brain.readiness.state === "initializing" && !await hasRoot();
     const pendingMini = descriptor?.formatVersion === 8 &&
       brain.readiness.state === "initializing" && !await hasRoot();
+    const pendingUltra = descriptor?.formatVersion === 3 &&
+      brain.readiness.state === "initializing" && !await hasRoot();
     let retrySelection: SharedRamSelection | undefined;
     let retryPlan: WorkingMemoryResourcePlan | undefined;
     if (this.usesMiniPrimaryKv(brain.config)) {
@@ -8875,7 +8877,7 @@ export class BrainService {
       this.sharedResources?.observeSaved(brainId, brain.config.storagePoolBytes);
       this.sharedResources?.requireSynchronized();
       const currentSources = this.personalizedBuildMaterials
-        ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(recorded.resources),
+        ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(recorded.resources, brainId),
           recorded.resources.filter(source => source.kind === "web").length * INITIAL_WEB_CRAWL_RESERVE_BYTES)
         : 0;
       const plan = await this.resourcePlanner.planPendingMiniBuild(brain.config,
@@ -8907,13 +8909,70 @@ export class BrainService {
       this.sharedResources?.observeSaved(brainId, brain.config.storagePoolBytes);
       this.sharedResources?.requireSynchronized();
       const currentSources = this.personalizedBuildMaterials
-        ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(recorded.resources),
+        ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(recorded.resources, brainId),
           recorded.resources.filter(source => source.kind === "web").length * INITIAL_WEB_CRAWL_RESERVE_BYTES)
         : 0;
       // A new estimate prices training scratch, never the original material seed.
       const plan = await this.resourcePlanner.planPendingBasicBuild(brain.config, Math.max(currentSources, birth.selectedBytes), brainId);
       if (!plan.allowed) throw new Error(`This mind cannot retry safely: ${plan.blockers.join(" ")}`);
       if (plan.nativeArchitecture?.sha256 !== descriptor.sha256) throw new Error("Basic retry lost its original native descriptor.");
+      requireNewBrainBuildHeadroom(plan);
+      if (await hasRoot()) await this.preflightStart(brainId);
+      else retrySelection = await this.admitRuntimePlan(brainId, brain.config, plan);
+    } else if (pendingUltra) {
+      this.requireRuntimeAdmissionOpen();
+      this.instanceExecutionGuard?.(brainId);
+      const { BuildInitializationPlanStore } = await import("./buildInitializationPlan");
+      const durable = await new BuildInitializationPlanStore(this.repository).get(brainId);
+      // Older desktop normalization dropped Ultra's recovery seed. Only the
+      // validated, exact local foundation journal can close that legacy gap.
+      const recorded = brain.readiness.recovery ?? (durable ? {
+        foundation: durable.foundation,
+        resources: durable.tasks.map(task => task.kind === "selection"
+          ? { kind: "selection" as const, selectionId: task.selectionId }
+          : { kind: "web" as const, url: task.request.url })
+      } : undefined);
+      if (!recorded || recorded.foundation.origin !== foundation.origin ||
+          recorded.foundation.hardwareTier !== foundation.hardwareTier || descriptor.hardwareTier !== foundation.hardwareTier ||
+          !isDeepStrictEqual(recorded.foundation.modalities, foundation.modalities) ||
+          durable && (!isDeepStrictEqual(durable.foundation, foundation) ||
+            !(durable.phase === "foundation" || durable.phase === "failed" && durable.failure?.phase === "foundation") ||
+            durable.tasks.some(task => task.state !== "pending" || task.telemetry || task.kind === "selection" && task.manifestId))) {
+        throw new Error("Pending Ultra Build requires its durable originally selected initialization plan.");
+      }
+      // Missing neural state only authorizes the original unfinished birth,
+      // never reconstruction of a learned, cloned or merged identity.
+      if (brain.provenance?.originKind !== "ground-up" || brain.lineage.rootId !== brain.id ||
+          brain.lineage.generation !== 0 || brain.lineage.parentId || brain.lineage.parentIds?.length ||
+          brain.readiness.completedAt || brain.trainingSources.length || brain.messages.length || brain.traces.length ||
+          Object.keys(brain.concepts).length || Object.keys(brain.synapses).length || brain.ideas.length ||
+          Object.values(brain.counters).some(value => value > 0) ||
+          (brain.activity?.learnedParameterSteps ?? 0) > 0 || (brain.activity?.parametersChangedSources ?? 0) > 0) {
+        throw new Error("An existing Ultra mind requires its committed neural checkpoint; it cannot restart a fresh foundation.");
+      }
+      if (!this.resourcePlanner) throw new Error("Pending Ultra Build requires live resource preflight.");
+      if (!this.personalizedBuildMaterials && recorded.resources.length) {
+        throw new Error("Pending Ultra Build requires its Main-owned byte inventory.");
+      }
+      await this.sharedResources?.refreshPendingRuntimeSelections();
+      this.sharedResources?.observeSaved(brainId, brain.config.storagePoolBytes);
+      this.sharedResources?.requireSynchronized();
+      const currentSources = this.personalizedBuildMaterials
+        ? exactInitialLearningBytes(await this.personalizedBuildMaterials.selectedSourceBytes(recorded.resources, brainId),
+          recorded.resources.filter(source => source.kind === "web").length * INITIAL_WEB_CRAWL_RESERVE_BYTES)
+        : 0;
+      // No Brain directory: there is no saved neural census yet. The exact
+      // descriptor prices the original birth, not a fresh size recommendation.
+      const plan = await this.resourcePlanner.plan({ brainId, mode: "manual",
+        requestedItems: String(brain.config.workingMemorySlots), requestedContextTokens: String(brain.config.contextWindowTokens),
+        systemRamMode: brain.config.systemRamMode, systemRamSharePercent: brain.config.systemRamSharePercent,
+        storagePoolMode: brain.config.storagePoolMode, storagePoolBytes: String(brain.config.storagePoolBytes),
+        deviceResources: brain.config.deviceResources,
+        trainingSourceBytes: Math.max(currentSources, foundation.diskBudget?.selectedDatasetBytes ?? 0)
+      }, { config: brain.config, minimumStoragePoolBytes: brain.config.storagePoolBytes, enforceContextFloor: false });
+      if (!plan.allowed) throw new Error(`This mind cannot retry safely: ${plan.blockers.join(" ")}`);
+      if (plan.nativeArchitecture?.sha256 !== descriptor.sha256 || plan.selectedItems !== brain.config.workingMemorySlots ||
+          plan.context.selectedTokens !== brain.config.contextWindowTokens) throw new Error("Ultra retry lost its original native geometry.");
       requireNewBrainBuildHeadroom(plan);
       if (await hasRoot()) await this.preflightStart(brainId);
       else retrySelection = await this.admitRuntimePlan(brainId, brain.config, plan);

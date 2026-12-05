@@ -444,6 +444,36 @@ describe("main-authoritative initialization recovery", () => {
     expect(harness.service.teachInitialDocumentation).toHaveBeenCalledTimes(1);
   });
 
+  it("persists a new Build's independent reference and retries it without taking the original failed owner's cursor", async () => {
+    const harness = await makeHarness({ failIngestionOnce: true });
+    roots.push(harness.root);
+    const now = new Date().toISOString();
+    const original = { id: "shared-selection", kind: "files" as const, label: "Shared fixture", itemCount: 1,
+      paths: [join(harness.root, "shared.txt")], createdAt: now, updatedAt: now,
+      state: "retryable" as const, brainId: "original-failed-build", manifestId: "original-manifest" };
+    await harness.selections.put(original);
+    await expect(harness.coordinator.create(request(original.id))).rejects.toThrow(/fixture ingestion interruption/i);
+    const [summary] = await harness.repository.list();
+    const plan = (await harness.plans.get(summary!.id))!;
+    const task = plan.tasks[0]!;
+    expect(task).toMatchObject({ id: original.id, kind: "selection", manifestId: "fixture-manifest", state: "failed" });
+    if (task.kind !== "selection") throw new Error("Expected dataset task");
+    expect(task.selectionId).not.toBe(original.id);
+    const reference = task.selectionId;
+    const restored = new BuildResourceSelectionStore(join(harness.root, "selections.json"));
+    expect(await restored.get(reference)).toMatchObject({ sourceId: original.id, brainId: summary!.id, state: "retryable", manifestId: "fixture-manifest" });
+    const restarted = new BuildInitializationCoordinator(harness.repository, harness.service as unknown as BrainService,
+      harness.jobs, restored, harness.plans);
+    expect((await restarted.retry(summary!.id)).readiness.state).toBe("ready");
+    expect(harness.service.previewDataset).toHaveBeenCalledTimes(1);
+    expect(await restored.get(reference)).toMatchObject({ state: "complete", manifestId: "fixture-manifest" });
+    expect(await restored.get(original.id)).toEqual(original);
+    expect((await restored.list()).map(item => item.id)).toEqual([original.id]);
+    expect((await restarted.create(request(original.id))).readiness.state).toBe("ready");
+    expect(harness.service.previewDataset).toHaveBeenCalledTimes(2);
+    expect(await restored.get(original.id)).toEqual(original);
+  });
+
   it("keeps retry record progress visible and converges promptly to a failed card", async () => {
     const harness = await makeHarness({ failIngestionOnce: true });
     roots.push(harness.root);

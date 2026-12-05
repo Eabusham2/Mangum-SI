@@ -366,11 +366,11 @@ export class PersonalizedBuildMaterialService {
       return this.validate(managed[0]!.selectionId);
     });
   }
-  async selectedSourceBytes(resources: readonly PersonalizedInitialResource[] = []): Promise<number> {
+  async selectedSourceBytes(resources: readonly PersonalizedInitialResource[] = [], brainId?: string): Promise<number> {
     return this.run(async () => {
       let total = 0;
       for (const id of new Set(resources.filter((item): item is { kind: "selection"; selectionId: string } => item.kind === "selection").map(item => item.selectionId))) {
-        const bytes = this.isManagedSelection(id) ? (await this.validate(id)).bytes : (await this.options.selections.get(id))?.bytes;
+        const bytes = this.isManagedSelection(id) ? (await this.validate(id, brainId)).bytes : (await this.options.selections.get(id))?.bytes;
         if (bytes === undefined || !Number.isSafeInteger(bytes) || bytes < 0 || !Number.isSafeInteger(total + bytes))
           throw new Error("A selected initial-learning material has no current Main-owned byte inventory.");
         total += bytes;

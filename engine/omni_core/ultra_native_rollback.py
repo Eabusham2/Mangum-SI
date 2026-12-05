@@ -27,7 +27,7 @@ from torch import nn
 
 from . import ultra_native_checkpoint as checkpoint
 from .ultra_native_runtime import REGISTRY_ATTRIBUTE, ultra_native_owners
-from .ultra_state_store import ByteSource, VerifiedBlob, UltraStateStore, UltraStateCommitUncertain, _safe_ancestors
+from .ultra_state_store import ByteSource, VerifiedBlob, UltraStateStore, UltraStateCommitUncertain, _prepare_cache_directory
 from .ultra_temporal import ResourceHooks
 from .ultra_torch import UltraTorchMatrixOwner
 
@@ -286,7 +286,7 @@ class UltraNativeMutationSnapshot:
         admission = self._admit(io_size, "Ultra bounded disk rollback transfer and metadata")
         self._admissions.append(admission)
         disk_size = payload + self.metadata_budget + (len(owners) * 32 + 8) * 4096
-        directory = _safe_ancestors(Path(directory).absolute())
+        directory = Path(directory).absolute()
         target = directory / ("ultra-rollback-" + uuid.uuid4().hex)
         probe = disk_reserve(4096, "Ultra rollback first immutable state file")
         spill = None
@@ -305,7 +305,7 @@ class UltraNativeMutationSnapshot:
                     return first.pop()
                 return disk_reserve(size, purpose)
         try:
-            directory.mkdir(mode=0o700, exist_ok=True)
+            _prepare_cache_directory(directory)
             self._state_store = UltraStateStore.create_ephemeral(target, self.scope,
                 metadata_budget_bytes=self.metadata_budget, payload_budget_bytes=max(1, payload * 2),
                 chunk_bytes=chunk_bytes, max_nodes=self.max_nodes, reserve_spill=spill)

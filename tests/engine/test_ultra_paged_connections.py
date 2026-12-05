@@ -74,6 +74,26 @@ class PagedCases(unittest.TestCase):
 
     def convert(self, resident): return self.keep(P.UltraPagedConnectionMatrix.from_resident(self.pool, resident))
 
+    def test_fresh_nested_cache_parents_exist_before_first_native_page(self):
+        parent = self.root / "engine" / "state" / "live-substrate-cache"
+        first = parent / ("a" * 32) / "ultra-native"
+        pool = P.UltraPagePool(first, "brain:retry", page_bytes=32, cache_bytes=96,
+            resources=self.ledger.hooks())
+        self.addCleanup(pool.close)
+        kept = first / "unrelated.txt"
+        kept.write_text("preserve prior attempt")
+        second = parent / ("b" * 32) / "ultra-native"
+        retry = P.UltraPagePool(second, "brain:retry", page_bytes=32, cache_bytes=96,
+            resources=self.ledger.hooks())
+        self.addCleanup(retry.close)
+        self.assertTrue(first.is_dir())
+        self.assertTrue(second.is_dir())
+        self.assertEqual(kept.read_text(), "preserve prior attempt")
+        self.assertEqual(tuple(second.iterdir()), ())
+        if os.name == "posix":
+            self.assertEqual(first.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(parent.stat().st_mode & 0o777, 0o700)
+
     @unittest.skipUnless(os.name == "posix", "needs owned directory descriptors")
     def test_cold_packed_batch_reads_share_proof_without_sharing_page_admission(self):
         resident = self.fixture()
