@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import time
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -36,7 +36,7 @@ def policy_definitions():
                 and method.name in {"reserve_ram", "reserve_spill", "_observed_memory_epoch"}]
             chosen.append(actual)
     namespace = {"__name__": PACKAGE + ".actual_policy", "__package__": PACKAGE,
-        "sys": sys, "os": os, "Path": Path, "SharedQuotaPause": L.SharedQuotaPause}
+        "sys": sys, "os": os, "time": time, "Path": Path, "SharedQuotaPause": L.SharedQuotaPause}
     module = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *chosen],
         type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), "actual-resource-return-policy", "exec"), namespace)
@@ -69,6 +69,56 @@ class ResourceLeaseReturnCustodyCases(unittest.TestCase):
         self.policy.require_disk = lambda *_args: dict(status)
     def tearDown(self): self.directory.cleanup()
     def escrow(self): return self.ledger.status()["ramEscrowBytes"]
+    def test_transient_unknown_measurement_reobserves_before_issuing_exactly_one_lease(self):
+        ready, calls, waits, clock = self.policy.status(), [], [], [0.]
+        def status(**options):
+            calls.append(options)
+            return {**ready, "memoryPressure": len(calls) == 1, "ramAdmissionVerified": len(calls) != 1,
+                "managedMemoryRetryable": len(calls) == 1}
+        def wait(seconds): waits.append(seconds); clock[0] += seconds
+        self.policy.status = status
+        with patch.dict(N, {"time": SimpleNamespace(monotonic=lambda: clock[0], sleep=wait)}):
+            lease = self.policy.reserve_ram(4096, "inert preallocation")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(call["fresh_memory_sample"] and call["estimated_ram_bytes"] == 4096 for call in calls))
+        self.assertEqual(waits, [.05])
+        self.assertEqual(self.ledger.reserve_calls, 1)
+        self.assertEqual(len(self.ledger.issued), 1)
+        self.assertEqual(self.escrow(), 4096)
+        lease.release()
+        self.assertEqual(self.escrow(), 0)
+    def test_persistent_unknown_invalid_and_verified_cap_pressure_never_issue_a_lease(self):
+        ready = self.policy.status()
+        for verified, retryable, expected_calls in ((False, True, 4), (False, False, 1), (True, True, 1)):
+            with self.subTest(verified=verified, retryable=retryable):
+                calls, waits, clock = [], [], [0.]
+                def status(**options):
+                    calls.append(options)
+                    return {**ready, "memoryPressure": True, "ramAdmissionVerified": verified, "managedMemoryRetryable": retryable}
+                def wait(seconds): waits.append(seconds); clock[0] += seconds
+                self.policy.status = status
+                with patch.dict(N, {"time": SimpleNamespace(monotonic=lambda: clock[0], sleep=wait)}):
+                    with self.assertRaises(N["NeuralStateResourcePause"]): self.policy.reserve_ram(4096)
+                self.assertEqual(len(calls), expected_calls)
+                self.assertEqual(len(waits), expected_calls - 1)
+                self.assertEqual(self.ledger.reserve_calls, 0)
+                self.assertEqual(self.escrow(), 0)
+    def test_measurement_retry_deadline_and_atomic_ledger_refusal_cannot_grant(self):
+        ready, calls, clock = self.policy.status(), [], [0.]
+        def status(**options):
+            calls.append(options)
+            if len(calls) > 1: clock[0] += .3
+            return {**ready, "memoryPressure": len(calls) == 1, "ramAdmissionVerified": len(calls) != 1,
+                "managedMemoryRetryable": len(calls) == 1}
+        self.policy.status = status
+        with patch.dict(N, {"time": SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay))}):
+            with self.assertRaises(N["NeuralStateResourcePause"]): self.policy.reserve_ram(4096)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.ledger.reserve_calls, 0)
+        self.policy.status = lambda **_options: ready
+        with self.assertRaises(N["NeuralStateResourcePause"]): self.policy.reserve_ram(128 * 1024 * 1024)
+        self.assertEqual(self.ledger.issued, [])
+        self.assertEqual(self.escrow(), 0)
     def test_policy_wrapper_allocation_fails_before_any_original_ram_lease_can_issue(self):
         def failed(*_args): raise MemoryError("wrapper allocation before original reserve")
         with patch.dict(N, {"_PolicyResourceLease": failed}):
@@ -174,7 +224,7 @@ class ResourceLeaseReturnCustodyCases(unittest.TestCase):
                 with self.assertRaises(InterruptedError) as caught: P.optional_ram(self.policy, 1, "one original optional operation")
             self.assertIs(caught.exception, stop)
             self.assertIs(stop.cleanup_error, cleanup)
-            self.assertIs(stop.retirement_owner, metadata)
+            self.assertIs(stop.cleanup_error.retirement_owner, metadata)
             self.assertIs(self.policy._exact_prefix_code_retirements[0].lease._lease, actual)
             self.assertEqual(self.ledger.reserve_calls, 1)
             self.assertEqual(self.escrow(), 1024 * 1024)

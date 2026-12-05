@@ -9,6 +9,7 @@ RSS sums conservatively double-count pages shared by managed processes.
 from __future__ import annotations
 
 import os
+import errno
 import subprocess
 import sys
 import threading
@@ -112,6 +113,15 @@ def _sampling_failure(reason, error):
         (reason, kind, suffix))[:320]
 
 
+def _retryable_measurement_failure(error):
+    probe_type = getattr(sys.modules.get("managed_memory_inventory"), "_DarwinProcessProbeError", None)
+    return bool(probe_type is not None and type(error) is probe_type
+        and error.is_root is False and error.is_required is False
+        and type(error.probe_errno) is int and error.probe_errno == errno.ESRCH
+        and type(error.received_bytes) is int and error.received_bytes == 0
+        and type(error.present) is int and error.present == 1)
+
+
 @dataclass(frozen=True)
 class ProcessRow:
     pid: int
@@ -148,6 +158,7 @@ class ManagedMemorySample:
     global_owned_pids: Tuple[int, ...] = ()
     owner_inventory_sequence: Optional[int] = None
     retired_helper_count: int = 0
+    measurement_retryable: bool = False
 
 
 def parse_posix_process_table(payload: bytes) -> ProcessTable:
@@ -400,12 +411,15 @@ class ManagedProcessMemorySampler:
                     if attempt == 0:
                         continue  # Discard BOTH RSS/custody frames; no cached sample or model work is replayed.
                     failure = _sampling_failure(reason, error)
+                    measurement_retryable = False
                 except (OSError, ValueError, AttributeError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
                     failure = _sampling_failure(reason, error)
+                    measurement_retryable = _retryable_measurement_failure(error)
                 else:
                     break
                 sample = ManagedMemorySample(None, None, self.root_pid, 0, False, self.scope,
                     error=failure,
+                    measurement_retryable=measurement_retryable,
                     global_root_pid=self.global_root_pid if self.brain_scope else None,
                     global_verified=False if self.brain_scope else None)
                 break

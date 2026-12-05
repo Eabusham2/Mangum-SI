@@ -87,6 +87,7 @@ class ResourceReading:
     managed_owner_inventory_sequence: Optional[int] = None
     managed_retired_helper_count: int = 0
     managed_memory_error: Optional[str] = None
+    managed_memory_retryable: bool = False
 
 
 _MAC_FOOTPRINT_CACHE_SECONDS = 1.0
@@ -751,6 +752,7 @@ class ResourcePolicy:
         # UI/status cache must not permit multiple independent over-admissions.
         status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
         retried = False
+        measurement_reads, measurement_deadline = 1, None
         def retire_optional():
             # A speculative combined grant that doesn't fit will run the
             # original individual admissions. Only those may reclaim caches.
@@ -772,7 +774,22 @@ class ResourcePolicy:
             return prefixes or packed or cpu
         while True:
             if status["memoryPressure"]:
-                if not retried and retire_optional():
+                if status.get("managedMemoryRetryable") is True and status.get("ramAdmissionVerified") is False:
+                    # No lease or return owner exists yet. Only a typed transient
+                    # OS measurement may yield here, never a verified cap refusal.
+                    if measurement_deadline is None:
+                        measurement_deadline = time.monotonic() + .250
+                    remaining = measurement_deadline - time.monotonic()
+                    if measurement_reads < 4 and remaining > 0:
+                        time.sleep(min(.050, remaining))
+                        if time.monotonic() >= measurement_deadline:
+                            raise NeuralStateResourcePause(operation + " measured-family retry window expired before allocation", status)
+                        status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
+                        measurement_reads += 1
+                        if time.monotonic() >= measurement_deadline:
+                            raise NeuralStateResourcePause(operation + " measured-family retry window expired before allocation", status)
+                        continue
+                elif not retried and retire_optional():
                     retried = True
                     status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
                     continue
@@ -993,6 +1010,7 @@ class ResourcePolicy:
             managed_owner_inventory_sequence=managed.owner_inventory_sequence,
             managed_retired_helper_count=managed.retired_helper_count,
             managed_memory_error=managed.error,
+            managed_memory_retryable=managed.measurement_retryable,
         )
 
     @staticmethod
@@ -1231,6 +1249,7 @@ class ResourcePolicy:
             "managedMemoryProcessPids": list(reading.managed_process_pids),
             "managedMemoryScope": reading.managed_memory_scope,
             "managedMemoryError": reading.managed_memory_error,
+            "managedMemoryRetryable": reading.managed_memory_retryable is True and not accounting_verified,
             "managedMemorySampleCached": reading.managed_memory_cached,
             "managedMemorySampleDurationMs": reading.managed_memory_sample_duration_ms,
             "managedMemorySampleAgeSeconds": reading.managed_memory_sample_age_seconds,

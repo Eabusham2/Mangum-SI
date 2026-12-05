@@ -138,6 +138,7 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
         with patch.object(inventory, "_darwin_api", return_value=library):
             result = sampler.sample(force=True)
         self.assertFalse(result.verified)
+        self.assertFalse(result.measurement_retryable)
         for detail in ("pid=11", "errno=1", "received=0", "expected=", "root=0", "required=1", "present=-1"):
             self.assertIn(detail, result.error)
         self.assertLessEqual(len(result.error), 320)
@@ -149,6 +150,21 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
         rejected = sampler.sample(force=True)
         self.assertNotIn("pid=123", rejected.error)
         self.assertNotIn("sensitive", rejected.error)
+        self.assertFalse(rejected.measurement_retryable)
+
+    def test_only_typed_unrequired_nonroot_esrch_present_failure_marks_measurement_retryable(self):
+        import managed_memory_inventory as inventory
+        for pid, code, received, required, want in ((12, 3, 0, False, True), (11, 3, 0, True, False),
+                (10, 3, 0, True, False), (12, 0, 0, False, False), (12, 1, 0, False, False), (12, 3, 231, False, False)):
+            with self.subTest(pid=pid, code=code, received=received):
+                error = inventory._DarwinProcessProbeError(pid, code, received, 232, 10, 1)
+                error.is_required = required
+                sampler = ManagedProcessMemorySampler(worker_pid=11, owner_pid="10", owner_scope="brain-worker-family",
+                    provider=Mock(side_effect=error), owner_inventory_provider=lambda: self.custody_frame(1))
+                result = sampler.sample(force=True)
+                self.assertFalse(result.verified)
+                self.assertIsNone(result.rss_bytes)
+                self.assertEqual(result.measurement_retryable, want)
 
     def test_trusted_app_root_sums_only_main_renderer_gpu_and_owned_children(self):
         table = parse_posix_process_table(b"1 0 100\n10 1 1000\n11 10 2000\n12 10 3000\n13 11 4000\n20 1 99999\n21 20 99999\n")
@@ -308,6 +324,8 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
             fake_sampler.sample.return_value = ManagedMemorySample(None, None, 10, 0, False, "managed-app-process-family",
                 error="managed process family residency unavailable (main-owner-inventory); admission must pause")
             failed = policy.status()
+            fake_sampler.sample.return_value = replace(fake_sampler.sample.return_value, measurement_retryable=True)
+            transient = policy.status()
             with self.assertRaisesRegex(NeuralStateResourcePause, "main-owner-inventory"):
                 policy.reserve_ram(1, "fixture admission")
         self.assertEqual(status["admissionResidentMemoryBytes"], 900 * MIB)
@@ -316,6 +334,9 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
         self.assertIn("main-owner-inventory", failed["managedMemoryError"])
         self.assertTrue(failed["memoryPressure"])
         self.assertFalse(failed["ramAdmissionVerified"])
+        self.assertFalse(failed["managedMemoryRetryable"])
+        self.assertTrue(transient["managedMemoryRetryable"])
+        self.assertFalse(transient["ramAdmissionVerified"])
 
     def test_existing_cached_activity_and_core_headroom_do_not_erase_family_pressure(self):
         status = {"availableMemoryBytes": 12 * GIB, "ramReserveBytes": GIB,
