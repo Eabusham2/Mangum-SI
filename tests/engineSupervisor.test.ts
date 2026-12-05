@@ -1353,6 +1353,7 @@ describe("EngineSupervisor interruption", () => {
       }));
       const error = await result;
       expect(error).toBeInstanceOf(EngineRequestError);
+      if (!(error instanceof EngineRequestError)) throw error;
       expect(error.message).toContain(reason);
       worker.stdin.write.mockClear();
     }
