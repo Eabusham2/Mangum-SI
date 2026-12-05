@@ -71,6 +71,7 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
         self.assertIsNone(result.rss_bytes)
         self.assertIsNone(result.owner_inventory_sequence)
         self.assertIn("custody-changed-during-observation", result.error)
+        self.assertTrue(result.measurement_retryable)
         self.assertEqual(provider.call_count, 2)
 
     def test_changed_launch_identity_is_not_a_retryable_inventory_refresh(self):
@@ -85,6 +86,7 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
                 result = sampler.sample(force=True)
                 self.assertFalse(result.verified)
                 self.assertIn("custody-identity-changed", result.error)
+                self.assertFalse(result.measurement_retryable)
                 self.assertEqual(provider.call_count, 1)
 
     def test_reobserved_invalid_worker_birth_fails_closed_instead_of_reusing_first_rss(self):
@@ -152,10 +154,11 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
         self.assertNotIn("sensitive", rejected.error)
         self.assertFalse(rejected.measurement_retryable)
 
-    def test_only_typed_unrequired_nonroot_esrch_present_failure_marks_measurement_retryable(self):
+    def test_only_typed_unrequired_nonroot_esrch_present_or_eperm_marks_measurement_retryable(self):
         import managed_memory_inventory as inventory
         for pid, code, received, required, want in ((12, 3, 0, False, True), (11, 3, 0, True, False),
-                (10, 3, 0, True, False), (12, 0, 0, False, False), (12, 1, 0, False, False), (12, 3, 231, False, False)):
+                (10, 3, 0, True, False), (12, 0, 0, False, False), (12, 1, 0, False, True),
+                (11, 1, 0, True, False), (10, 1, 0, True, False), (12, 13, 0, False, False), (12, 3, 231, False, False)):
             with self.subTest(pid=pid, code=code, received=received):
                 error = inventory._DarwinProcessProbeError(pid, code, received, 232, 10, 1)
                 error.is_required = required
@@ -165,6 +168,46 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
                 self.assertFalse(result.verified)
                 self.assertIsNone(result.rss_bytes)
                 self.assertEqual(result.measurement_retryable, want)
+
+    def test_eperm_preallocation_remeasurement_grants_once_only_after_a_complete_verified_sample(self):
+        import managed_memory_inventory as inventory
+        import types
+        for outcome in ("recovers", "persistent", "required"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as folder:
+                denied = inventory._DarwinProcessProbeError(11 if outcome == "required" else 12, 1, 0, 232, 10)
+                denied.is_required = outcome == "required"
+                samples, waits, clock = [], [], [0.]
+                sampler = ManagedProcessMemorySampler(worker_pid=11, owner_pid="10", owner_scope="brain-worker-family",
+                    provider=Mock(side_effect=[denied, self.custody_table()] if outcome == "recovers" else denied),
+                    owner_inventory_provider=lambda: self.custody_frame(1))
+                def observed():
+                    sample = sampler.sample(force=True); samples.append(sample)
+                    # An injected ordinary family envelope isolates the real
+                    # selected-cap/atomic-lease boundary from Main's live ledger.
+                    return reading(managed_process_memory_bytes=sample.rss_bytes,
+                        managed_worker_rss_bytes=sample.worker_rss_bytes, managed_memory_verified=sample.verified,
+                        managed_memory_scope="managed-app-process-family", managed_memory_error=sample.error,
+                        managed_memory_retryable=sample.measurement_retryable,
+                        managed_memory_sample_started_ns=sample.sample_started_ns)
+                ledger = SharedResourceLedger(Path(folder) / "quota.sqlite3")
+                policy = ResourcePolicy(Path(folder), reading_provider=observed, system_ram_share_percent=50,
+                    shared_resource_owner_id="inert-eperm", shared_storage_pool_bytes=MIB, shared_ledger=ledger)
+                def wait(delay): waits.append(delay); clock[0] += delay
+                with patch(PACKAGE + ".offload.time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=wait)), \
+                     patch.object(ledger, "reserve", wraps=ledger.reserve) as reserve:
+                    if outcome == "recovers":
+                        lease = policy.reserve_ram(4096, "inert permission-race preallocation")
+                        self.assertEqual(reserve.call_count, 1)
+                        self.assertEqual(ledger.status()["ramEscrowBytes"], 4096)
+                        lease.release()
+                        self.assertEqual(len(samples), 2)
+                        self.assertTrue(samples[-1].verified)
+                    else:
+                        with self.assertRaises(NeuralStateResourcePause): policy.reserve_ram(4096)
+                        self.assertEqual(reserve.call_count, 0)
+                        self.assertEqual(len(samples), 1 if outcome == "required" else 4)
+                    self.assertEqual(ledger.status()["ramEscrowBytes"], 0)
+                self.assertEqual(len(waits), 1 if outcome == "recovers" else 0 if outcome == "required" else 3)
 
     def test_only_proven_compatible_topology_exhaustion_marks_measurement_retryable(self):
         import managed_memory_inventory as inventory

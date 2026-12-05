@@ -121,9 +121,10 @@ def _retryable_measurement_failure(error):
     probe_type = getattr(inventory, "_DarwinProcessProbeError", None)
     return bool(probe_type is not None and type(error) is probe_type
         and error.is_root is False and error.is_required is False
-        and type(error.probe_errno) is int and error.probe_errno == errno.ESRCH
+        and type(error.probe_errno) is int
         and type(error.received_bytes) is int and error.received_bytes == 0
-        and type(error.present) is int and error.present == 1)
+        and (error.probe_errno == errno.EPERM
+            or error.probe_errno == errno.ESRCH and type(error.present) is int and error.present == 1))
 
 
 @dataclass(frozen=True)
@@ -415,7 +416,7 @@ class ManagedProcessMemorySampler:
                     if attempt == 0:
                         continue  # Discard BOTH RSS/custody frames; no cached sample or model work is replayed.
                     failure = _sampling_failure(reason, error)
-                    measurement_retryable = False
+                    measurement_retryable = True  # Compatible seq/hash refresh exhausted; RSS remains unverified.
                 except (OSError, ValueError, AttributeError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
                     failure = _sampling_failure(reason, error)
                     measurement_retryable = _retryable_measurement_failure(error)
