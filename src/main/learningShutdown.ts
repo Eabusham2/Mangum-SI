@@ -39,7 +39,16 @@ export async function neverBornFailedFoundationCanSkipShutdown(
     return info.isDirectory() && !info.isSymbolicLink() && (await readdir(path)).every(name => allowed.includes(name));
   };
   const engine = join(directory, "engine"), state = join(engine, "state"), cache = join(state, "live-substrate-cache");
-  if (!await entriesOnly(engine, ["state"]) || !await entriesOnly(state, ["live-substrate-cache"])) return false;
+  // Every native constructor opens these diagnostic ledgers before its first
+  // checkpoint. Retain them; their existence is not saved neural authority.
+  const ledgers = ["conversation.sqlite3", "events.sqlite3"].flatMap(name => [name, `${name}-wal`, `${name}-shm`]);
+  if (!await entriesOnly(engine, ["state", ...ledgers]) || !await entriesOnly(state, ["live-substrate-cache"])) return false;
+  for (const name of ledgers) {
+    try {
+      const info = await lstat(join(engine, name));
+      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1) return false;
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
   try { const info = await lstat(cache); if (!info.isDirectory() || info.isSymbolicLink()) return false; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return !hasActiveWork();

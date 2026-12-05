@@ -2941,7 +2941,7 @@ export class ToolExecutor {
       finished = await this.jobs.wait(
         job.id,
         signal,
-        boundedTimeout(args.timeoutMs, 600_000)
+        boundedTimeout(args.timeoutMs, 0)
       );
     } finally {
       this.jobs.off("event", progressListener);

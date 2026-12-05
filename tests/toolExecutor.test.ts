@@ -964,6 +964,47 @@ describe("ToolExecutor release gates", () => {
     expect(jobs.list(brain.id)[0]?.output).toBeUndefined();
   });
 
+  it.each(["image", "audio", "video"])("does not cancel healthy %s imagination after an implicit ten-minute deadline", async (modality) => {
+    let finishWorker: ((value: unknown) => void) | undefined;
+    let workerSignal: AbortSignal | undefined;
+    const engine = Object.assign(new EventEmitter(), {
+      awaitInlineArtifact: async () => false,
+      request: (method: string, params: Record<string, unknown>, _timeout?: number, signal?: AbortSignal) => {
+        if (method === "cancel") return Promise.resolve({ jobId: params.jobId, cancelled: true, acknowledged: true });
+        workerSignal = signal;
+        return new Promise<unknown>((resolve, reject) => {
+          finishWorker = resolve;
+          signal?.addEventListener("abort", () => reject(new Error("worker cancelled")), { once: true });
+        });
+      },
+      cancelRequest: async (requestId: string) => ({ requestId, acknowledged: true, phase: "running" as const,
+        workerTerminationAcknowledged: true })
+    }) as unknown as EngineSupervisor;
+    const jobs = new RuntimeJobManager(service, engine);
+    executor = new ToolExecutor(service, jobs);
+    const imagine = executor as unknown as { imagine(brainId: string, action: string, args: Record<string, unknown>, signal: AbortSignal): Promise<unknown> };
+    vi.useFakeTimers();
+    try {
+      const result = imagine.imagine(brain.id, "generate", { modality }, new AbortController().signal);
+      const outcome = result.then(output => ({ output }), error => ({ error }));
+      await vi.waitFor(() => expect(finishWorker).toBeTypeOf("function"));
+      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      expect(jobs.list(brain.id)[0]?.state).toBe("running");
+      expect(workerSignal?.aborted).toBe(false);
+      finishWorker!({ path: join(temporaryRoot, "finished.bin"), mimeType: "application/octet-stream" });
+      await expect(outcome).resolves.toMatchObject({ output: { state: "complete", artifactPath: join(temporaryRoot, "finished.bin") } });
+
+      const limited = imagine.imagine(brain.id, "generate", { modality, timeoutMs: 1_000 }, new AbortController().signal);
+      const limitedOutcome = limited.catch(error => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(limitedOutcome).resolves.toMatchObject({ message: "Runtime job timed out." });
+      expect(jobs.list(brain.id).some(job => job.state === "cancelled")).toBe(true);
+    } finally {
+      finishWorker?.({});
+      vi.useRealTimers();
+    }
+  });
+
   it("waits for imagination and returns the completed artifact to chat tools", async () => {
     const artifactPath = join(temporaryRoot, "finished.png");
     const engine = Object.assign(new EventEmitter(), {

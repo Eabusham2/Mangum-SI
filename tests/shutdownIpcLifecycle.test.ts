@@ -42,6 +42,33 @@ describe("never-born failed foundation shutdown", () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  it("preserves constructor-created ledgers without requiring a nonexistent native checkpoint on quit", async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "omni-unborn-ledgers-")));
+    try {
+      await mkdir(join(directory, "engine/state/live-substrate-cache/session"), { recursive: true });
+      const files = ["conversation.sqlite3", "events.sqlite3", "events.sqlite3-wal", "events.sqlite3-shm"];
+      for (const name of files) await writeFile(join(directory, "engine", name), "retained setup diagnostic");
+      await shutdown.checkpointLearningBeforeQuit({ owners: async () => [{ id: "never-born" }],
+        status: async () => { throw new Error("native execution metadata is not a regular file"); },
+        unload: async () => { throw new Error("a failed inactive setup has no native checkpoint to unload"); },
+        isLearning: () => false,
+        canSkipNeverBornFoundation: () => shutdown.neverBornFailedFoundationCanSkipShutdown(failedFoundation(), directory, () => false),
+        closeLearning: async () => undefined, stopWorker: async () => undefined });
+      for (const name of files) expect(readFileSync(join(directory, "engine", name), "utf8")).toBe("retained setup diagnostic");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it.each(["link", "directory"])("does not accept a %s in place of a constructor-created ledger", async kind => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), "omni-unborn-ledger-kind-")));
+    try {
+      await mkdir(join(directory, "engine"));
+      const path = join(directory, "engine/events.sqlite3");
+      if (kind === "directory") await mkdir(path);
+      else { await writeFile(join(directory, "outside"), "outside"); await symlink(join(directory, "outside"), path); }
+      expect(await shutdown.neverBornFailedFoundationCanSkipShutdown(failedFoundation(), directory, () => false)).toBe(false);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it.each(["ready", "initial-learning", "learned", "merged", "conversation", "activity", "bad-origin"])("does not bypass native safety for %s metadata", async kind => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), "omni-unborn-reject-")));
     try {
