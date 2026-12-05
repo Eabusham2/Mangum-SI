@@ -166,6 +166,28 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
                 self.assertIsNone(result.rss_bytes)
                 self.assertEqual(result.measurement_retryable, want)
 
+    def test_only_proven_compatible_topology_exhaustion_marks_measurement_retryable(self):
+        import managed_memory_inventory as inventory
+        calls = []
+        def provider(_root, within_window):
+            within_window(); calls.append(None)
+            pids = (10, 11) if len(calls) % 2 else (10, 11, 12)
+            rows = {pid: inventory.NumericProcessRow(pid, 1 if pid == 10 else 10, 100,
+                f"darwin:{90 + pid}:1") for pid in pids}
+            return inventory.ObservationPass(rows, frozenset(rows))
+        def observe():
+            return inventory.observe_managed_memory(10, required_pids=(10, 11), pass_provider=provider)
+        sampler = ManagedProcessMemorySampler(worker_pid=11, owner_pid="10", owner_scope="brain-worker-family",
+            provider=observe, owner_inventory_provider=lambda: self.custody_frame(1))
+        with patch.object(inventory, "_darwin_pass", provider): result = sampler.sample(force=True)
+        self.assertFalse(result.verified)
+        self.assertIsNone(result.rss_bytes)
+        self.assertTrue(result.measurement_retryable)
+        self.assertEqual(len(calls), 6)
+        for unproven in (ValueError("managed process family changed during observation"), inventory._DarwinFamilyChanged()):
+            sampler.provider = Mock(side_effect=unproven)
+            self.assertFalse(sampler.sample(force=True).measurement_retryable)
+
     def test_trusted_app_root_sums_only_main_renderer_gpu_and_owned_children(self):
         table = parse_posix_process_table(b"1 0 100\n10 1 1000\n11 10 2000\n12 10 3000\n13 11 4000\n20 1 99999\n21 20 99999\n")
         result = managed_family_sample(table, 10, 11, "managed-app-process-family")

@@ -114,7 +114,11 @@ def _sampling_failure(reason, error):
 
 
 def _retryable_measurement_failure(error):
-    probe_type = getattr(sys.modules.get("managed_memory_inventory"), "_DarwinProcessProbeError", None)
+    inventory = sys.modules.get("managed_memory_inventory")
+    family_type = getattr(inventory, "_DarwinFamilyChanged", None)
+    if family_type is not None and type(error) is family_type:
+        return error.measurement_retryable is True
+    probe_type = getattr(inventory, "_DarwinProcessProbeError", None)
     return bool(probe_type is not None and type(error) is probe_type
         and error.is_root is False and error.is_required is False
         and type(error.probe_errno) is int and error.probe_errno == errno.ESRCH

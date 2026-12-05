@@ -85,6 +85,7 @@ class _DarwinFamilyChanged(ValueError):
     def __init__(self, *, missing_pid=None, observed_rows=None):
         super().__init__("managed process family changed during observation")
         self.missing_pid, self.observed_rows = missing_pid, observed_rows or {}
+        self.measurement_retryable = False
 
 
 class _DarwinProcessProbeError(OSError):
@@ -125,8 +126,14 @@ def observe_managed_memory(root_pid: int, *, required_pids=(),
             _validate_pass(second, root_pid); same_required(second.rows)
             if set(first.rows) != set(second.rows):
                 removed = set(first.rows) - set(second.rows)
-                if darwin and removed and not removed & required and not removed & second.present_pids:
-                    raise _DarwinFamilyChanged(observed_rows=first.rows)
+                added = set(second.rows) - set(first.rows)
+                if darwin and not (removed | added) & required and not removed & second.present_pids:
+                    # Both complete passes already proved the same required
+                    # identities. Additions must be fully remeasured, not
+                    # omitted; removals must be absent, not unread outsiders.
+                    changed = _DarwinFamilyChanged(observed_rows=first.rows)
+                    changed.measurement_retryable = True
+                    raise changed
                 raise ValueError("managed process family changed during observation")
             result = {}
             for pid, previous in first.rows.items():
