@@ -775,6 +775,12 @@ class ResourcePolicy:
         while True:
             if status["memoryPressure"]:
                 if status.get("managedMemoryRetryable") is True and status.get("ramAdmissionVerified") is False:
+                    def measurement_exhausted():
+                        message = operation + " measurement re-observation exhausted before allocation (attempts=%d/4, budgetMs=250)" % measurement_reads
+                        if status.get("managedMemoryError"):
+                            message += ": " + str(status["managedMemoryError"])[:320]
+                        return NeuralStateResourcePause(message, {**status, "measurementRetryExhausted": True,
+                            "measurementRetryAttempts": measurement_reads, "measurementRetryBudgetMs": 250})
                     # No lease or return owner exists yet. Only a typed transient
                     # OS measurement may yield here, never a verified cap refusal.
                     if measurement_deadline is None:
@@ -783,12 +789,13 @@ class ResourcePolicy:
                     if measurement_reads < 4 and remaining > 0:
                         time.sleep(min(.050, remaining))
                         if time.monotonic() >= measurement_deadline:
-                            raise NeuralStateResourcePause(operation + " measured-family retry window expired before allocation", status)
+                            raise measurement_exhausted()
                         status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
                         measurement_reads += 1
                         if time.monotonic() >= measurement_deadline:
-                            raise NeuralStateResourcePause(operation + " measured-family retry window expired before allocation", status)
+                            raise measurement_exhausted()
                         continue
+                    raise measurement_exhausted()
                 elif not retried and retire_optional():
                     retried = True
                     status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)

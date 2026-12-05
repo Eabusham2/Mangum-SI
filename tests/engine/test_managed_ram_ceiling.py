@@ -209,6 +209,48 @@ class ManagedRamCeilingFixtures(unittest.TestCase):
                     self.assertEqual(ledger.status()["ramEscrowBytes"], 0)
                 self.assertEqual(len(waits), 1 if outcome == "recovers" else 0 if outcome == "required" else 3)
 
+    def test_three_partial_unrequired_exits_remain_invalid_but_fresh_complete_remeasurement_grants_once(self):
+        import managed_memory_inventory as inventory
+        import types
+        from .test_managed_memory_inventory_entrypoint import NumericDarwin
+        library, samples, waits, clock = NumericDarwin("partial-exits"), [], [], [0.]
+        custody = replace(self.custody_frame(1), root_birth_token="darwin:1700000010:1",
+            owners={"jem": {11: "darwin:1700000011:1"}})
+        def observe():
+            frame = inventory.observe_managed_memory(10, required_pids=(10, 11), pass_provider=inventory._darwin_pass)
+            return ProcessTable({pid: ProcessRow(pid, row.parent_pid, row.rss_bytes, row.birth_token)
+                for pid, row in frame.rows.items()}, present_pids=frame.present_pids)
+        sampler = ManagedProcessMemorySampler(worker_pid=11, owner_pid="10", owner_scope="brain-worker-family",
+            provider=observe, owner_inventory_provider=lambda: custody)
+        def observed():
+            if samples: library.mode = "between-passes"
+            sample = sampler.sample(force=True); samples.append(sample)
+            return reading(managed_process_memory_bytes=sample.rss_bytes,
+                managed_worker_rss_bytes=sample.worker_rss_bytes, managed_memory_verified=sample.verified,
+                managed_memory_scope="managed-app-process-family", managed_memory_error=sample.error,
+                managed_memory_retryable=sample.measurement_retryable,
+                managed_memory_sample_started_ns=sample.sample_started_ns)
+        def wait(delay): waits.append(delay); clock[0] += delay
+        with tempfile.TemporaryDirectory() as folder:
+            ledger = SharedResourceLedger(Path(folder) / "quota.sqlite3")
+            policy = ResourcePolicy(Path(folder), reading_provider=observed, system_ram_share_percent=50,
+                shared_resource_owner_id="inert-partial-exit", shared_storage_pool_bytes=MIB, shared_ledger=ledger)
+            with patch.object(inventory, "_darwin_api", return_value=library), \
+                 patch(PACKAGE + ".offload.time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=wait)), \
+                 patch.object(ledger, "reserve", wraps=ledger.reserve) as reserve:
+                lease = policy.reserve_ram(4096, "inert partial-exit preallocation")
+                self.assertEqual(reserve.call_count, 1)
+                self.assertEqual(ledger.status()["ramEscrowBytes"], 4096)
+                lease.release()
+            self.assertEqual(ledger.status()["ramEscrowBytes"], 0)
+        self.assertEqual(len(samples), 2)
+        self.assertFalse(samples[0].verified)
+        self.assertIsNone(samples[0].rss_bytes)
+        self.assertTrue(samples[0].measurement_retryable)
+        self.assertTrue(samples[1].verified)
+        self.assertEqual(library.root_reads, 5)
+        self.assertEqual(waits, [.05])
+
     def test_only_proven_compatible_topology_exhaustion_marks_measurement_retryable(self):
         import managed_memory_inventory as inventory
         calls = []

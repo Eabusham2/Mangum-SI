@@ -28,10 +28,13 @@ class NumericDarwin:
         for index, pid in enumerate(sorted(values)): buffer[index] = pid
         return len(values) * ctypes.sizeof(ctypes.c_int)
     def proc_pidinfo(self, pid, _flavor, _argument, pointer, size):
+        if pid == 10 and self.mode == "partial-exits":
+            self.failed_pid = 12 + self.root_reads
+            self.alive.add(self.failed_pid)
         self.queries[pid] = self.queries.get(pid, 0) + 1
         if pid == 10: self.root_reads += 1
         if pid == self.failed_pid and self.mode != "between-passes":
-            if self.mode in {"exit", "permission"}: self.alive.discard(pid)
+            if self.mode in {"exit", "permission", "partial-exits"}: self.alive.discard(pid)
             ctypes.set_errno(errno.EPERM if self.mode == "permission" else 0 if self.mode == "zero-present" else errno.ESRCH)
             return size - 1 if self.mode == "short" else 0
         info = pointer._obj

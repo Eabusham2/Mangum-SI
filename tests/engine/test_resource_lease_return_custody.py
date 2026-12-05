@@ -98,11 +98,15 @@ class ResourceLeaseReturnCustodyCases(unittest.TestCase):
                 def wait(seconds): waits.append(seconds); clock[0] += seconds
                 self.policy.status = status
                 with patch.dict(N, {"time": SimpleNamespace(monotonic=lambda: clock[0], sleep=wait)}):
-                    with self.assertRaises(N["NeuralStateResourcePause"]): self.policy.reserve_ram(4096)
+                    with self.assertRaises(N["NeuralStateResourcePause"]) as failed: self.policy.reserve_ram(4096)
                 self.assertEqual(len(calls), expected_calls)
                 self.assertEqual(len(waits), expected_calls - 1)
                 self.assertEqual(self.ledger.reserve_calls, 0)
                 self.assertEqual(self.escrow(), 0)
+                if not verified and retryable:
+                    self.assertIn("measurement re-observation exhausted", str(failed.exception))
+                    self.assertEqual(failed.exception.status["measurementRetryAttempts"], 4)
+                    self.assertEqual(failed.exception.status["measurementRetryBudgetMs"], 250)
     def test_measurement_retry_deadline_and_atomic_ledger_refusal_cannot_grant(self):
         ready, calls, clock = self.policy.status(), [], [0.]
         def status(**options):
@@ -112,7 +116,8 @@ class ResourceLeaseReturnCustodyCases(unittest.TestCase):
                 "managedMemoryRetryable": len(calls) == 1}
         self.policy.status = status
         with patch.dict(N, {"time": SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay))}):
-            with self.assertRaises(N["NeuralStateResourcePause"]): self.policy.reserve_ram(4096)
+            with self.assertRaises(N["NeuralStateResourcePause"]) as failed: self.policy.reserve_ram(4096)
+        self.assertIn("measurement re-observation exhausted", str(failed.exception))
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.ledger.reserve_calls, 0)
         self.policy.status = lambda **_options: ready

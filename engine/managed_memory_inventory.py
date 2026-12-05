@@ -168,6 +168,12 @@ def observe_managed_memory(root_pid: int, *, required_pids=(),
             same_required(changed.observed_rows, complete=False)
             if changed.missing_pid in required:
                 raise ValueError("a required managed process is absent") from changed
+            if (darwin and type(changed) is _DarwinFamilyChanged and valid_pid(changed.missing_pid)
+                    and root_pid in changed.observed_rows):
+                # The native pass proved this unrequired child exited after
+                # observing/pinning the root. A partial frame stays unusable;
+                # only another complete verified frame can admit an allocation.
+                changed.measurement_retryable = True
             if not darwin or attempt + 1 >= MAX_DARWIN_ATTEMPTS:
                 raise
             within_window()  # Restart BOTH passes, retaining the original deadline and no prior RSS.
