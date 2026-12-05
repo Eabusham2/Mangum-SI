@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { _electron as electron, expect, test } from "@playwright/test";
-import { openLibraryInstance, productUi, revealWorkspaceControls } from "./product-ui-contract";
+import { openBuildFromLibrary, openLibraryInstance, productUi, revealWorkspaceControls } from "./product-ui-contract";
 
 const repository = resolve(process.cwd());
 const inheritedEnvironment = Object.fromEntries(
@@ -33,14 +33,26 @@ test("offline Electron design preview preserves drafts and navigation without pr
       // Stay in the no-preload preview: navigation must never create or load a brain.
       const homeTabs = page.getByRole("tab", { name: /Home/ });
       await expect(homeTabs).toHaveCount(1);
-      await page.getByRole("button", { name: productUi.addAi, exact: true }).click();
+      // Native empty libraries also offer Add SI in their empty-state panel.
+      // Reproduce that second affordance without creating/loading a brain.
+      await page.evaluate(label => {
+        const empty = document.createElement("section");
+        empty.className = "library-empty";
+        empty.dataset.emptyLibraryActionRegression = "true";
+        const action = document.createElement("button");
+        action.type = "button"; action.textContent = label;
+        empty.append(action); document.querySelector(".library-page")!.append(empty);
+      }, productUi.addAi);
+      await expect(page.getByRole("button", { name: productUi.addAi, exact: true })).toHaveCount(2);
+      await openBuildFromLibrary(page);
       await expect(page.getByRole("heading", { name: productUi.setupHeading, exact: true })).toBeVisible();
+      await page.evaluate(() => document.querySelector("[data-empty-library-action-regression]")?.remove());
       const name = page.getByRole("textbox", { name: "What would you like to call it?", exact: true });
       await name.fill("Retained setup draft");
       await page.getByRole("button", { name: productUi.openLibrary, exact: true }).click();
       await expect(page.getByRole("heading", { name: productUi.libraryHeading, exact: true })).toBeVisible();
       await expect(homeTabs).toHaveCount(1);
-      await page.getByRole("button", { name: productUi.addAi, exact: true }).click();
+      await openBuildFromLibrary(page);
       await expect(name).toHaveValue("Retained setup draft");
       await expect(homeTabs).toHaveCount(1);
       await page.getByRole("button", { name: productUi.openLibrary, exact: true }).click();

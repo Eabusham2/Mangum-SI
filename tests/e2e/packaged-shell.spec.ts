@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { _electron as electron, expect, test, type ElectronApplication } from "@playwright/test";
 import { closeOwnedPackagedApplication } from "./packaged-shell-lifecycle";
-import { productUi } from "./product-ui-contract";
+import { openBuildFromLibrary, productUi } from "./product-ui-contract";
 
 test("packaged desktop opens the library and Build screen without training", async ({}, testInfo) => {
   test.setTimeout(120_000);
@@ -95,7 +95,7 @@ test("packaged desktop opens the library and Build screen without training", asy
     await expect(page.getByLabel(productUi.previewLabel, { exact: true })).toHaveCount(0);
     phase("library-complete");
     phase("build-navigation-start");
-    await page.getByRole("button", { name: productUi.addAi, exact: true }).click();
+    await openBuildFromLibrary(page);
     await expect(page.getByRole("heading", { name: productUi.setupHeading, exact: true })).toBeVisible();
     if (productUi.mangum) {
       await expect(page.getByRole("textbox", { name: "What would you like to call it?", exact: true })).toHaveValue("Mangum");

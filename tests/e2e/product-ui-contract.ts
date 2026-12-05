@@ -29,6 +29,11 @@ export function productUiContract(productName: string) {
 const packaged = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
 export const productUi = productUiContract(portableProductFromPackage(packaged).productName);
 
+/** The empty-state CTA shares this label; open setup from the visible library header. */
+export async function openBuildFromLibrary(page: Page): Promise<void> {
+  await page.locator(".library-page:visible .library-hero").getByRole("button", { name: productUi.addAi, exact: true }).click();
+}
+
 /** The card center can belong to its separate, non-opening Details disclosure. */
 export async function openLibraryInstance(page: Page, name: string): Promise<void> {
   await page.locator("article.brain-card").getByRole("heading", { name, exact: true }).click();
