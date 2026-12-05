@@ -86,6 +86,7 @@ class ResourceReading:
     global_managed_process_pids: Tuple[int, ...] = ()
     managed_owner_inventory_sequence: Optional[int] = None
     managed_retired_helper_count: int = 0
+    managed_memory_error: Optional[str] = None
 
 
 _MAC_FOOTPRINT_CACHE_SECONDS = 1.0
@@ -775,7 +776,10 @@ class ResourcePolicy:
                     retried = True
                     status = self.status(estimated_ram_bytes=estimated_bytes, fresh_memory_sample=True)
                     continue
-                raise NeuralStateResourcePause(operation + " paused at selected RAM ceiling", status)
+                message = operation + " paused at selected RAM ceiling"
+                if status.get("managedMemoryError"):
+                    message += ": " + str(status["managedMemoryError"])[:320]
+                raise NeuralStateResourcePause(message, status)
             # Allocate the Python return owner BEFORE any escrow can issue.
             # Binding its existing field below allocates no second wrapper
             # after ledger.reserve has committed the original lease.
@@ -988,6 +992,7 @@ class ResourcePolicy:
             global_managed_process_pids=managed.global_owned_pids,
             managed_owner_inventory_sequence=managed.owner_inventory_sequence,
             managed_retired_helper_count=managed.retired_helper_count,
+            managed_memory_error=managed.error,
         )
 
     @staticmethod
@@ -1225,6 +1230,7 @@ class ResourcePolicy:
             "managedMemoryProcessCount": reading.managed_memory_process_count,
             "managedMemoryProcessPids": list(reading.managed_process_pids),
             "managedMemoryScope": reading.managed_memory_scope,
+            "managedMemoryError": reading.managed_memory_error,
             "managedMemorySampleCached": reading.managed_memory_cached,
             "managedMemorySampleDurationMs": reading.managed_memory_sample_duration_ms,
             "managedMemorySampleAgeSeconds": reading.managed_memory_sample_age_seconds,

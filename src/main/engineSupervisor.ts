@@ -487,6 +487,12 @@ export class EngineRequestError extends Error {
   }
 }
 
+function isRecoverableWorkerResourcePause(error: unknown): error is EngineRequestError {
+  if (!(error instanceof EngineRequestError) || error.code !== -32010 || !error.data || typeof error.data !== "object") return false;
+  const data = error.data as Record<string, unknown>;
+  return data.resourcePaused === true && data.recoverable === true;
+}
+
 /**
  * Expected control flow when optional prompt-free work yields the one neural
  * worker to an interactive or Build request. Callers may suppress this exact
@@ -1179,6 +1185,10 @@ export class EngineSupervisor extends EventEmitter {
         this.lastError = messageFromError(error);
         this.emit("diagnostic", this.lastError);
         await this.terminateChild();
+        if (isRecoverableWorkerResourcePause(error)) {
+          this.lastError = messageFromError(error);
+          throw error;
+        }
         if (explicitSdkBackend || controller.signal.aborted || this.stopping) return false;
         // Automatic discovery is optional setup, not a new restriction on
         // the established worker. A missing licensed vendor runtime leaves
@@ -1224,6 +1234,13 @@ export class EngineSupervisor extends EventEmitter {
       } catch (error) {
         this.lastError = `${launch.candidate.command}: ${messageFromError(error)}`;
         await this.terminateChild();
+        // A qualified worker reached its protocol and explicitly paused at a
+        // resource boundary. Another interpreter cannot grant more RAM or
+        // replace that recoverable diagnostic with its own launch failure.
+        if (isRecoverableWorkerResourcePause(error)) {
+          this.lastError = messageFromError(error);
+          throw error;
+        }
       }
     }
     return false;
@@ -1302,6 +1319,7 @@ export class EngineSupervisor extends EventEmitter {
       }
       this.lastError = "";
     } catch (error) {
+      if (isRecoverableWorkerResourcePause(error)) throw error;
       throw new Error(`Worker health handshake failed: ${messageFromError(error)}`);
     }
   }

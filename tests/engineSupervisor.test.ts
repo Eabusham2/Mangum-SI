@@ -1,4 +1,9 @@
 import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import ts from "typescript";
 import {
   spawn,
   type ChildProcessWithoutNullStreams
@@ -80,6 +85,48 @@ function inspectionSupervisorWith(worker: FakeWorker): EngineSupervisor {
   ).child = worker as unknown as ChildProcessWithoutNullStreams;
   return supervisor;
 }
+
+it("preserves a packaged health resource pause instead of masking it with unrelated Python fallback errors", async () => {
+  const root = await mkdtemp(join(tmpdir(), "omni-inert-launch-pause-"));
+  const packaged = packagedEnginePath(root);
+  await mkdir(dirname(packaged), { recursive: true }); await writeFile(packaged, "inert launch metadata only");
+  for (const name of ["OMNI_PACKAGED_ENGINE_REQUIRED", "OMNI_PYTHON", "OMNI_AGI_PYTHON", "OMNI_ACCELERATOR_SDK_BACKEND", "OMNI_TORCH_ACCELERATOR_BACKEND"])
+    vi.stubEnv(name, "");
+  try {
+    const file = ts.createSourceFile("engineSupervisor.ts", readFileSync("src/main/engineSupervisor.ts", "utf8"), ts.ScriptTarget.Latest, true);
+    const supervisorClass = file.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === "EngineSupervisor") as ts.ClassDeclaration;
+    const spawnMethod = supervisorClass.members.find(node => ts.isMethodDeclaration(node) && node.name.getText(file) === "spawnCandidate") as ts.MethodDeclaration;
+    const health = spawnMethod.body!.statements.find(ts.isTryStatement)!;
+    const guard = file.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "isRecoverableWorkerResourcePause");
+    const code = ts.transpileModule(`${guard?.getText(file) ?? ""}\nasync function handshake(child) { ${health.getText(file)} }`, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None }
+    }).outputText;
+    const handshake = new Function("EngineRequestError", "messageFromError", `${code}; return handshake;`)(
+      EngineRequestError, (error: Error) => error.message) as (this: EngineSupervisor, child?: unknown) => Promise<void>;
+    const options = { appPath: root, resourcesPath: root, workerPath: join(process.cwd(), "engine", "worker.py") };
+    const supervisor = new EngineSupervisor(options);
+    const pause = new EngineRequestError("Managed family custody is temporarily unavailable", -32010,
+      { resourcePaused: true, recoverable: true, status: { ramAdmissionVerified: false } });
+    vi.spyOn(supervisor as unknown as { rawRequest(): Promise<unknown> }, "rawRequest").mockRejectedValue(pause);
+    const internal = supervisor as unknown as { spawnCandidate(candidate: { command: string }): Promise<void>; terminateChild(): Promise<void> };
+    const terminate = vi.spyOn(internal, "terminateChild").mockResolvedValue(undefined);
+    const launch = vi.spyOn(internal, "spawnCandidate").mockImplementation(async candidate => {
+      if (candidate.command === packaged) return handshake.call(supervisor);
+      throw new Error("spawn python ENOENT");
+    });
+    await expect(supervisor.start()).rejects.toBe(pause);
+    expect(launch).toHaveBeenCalledOnce(); expect(terminate).toHaveBeenCalledOnce();
+
+    // Genuine launch failures still use the established recovery candidates.
+    const missing = new EngineSupervisor(options), missingInternal = missing as unknown as typeof internal;
+    vi.spyOn(missingInternal, "terminateChild").mockResolvedValue(undefined);
+    const fallback = vi.spyOn(missingInternal, "spawnCandidate").mockRejectedValueOnce(new Error("Packaged runtime unavailable")).mockResolvedValue(undefined);
+    await expect(missing.start()).resolves.toBe(true);
+    expect(fallback).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.restoreAllMocks(); vi.unstubAllEnvs(); await rm(root, { recursive: true, force: true });
+  }
+});
 
 describe("installation Acceleration policy", () => {
   it("uses the latest trusted choice for new work without putting it in brain parameters or Stop controls", async () => {

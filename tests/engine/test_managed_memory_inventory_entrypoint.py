@@ -1,13 +1,109 @@
-"""AST-only helper boundary: no imports of the worker, model or OS adapters."""
+"""AST boundaries and injected numeric libproc fixtures; no real OS/model probes."""
 import ast
+import ctypes
+import errno
+import importlib.util
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
 
 ROOT = (Path(__file__).resolve().parents[2] / "engine")
+SPEC = importlib.util.spec_from_file_location("managed_inventory_contract", ROOT / "managed_memory_inventory.py")
+M = importlib.util.module_from_spec(SPEC); sys.modules[SPEC.name] = M; SPEC.loader.exec_module(M)
+
+
+class NumericDarwin:
+    def __init__(self, mode="exit", failed_pid=12):
+        self.mode, self.failed_pid = mode, failed_pid
+        self.alive, self.queries = {10, 11, 12}, {}
+        self.root_reads = self.presence_reads = 0
+    def proc_listpids(self, flavor, parent, buffer, _size):
+        if flavor == 1:
+            self.presence_reads += 1
+            if self.mode == "between-passes" and self.presence_reads == 3: self.alive.remove(12)
+            values = self.alive
+        else: values = (self.alive - {10}) if parent == 10 else set()
+        for index, pid in enumerate(sorted(values)): buffer[index] = pid
+        return len(values) * ctypes.sizeof(ctypes.c_int)
+    def proc_pidinfo(self, pid, _flavor, _argument, pointer, size):
+        self.queries[pid] = self.queries.get(pid, 0) + 1
+        if pid == 10: self.root_reads += 1
+        if pid == self.failed_pid and self.mode != "between-passes":
+            if self.mode in {"exit", "permission"}: self.alive.discard(pid)
+            ctypes.set_errno(errno.EPERM if self.mode == "permission" else errno.ESRCH)
+            return size - 1 if self.mode == "short" else 0
+        info = pointer._obj
+        info.bsd.pid, info.bsd.parent_pid = pid, 1 if pid == 10 else 10
+        info.bsd.start_seconds, info.bsd.start_microseconds = 1700000000 + pid, 1
+        info.task.resident = self.root_reads * 100 if pid == 10 else 200
+        return size
 
 
 class ManagedInventoryEntrypoint(unittest.TestCase):
+    def test_exited_unrequired_child_restarts_complete_passes_without_stale_rss(self):
+        library = NumericDarwin()
+        with patch.object(M, "_darwin_api", return_value=library):
+            result = M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+        self.assertEqual(set(result.rows), {10, 11})
+        self.assertNotIn(12, result.present_pids)
+        self.assertEqual(result.rows[10].rss_bytes, 300)
+        self.assertEqual(library.root_reads, 3)
+        self.assertEqual(library.queries[12], 1)
+
+    def test_unrequired_family_change_between_passes_requires_a_new_complete_pair(self):
+        library = NumericDarwin("between-passes")
+        with patch.object(M, "_darwin_api", return_value=library):
+            result = M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+        self.assertEqual(set(result.rows), {10, 11})
+        self.assertNotIn(12, result.present_pids)
+        self.assertEqual(result.rows[10].rss_bytes, 400)
+        self.assertEqual(library.root_reads, 4)
+
+    def test_present_unread_pid_permission_and_abi_failures_are_not_retried(self):
+        for mode in ("present", "permission", "short"):
+            with self.subTest(mode=mode):
+                library = NumericDarwin(mode)
+                with patch.object(M, "_darwin_api", return_value=library):
+                    with self.assertRaisesRegex(OSError, "identity/residency is unavailable"):
+                        M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+                self.assertEqual(library.root_reads, 1)
+                self.assertEqual(library.queries[12], 1)
+
+    def test_required_root_or_worker_disappearance_cannot_be_retried_as_a_smaller_family(self):
+        for pid in (10, 11):
+            with self.subTest(pid=pid):
+                library = NumericDarwin(failed_pid=pid)
+                with patch.object(M, "_darwin_api", return_value=library):
+                    with self.assertRaises((OSError, ValueError)):
+                        M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=M._darwin_pass)
+                self.assertEqual(library.root_reads, 1)
+
+    def test_persistent_topology_churn_is_bounded_to_three_complete_attempts(self):
+        calls = []
+        def provider(_root, within_window):
+            within_window(); calls.append(None)
+            rows = {pid: M.NumericProcessRow(pid, 1 if pid == 10 else 10, 100, f"darwin:{1700000000 + pid}:1")
+                for pid in ((10, 11, 12) if len(calls) % 2 else (10, 11))}
+            return M.ObservationPass(rows, frozenset(rows))
+        with patch.object(M, "_darwin_pass", provider):
+            with self.assertRaisesRegex(ValueError, "family changed during observation"):
+                M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=provider, now=lambda: 0.)
+        self.assertEqual(len(calls), 6)
+
+    def test_reobservations_share_the_original_one_second_deadline(self):
+        clock, calls = [0.], []
+        def provider(_root, within_window):
+            within_window(); clock[0] += .3; calls.append(None)
+            pids = (10, 11, 12) if len(calls) == 1 else (10, 11)
+            rows = {pid: M.NumericProcessRow(pid, 1 if pid == 10 else 10, 100, f"darwin:{1700000000 + pid}:1") for pid in pids}
+            return M.ObservationPass(rows, frozenset(rows))
+        with patch.object(M, "_darwin_pass", provider):
+            with self.assertRaisesRegex(OSError, "bounded deadline"):
+                M.observe_managed_memory(10, required_pids=(10, 11), pass_provider=provider, now=lambda: clock[0])
+        self.assertEqual(len(calls), 4)
+
     def test_packaged_dispatch_exits_before_neural_imports(self):
         worker = ast.parse((ROOT / "worker.py").read_text(encoding="utf8"))
         dispatch = [index for index, node in enumerate(worker.body)
@@ -34,7 +130,7 @@ class ManagedInventoryEntrypoint(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom):
                 imported.append((node.module or "").split(".")[0])
         self.assertFalse(set(imported) & {"torch", "omni_core", "process_memory_helper", "worker"})
-        self.assertLessEqual(set(imported), {"__future__", "ctypes", "json", "os", "re", "sys", "time",
+        self.assertLessEqual(set(imported), {"__future__", "ctypes", "errno", "json", "os", "re", "sys", "time", "types",
                                            "dataclasses", "functools", "pathlib", "typing"})
 
 

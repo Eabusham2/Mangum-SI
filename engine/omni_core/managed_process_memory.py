@@ -25,6 +25,83 @@ MAX_TABLE_BYTES = 2 * 1024 * 1024
 SAMPLE_INTERVAL_SECONDS = 1.0
 
 
+class _CustodyObservationChanged(ValueError):
+    """Only a compatible Main publication refresh permits one fresh OS read."""
+
+
+_OBSERVATION_VALIDATION_MESSAGES = frozenset({
+    "native process custody requires its current main-issued session/actor",
+    "native process custody requires its trusted main root",
+    "native process custody has no exact current main session",
+    "native process custody exceeds its metadata envelope",
+    "native process custody repeats an invalid actor",
+    "native process custody repeats an invalid process",
+    "native process actor was not explicitly prepared by main",
+    "native process custody main/worker incarnation is absent or changed",
+    "native process custody has no verified complete presence frame",
+    "a published helper remains present outside its attributable family",
+    "a published helper PID was reused; await current main custody",
+    "native process custody repeats a shared process",
+    "native worker was attributed to another actor",
+    "native process custody descendant cycle",
+    "native process custody overlaps two saved brain actors",
+    "native process custody contains an outside process",
+    "managed process observation is absent or exceeds its envelope",
+    "managed process presence inventory is invalid",
+    "managed process identity/residency is invalid",
+    "managed process ancestry is cyclic",
+    "managed process is outside the trusted main family",
+    "managed process request identities are invalid",
+    "managed process observation exceeded its bounded deadline",
+    "managed process family changed during observation",
+    "managed process incarnation changed during observation",
+    "a required managed process is absent",
+    "managed process presence inventory exceeds its envelope",
+    "numeric process metadata exceeds its envelope",
+    "Linux numeric process identity is invalid",
+    "Linux numeric process metadata is incomplete",
+    "Linux numeric process metadata is invalid",
+    "Linux process presence inventory exceeds its envelope",
+    "Linux managed child was reparented",
+    "Linux managed thread inventory exceeds its envelope",
+    "Linux managed child identity is invalid",
+    "Linux managed family is cyclic or exceeds its envelope",
+    "Darwin numeric process presence is unavailable",
+    "Darwin numeric process presence is truncated",
+    "Darwin numeric process presence is invalid",
+    "Darwin managed identity/residency is unavailable",
+    "Darwin managed process parent/incarnation changed",
+    "Darwin managed family is cyclic or exceeds its envelope",
+    "Windows numeric process inventory is unavailable",
+    "Windows process inventory is repeated or exceeds its envelope",
+    "Windows numeric process presence is incomplete",
+    "Windows managed family is absent or cyclic",
+    "Windows managed residency is unavailable",
+    "Windows managed birth/residency is unavailable",
+    "managed memory owner/worker is absent",
+    "managed memory root is not the worker ancestor",
+    "process memory ancestor cycle",
+    "invalid process identity inventory",
+    "managed process descendant cycle",
+    "managed process residency is unavailable",
+    "managed process memory owner is invalid",
+    "managed process custody has a different main root",
+    "managed process custody changed its launch identity",
+    "managed process custody changed during observation",
+})
+
+
+def _sampling_failure(reason, error):
+    kind = type(error).__name__
+    if not kind.isascii() or not kind.isidentifier() or len(kind) > 48:
+        kind = "Exception"
+    args = error.args
+    detail = args[0] if len(args) == 1 and type(args[0]) is str and len(args[0]) <= 160 else None
+    suffix = ": " + detail if detail in _OBSERVATION_VALIDATION_MESSAGES else ""
+    return ("managed process family residency unavailable (%s; %s%s); admission must pause" %
+        (reason, kind, suffix))[:320]
+
+
 @dataclass(frozen=True)
 class ProcessRow:
     pid: int
@@ -238,69 +315,90 @@ class ManagedProcessMemorySampler:
     def sample(self, *, force: bool = False) -> ManagedMemorySample:
         with self._lock:
             now = self.now()
-            try:
+            for attempt in range(2):
                 sample_started_ns = time.time_ns()
-                if self.invalid_owner:
-                    raise ValueError("managed process memory owner is invalid")
-                inventory = None
-                if self.brain_scope:
-                    from .owner_process_inventory import read_owner_process_inventory
-                    inventory_reader = self.owner_inventory_provider or read_owner_process_inventory
-                    inventory = inventory_reader()
-                    if inventory.root_pid != self.global_root_pid:
-                        raise ValueError("managed process custody has a different main root")
-                if (not force and self._sample is not None and now - self._at < SAMPLE_INTERVAL_SECONDS
-                        and (inventory is None or self._sample.owner_inventory_sequence == inventory.sequence)):
-                    return ManagedMemorySample(**{**self._sample.__dict__, "cached": True, "sample_age_seconds": max(0.0, now - self._at)})
-                if self.provider is not None:
-                    table = self.provider()
-                elif self.brain_scope:
-                    from managed_memory_inventory import observe_managed_memory
-                    frame = observe_managed_memory(self.global_root_pid, required_pids=(self.root_pid, self.worker_pid))
-                    table = ProcessTable({pid: ProcessRow(pid, row.parent_pid, row.rss_bytes, row.birth_token)
-                        for pid, row in frame.rows.items()}, present_pids=frame.present_pids)
-                elif os.name == "nt":
-                    table = _windows_table()
-                elif sys.platform == "darwin":
-                    table = _darwin_table(self.global_root_pid)
+                reason = "launch-owner"
+                try:
+                    if self.invalid_owner:
+                        raise ValueError("managed process memory owner is invalid")
+                    inventory = None
+                    if self.brain_scope:
+                        reason = "main-owner-inventory"
+                        from .owner_process_inventory import read_owner_process_inventory
+                        inventory_reader = self.owner_inventory_provider or read_owner_process_inventory
+                        inventory = inventory_reader()
+                        reason = "main-root-identity"
+                        if inventory.root_pid != self.global_root_pid:
+                            raise ValueError("managed process custody has a different main root")
+                    if (attempt == 0 and not force and self._sample is not None and now - self._at < SAMPLE_INTERVAL_SECONDS
+                            and (inventory is None or self._sample.owner_inventory_sequence == inventory.sequence)):
+                        return ManagedMemorySample(**{**self._sample.__dict__, "cached": True, "sample_age_seconds": max(0.0, now - self._at)})
+                    reason = "process-observation"
+                    if self.provider is not None:
+                        table = self.provider()
+                    elif self.brain_scope:
+                        from managed_memory_inventory import observe_managed_memory
+                        frame = observe_managed_memory(self.global_root_pid, required_pids=(self.root_pid, self.worker_pid))
+                        table = ProcessTable({pid: ProcessRow(pid, row.parent_pid, row.rss_bytes, row.birth_token)
+                            for pid, row in frame.rows.items()}, present_pids=frame.present_pids)
+                    elif os.name == "nt":
+                        table = _windows_table()
+                    elif sys.platform == "darwin":
+                        table = _darwin_table(self.global_root_pid)
+                    else:
+                        table = _posix_table()
+                    if self.brain_scope and table.rss_reader is not None:
+                        reader, measured = table.rss_reader, {}
+                        def read_once(pid):
+                            if pid not in measured:
+                                measured[pid] = reader(pid)
+                            return measured[pid]
+                        table = ProcessTable(table.rows, read_once, table.present_pids)
+                    reason = "worker-process-family"
+                    sample = managed_family_sample(table, self.root_pid, self.worker_pid, self.scope)
+                    if self.brain_scope:
+                        # Both roots must be proven from the same process inventory.
+                        # The global family must actually contain this worker, not
+                        # merely be another valid process with a plausible RSS.
+                        reason = "global-process-family"
+                        global_sample = managed_family_sample(table, self.global_root_pid, self.worker_pid, "managed-app-process-family")
+                        reason = "owner-process-custody"
+                        from .owner_process_inventory import combined_owner_pids
+                        owned, retired = combined_owner_pids(inventory,
+                            rows={pid: table.rows[pid] for pid in global_sample.owned_pids},
+                            present_pids=table.present_pids, worker_root_pid=self.root_pid)
+                        reason = "main-owner-inventory-refresh"
+                        current = inventory_reader()
+                        reason = "custody-identity-changed"
+                        if (current.session, current.root_pid, current.root_birth_token, current.actor) != (
+                                inventory.session, inventory.root_pid, inventory.root_birth_token, inventory.actor):
+                            raise ValueError("managed process custody changed its launch identity")
+                        reason = "custody-changed-during-observation"
+                        if (current.sequence, current.payload_hash) != (inventory.sequence, inventory.payload_hash):
+                            raise _CustodyObservationChanged("managed process custody changed during observation")
+                        reason = "owner-residency"
+                        own_rss = sum((table.rows[pid].rss_bytes if table.rows[pid].rss_bytes is not None else table.rss_reader(pid)) for pid in owned)
+                        sample = ManagedMemorySample(**{**sample.__dict__,
+                            "rss_bytes": own_rss, "process_count": len(owned), "owned_pids": owned,
+                            "owner_inventory_sequence": inventory.sequence, "retired_helper_count": retired,
+                            "global_rss_bytes": global_sample.rss_bytes,
+                            "global_root_pid": global_sample.root_pid,
+                            "global_process_count": global_sample.process_count,
+                            "global_verified": global_sample.verified,
+                            "global_owned_pids": global_sample.owned_pids})
+                except _CustodyObservationChanged as error:
+                    if attempt == 0:
+                        continue  # Discard BOTH RSS/custody frames; no cached sample or model work is replayed.
+                    failure = _sampling_failure(reason, error)
+                except (OSError, ValueError, AttributeError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+                    failure = _sampling_failure(reason, error)
                 else:
-                    table = _posix_table()
-                if self.brain_scope and table.rss_reader is not None:
-                    reader, measured = table.rss_reader, {}
-                    def read_once(pid):
-                        if pid not in measured:
-                            measured[pid] = reader(pid)
-                        return measured[pid]
-                    table = ProcessTable(table.rows, read_once, table.present_pids)
-                sample = managed_family_sample(table, self.root_pid, self.worker_pid, self.scope)
-                if self.brain_scope:
-                    # Both roots must be proven from the same process inventory.
-                    # The global family must actually contain this worker, not
-                    # merely be another valid process with a plausible RSS.
-                    global_sample = managed_family_sample(table, self.global_root_pid, self.worker_pid, "managed-app-process-family")
-                    from .owner_process_inventory import combined_owner_pids
-                    owned, retired = combined_owner_pids(inventory,
-                        rows={pid: table.rows[pid] for pid in global_sample.owned_pids},
-                        present_pids=table.present_pids, worker_root_pid=self.root_pid)
-                    # Main publication must not change across the OS read. A
-                    # stale older frame never overwrites a newer custody epoch.
-                    current = inventory_reader()
-                    if (current.session, current.sequence, current.payload_hash) != (inventory.session, inventory.sequence, inventory.payload_hash):
-                        raise ValueError("managed process custody changed during observation")
-                    own_rss = sum((table.rows[pid].rss_bytes if table.rows[pid].rss_bytes is not None else table.rss_reader(pid)) for pid in owned)
-                    sample = ManagedMemorySample(**{**sample.__dict__,
-                        "rss_bytes": own_rss, "process_count": len(owned), "owned_pids": owned,
-                        "owner_inventory_sequence": inventory.sequence, "retired_helper_count": retired,
-                        "global_rss_bytes": global_sample.rss_bytes,
-                        "global_root_pid": global_sample.root_pid,
-                        "global_process_count": global_sample.process_count,
-                        "global_verified": global_sample.verified,
-                        "global_owned_pids": global_sample.owned_pids})
-            except (OSError, ValueError, AttributeError, TypeError, sqlite3.Error, subprocess.SubprocessError):
+                    break
                 sample = ManagedMemorySample(None, None, self.root_pid, 0, False, self.scope,
-                    error="managed process family residency unavailable; admission must pause",
+                    error=failure,
                     global_root_pid=self.global_root_pid if self.brain_scope else None,
                     global_verified=False if self.brain_scope else None)
+                break
             sample = ManagedMemorySample(**{**sample.__dict__, "sample_duration_ms": max(0.0, (self.now() - now) * 1000), "sample_started_ns": sample_started_ns})
             self._sample, self._at = sample, now
             return sample

@@ -7,6 +7,7 @@ snapshots, uniquely physical memory, pinning, or an OS-enforced RAM limit.
 from __future__ import annotations
 
 import ctypes
+import errno
 import json
 import os
 import re
@@ -21,6 +22,7 @@ MAX_ROWS = 32768
 MAX_REQUEST_BYTES = 512 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_SAMPLE_SECONDS = 1.0
+MAX_DARWIN_ATTEMPTS = 3
 MAX_PID = (1 << 31) - 1
 _BIRTH = re.compile(r"(?:linux:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}:[1-9][0-9]{0,19}|darwin:[1-9][0-9]{0,19}:(?:0|[1-9][0-9]{0,5})|win32:[1-9][0-9]{0,19})\Z")
 
@@ -79,6 +81,12 @@ def _validate_pass(observation: ObservationPass, root_pid: int) -> None:
         raise ValueError("managed process is outside the trusted main family")
 
 
+class _DarwinFamilyChanged(ValueError):
+    def __init__(self, *, missing_pid=None, observed_rows=None):
+        super().__init__("managed process family changed during observation")
+        self.missing_pid, self.observed_rows = missing_pid, observed_rows or {}
+
+
 def observe_managed_memory(root_pid: int, *, required_pids=(),
                            pass_provider: Callable[[int, Callable[[], None]], ObservationPass] | None = None,
                            now: Callable[[], float] = time.monotonic) -> ManagedMemoryInventory:
@@ -89,25 +97,45 @@ def observe_managed_memory(root_pid: int, *, required_pids=(),
         if now() >= deadline:
             raise OSError("managed process observation exceeded its bounded deadline")
     provider = pass_provider or (_windows_pass if os.name == "nt" else _darwin_pass if sys.platform == "darwin" else _linux_pass)
-    within_window(); first = provider(root_pid, within_window); within_window()
-    _validate_pass(first, root_pid)
-    second = provider(root_pid, within_window); within_window()
-    _validate_pass(second, root_pid)
-    if set(first.rows) != set(second.rows):
-        raise ValueError("managed process family changed during observation")
-    result = {}
-    for pid, previous in first.rows.items():
-        current = second.rows[pid]
-        if (previous.parent_pid, previous.birth_token) != (current.parent_pid, current.birth_token):
-            raise ValueError("managed process incarnation changed during observation")
-        result[pid] = NumericProcessRow(pid, current.parent_pid,
-            max(previous.rss_bytes, current.rss_bytes), current.birth_token)
-    if any(pid not in result for pid in required_pids):
-        raise ValueError("a required managed process is absent")
-    presence = first.present_pids | second.present_pids
-    if len(presence) > MAX_ROWS:
-        raise ValueError("managed process presence inventory exceeds its envelope")
-    return ManagedMemoryInventory(root_pid, result, presence)
+    darwin = provider is _darwin_pass
+    required, identities = set(required_pids) | {root_pid}, {}
+    def same_required(rows, *, complete=True):
+        if complete and any(pid not in rows for pid in required):
+            raise ValueError("a required managed process is absent")
+        for pid in required & rows.keys():
+            row = rows[pid]; identity = row.parent_pid, row.birth_token
+            if pid in identities and identities[pid] != identity:
+                raise ValueError("managed process incarnation changed during observation")
+            identities[pid] = identity  # Identity only; RSS is never reused across attempts.
+    for attempt in range(MAX_DARWIN_ATTEMPTS if darwin else 1):
+        try:
+            within_window(); first = provider(root_pid, within_window); within_window()
+            _validate_pass(first, root_pid); same_required(first.rows)
+            second = provider(root_pid, within_window); within_window()
+            _validate_pass(second, root_pid); same_required(second.rows)
+            if set(first.rows) != set(second.rows):
+                removed = set(first.rows) - set(second.rows)
+                if darwin and removed and not removed & required and not removed & second.present_pids:
+                    raise _DarwinFamilyChanged(observed_rows=first.rows)
+                raise ValueError("managed process family changed during observation")
+            result = {}
+            for pid, previous in first.rows.items():
+                current = second.rows[pid]
+                if (previous.parent_pid, previous.birth_token) != (current.parent_pid, current.birth_token):
+                    raise ValueError("managed process incarnation changed during observation")
+                result[pid] = NumericProcessRow(pid, current.parent_pid,
+                    max(previous.rss_bytes, current.rss_bytes), current.birth_token)
+            presence = first.present_pids | second.present_pids
+            if len(presence) > MAX_ROWS:
+                raise ValueError("managed process presence inventory exceeds its envelope")
+            return ManagedMemoryInventory(root_pid, result, presence)
+        except _DarwinFamilyChanged as changed:
+            same_required(changed.observed_rows, complete=False)
+            if changed.missing_pid in required:
+                raise ValueError("a required managed process is absent") from changed
+            if not darwin or attempt + 1 >= MAX_DARWIN_ATTEMPTS:
+                raise
+            within_window()  # Restart BOTH passes, retaining the original deadline and no prior RSS.
 
 
 def _bounded_read(path: Path, maximum: int) -> bytes:
@@ -225,7 +253,16 @@ def _darwin_pass(root_pid: int, within_window) -> ObservationPass:
     while pending:
         within_window(); pid, expected_parent = pending.pop()
         info = _DarwinInfo(); size = ctypes.sizeof(info)
-        if library.proc_pidinfo(pid, 2, 0, ctypes.byref(info), size) != size:
+        ctypes.set_errno(0)
+        received = library.proc_pidinfo(pid, 2, 0, ctypes.byref(info), size)
+        error = ctypes.get_errno()
+        if received != size:
+            # An exited descendant is topology churn, not a zero-RSS row. Only
+            # a fresh complete PID list can prove exit; present/denied/ABI reads
+            # retain their original failure instead of silently dropping a PID.
+            if (received == 0 and expected_parent is not None and error in (0, errno.ESRCH)
+                    and pid not in pids(1, 0)):
+                raise _DarwinFamilyChanged(missing_pid=pid, observed_rows=rows)
             raise OSError("Darwin managed identity/residency is unavailable")
         within_window()
         if info.bsd.pid != pid or expected_parent is not None and info.bsd.parent_pid != expected_parent:
