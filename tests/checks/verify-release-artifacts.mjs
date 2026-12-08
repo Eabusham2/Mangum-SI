@@ -1,3 +1,4 @@
+import { packageReleaseTag } from "../../scripts/release-version-policy.mjs";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { readFile, readdir, rename, stat, writeFile } from "node:fs/promises";
@@ -618,7 +619,7 @@ await writeFile(
       schemaVersion: 1,
       product,
       version,
-      tag: `v${version}`,
+      tag: packageReleaseTag(packageDocument),
       sourceCommit,
       ffmpegPolicySha256,
       packagedCompliance: {

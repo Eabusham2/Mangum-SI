@@ -19,7 +19,7 @@ function gitFailure(result, action) {
  * for a different commit because published release tags are immutable.
  */
 export function verifyReleaseTagBinding(tag, { cwd = process.cwd() } = {}) {
-  if (!/^v[0-9]+\.[0-9]+\.[0-9]+$/u.test(tag)) {
+  if (!/^v[0-9]+\.[0-9]+\.[0-9]+(-r[1-9][0-9]*)?$/u.test(tag)) {
     throw new Error(`Release tag ${String(tag)} is not vMAJOR.MINOR.PATCH.`);
   }
 

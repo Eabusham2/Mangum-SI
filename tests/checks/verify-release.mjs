@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { access, readFile } from "node:fs/promises";
 import { verifyReleaseTagBinding } from "../../scripts/release-tag-state.mjs";
-import { stableReleaseVersion } from "../../scripts/release-version-policy.mjs";
+import { packageReleaseTag, stableReleaseVersion } from "../../scripts/release-version-policy.mjs";
 import { stableWindowsReleaseMode } from "../../scripts/windows-arm64-release-mode.mjs";
 import { portableProductFromPackage } from "../../src/main/portableRuntimeNative.mjs";
 
@@ -19,7 +19,8 @@ function requireValue(condition, message) {
 const packageDocument = JSON.parse(await readFile("package.json", "utf8"));
 const productIdentity = portableProductFromPackage(packageDocument);
 const packageLock = JSON.parse(await readFile("package-lock.json", "utf8"));
-const { tag: expectedTag, androidVersionCode } = stableReleaseVersion(packageDocument.version);
+const expectedTag = packageReleaseTag(packageDocument);
+const { androidVersionCode } = stableReleaseVersion(packageDocument.version);
 const requestedTag = option("--tag") ?? process.env.OMNI_RELEASE_TAG;
 
 requireValue(

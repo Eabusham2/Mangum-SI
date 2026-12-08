@@ -4,6 +4,11 @@ Omni AGI Studio releases are built from an immutable `vMAJOR.MINOR.PATCH` tag
 whose value exactly matches `package.json`. The tagged commit must be contained
 in `main`; release jobs deliberately reject tags cut from another branch.
 
+For each Omni-AGI main commit, check whether it changes shared code. Port
+applicable fixes to Mangum-SI, keep Mangum-specific behavior and updater identity,
+and record the Omni commit in the port commit. Test and cut the next Mangum tag
+through the existing release gates; a failed gate is not a release. Coordinate matching versions across the two product commits; never mirror a tree blindly. An explicitly version-bound releaseBuild revision creates a separate immutable -rN tag for a manual reinstall, not a replacement for the existing stable release.
+
 ## Required native artifacts
 
 | Platform | Architectures | Formats | Worker |
@@ -47,6 +52,14 @@ package-CI prerequisites. Package CI runs an explicit fast code, security,
 release-integrity, and UI-contract selection on each desktop platform. This
 is a documented coverage boundary, not a claim that large-scale training,
 retention, or every application feature has passed live acceptance.
+
+Before cutting a tag, run `npm run test:training:simulated` with `OMNI_PYTHON`
+pointing to the release-lock Python environment. Its fixed Mini 0.10/0.30/0.55,
+Basic, Standard and Ultra sweep has a 55-second total limit. It exercises real
+initialization/task/progress orchestration, SQLite quota checks and simulated
+save/retry/finishing-replay flows. Neural updates, residency observations and
+origin ownership are simulated; it neither trains a model nor validates actual
+private neural checkpoints, numerical learning or device performance.
 
 The Android release job runs unit tests and a host-backed API 35 emulator test
 that pairs, streams a visible chat turn, and streams a 2 MiB attachment. It
