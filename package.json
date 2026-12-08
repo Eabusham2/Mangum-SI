@@ -1,7 +1,7 @@
 {
   "name": "mangum-si",
   "version": "3.0.4",
-  "releaseBuild": { "version": "3.0.4", "revision": 2 },
+  "releaseBuild": { "version": "3.0.4", "revision": 3 },
   "description": "Mangum SI — a cross-platform workspace for persistent, adaptive AI research.",
   "main": "out/main/index.js",
   "author": "Omni-AGI contributors",
