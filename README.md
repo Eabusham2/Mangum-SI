@@ -12,7 +12,7 @@ Export a complete current **.omni** file to move an SI between Mangum and Omni. 
 
 Mangum keeps its application data separate from Omni. Find available Mangum installers on the [Mangum releases page](https://github.com/Eabusham2/Mangum-SI/releases). Packaged copies check Mangum’s own release feed and do not install Omni updates. For development, see [running from source](docs/DEVELOPMENT.md). The detailed shared-engine manuals below use Omni terminology.
 
-Version 3.0.2 uses the **Mangum SI** name and includes the native IDE session bridge for the **Omni & Mangum SI Code** extension. See [release notes and upgrade guidance](docs/releases/v3.0.2.md).
+To code in VS Code, pair [Omni & Mangum SI Code](https://github.com/Eabusham2/Omni-Mangum-Code#connect) through **Settings → Phone companion → Pair a phone**. The sidebar mirrors your existing conversation. Approve workspace tools separately to share files and diagnostics.
 
 [Documentation](docs/README.md) · [License](LICENSE.md) · [Contact](mailto:eabusham2@gmail.com)
 
