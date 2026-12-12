@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, type BigIntStats } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -7,13 +7,14 @@ import {
   open,
   rename,
   rm,
-  stat,
   statfs
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { freemem, tmpdir } from "node:os";
+import { getHeapStatistics } from "node:v8";
+import { constants as bufferLimits } from "node:buffer";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { Transform } from "node:stream";
+import { Transform, Writable } from "node:stream";
 import { createInflateRaw } from "node:zlib";
 import * as archiveZlib from "node:zlib";
 import { MANDATORY_FREE_DISK_BYTES } from "./diskSpace";
@@ -29,14 +30,9 @@ const ZIP_END = 0x06054b50;
 const ZIP64_EXTRA = 0x0001;
 const UTF8_AND_DESCRIPTOR_FLAGS = 0x0808;
 const UNIX_REGULAR_FILE_ATTRIBUTES = (0o100600 * 0x1_0000) >>> 0;
-// Shared read/write limits keep parser state and extracted filesystem objects bounded.
-const MAX_ZIP_ENTRIES = 50_000;
-const MAX_ZIP_CENTRAL_DIRECTORY_BYTES = 32 * 1024 * 1024;
-const MAX_ZIP_ENTRY_NAME_BYTES = 4 * 1024;
-const MAX_ZIP_TOTAL_NAME_BYTES = 8 * 1024 * 1024;
-const MAX_ZIP_PATH_DEPTH = 64;
-const MAX_ZIP_FILESYSTEM_OBJECTS = 100_000;
-const ZIP_FILESYSTEM_OBJECT_BYTES = 4 * 1024;
+// Keep the Windows updater's independent packaging contract. Ordinary brain
+// archives are priced against the importing installation, never the sender.
+const ZIP_SCRATCH = 256 * 1024;
 
 export interface StreamingZipSource {
   name: string;
@@ -53,6 +49,9 @@ export interface StreamingZipProgress {
 
 export interface StreamingZipOperationOptions {
   signal?: AbortSignal;
+  admitMetadata?: (bytes: number, purpose: string) => Promise<void> | void;
+  inspectBrain?: (inventory: ReadonlyMap<string, number>, read: (name: string) => Promise<Buffer>) =>
+    Promise<void | ReadonlyMap<string, string>>;
   checkpoint?: (progress: StreamingZipProgress) => Promise<void>;
   checkDisk?: (path: string, operationWriteBytes: number) => Promise<unknown>;
   /** Official Windows application ZIPs include explicit empty directory entries. */
@@ -176,32 +175,47 @@ export function assertSafeArchivePath(path: string): void {
   if (!safeArchivePath(path)) throw new Error(`Unsafe path in .omni bundle: ${path}`);
 }
 
-function boundedArchivePath(path: string, nameBytes: number): string[] {
-  if (nameBytes > MAX_ZIP_ENTRY_NAME_BYTES) {
-    throw new Error("The .omni ZIP entry name exceeds its size limit.");
-  }
-  assertSafeArchivePath(path);
-  const parts = path.split("/");
-  if (parts.length > MAX_ZIP_PATH_DEPTH) {
-    throw new Error("The .omni ZIP entry path exceeds its depth limit.");
-  }
-  return parts;
+async function admitZipMemory(options: StreamingZipOperationOptions, bytes: number): Promise<void> {
+  const inspect = () => {
+    options.signal?.throwIfAborted();
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > freemem() ||
+        bytes > getHeapStatistics().heap_size_limit - process.memoryUsage().heapUsed)
+      throw new Error("ZIP metadata exceeds available memory. Free RAM or adjust RCC and try again.");
+  };
+  inspect();
+  await options.admitMetadata?.(bytes, "ZIP directory and brain metadata");
+  inspect();
 }
 
-function admitFilesystemPaths(parts: string[], paths: Set<string>): number {
-  let prefix = "";
-  let admitted = 0;
-  for (const part of parts) {
-    prefix = prefix ? `${prefix}/${part}` : part;
-    if (!paths.has(prefix)) {
-      paths.add(prefix);
-      admitted += 1;
+// Account for the directory, decoded names, maps and sorted ranges before
+// retaining a single entry. Intern path segments rather than every cumulative
+// prefix: very deep names must not turn linear input into quadratic storage.
+async function zipIndex(options: StreamingZipOperationOptions, count: number, directoryBytes: number) {
+  const base = ZIP_SCRATCH + count * 1024 + directoryBytes * 4;
+  await admitZipMemory(options, base);
+  const nodes = new Map<string, number>();
+  let capacity = count;
+  return {
+    get objects() { return nodes.size; },
+    get bytes() { return base + Math.max(0, nodes.size - count) * 256; },
+    async add(path: string) {
+      assertSafeArchivePath(path);
+      let parent = 0;
+      const before = nodes.size;
+      for (const part of path.split("/")) {
+        const key = parent + ":" + part;
+        const known = nodes.get(key);
+        if (known !== undefined) { parent = known; continue; }
+        if (nodes.size === capacity) {
+          capacity += Math.max(1, Math.min(4096, capacity));
+          await admitZipMemory(options, base + (capacity - count) * 256);
+        }
+        parent = nodes.size + 1;
+        nodes.set(key, parent);
+      }
+      return nodes.size - before;
     }
-    if (paths.size > MAX_ZIP_FILESYSTEM_OBJECTS) {
-      throw new Error("The .omni ZIP entries exceed the filesystem-object limit.");
-    }
-  }
-  return admitted;
+  };
 }
 
 function validateWindowsArchivePath(path: string, directory: boolean, seen: Map<string, { path: string; directory: boolean }>): void {
@@ -342,22 +356,19 @@ export async function writeStreamingZip(
   sources: StreamingZipSource[],
   options: StreamingZipOperationOptions = {}
 ): Promise<void> {
-  if (sources.length > MAX_ZIP_ENTRIES) {
-    throw new Error("The .omni ZIP directory exceeds its structural limits.");
+  let nameBytes = 0;
+  for (const source of sources) {
+    const length = Buffer.byteLength(source.name, "utf8");
+    if (length > UINT16_MAX) throw new Error("The entry name cannot be represented in ZIP64.");
+    nameBytes += length;
   }
+  const indexBudget = await zipIndex(options, sources.length, nameBytes + sources.length * 74);
   const seen = new Set<string>();
-  const filesystemPaths = new Set<string>();
   const prepared: Array<StreamingZipSource & { size: number }> = [];
   let payloadBytes = 0n;
-  let totalNameBytes = 0;
   for (const source of sources) {
     options.signal?.throwIfAborted();
-    const nameBytes = Buffer.byteLength(source.name, "utf8");
-    totalNameBytes += nameBytes;
-    if (totalNameBytes > MAX_ZIP_TOTAL_NAME_BYTES) {
-      throw new Error("The .omni ZIP entry names exceed their cumulative size limit.");
-    }
-    admitFilesystemPaths(boundedArchivePath(source.name, nameBytes), filesystemPaths);
+    await indexBudget.add(source.name);
     if (seen.has(source.name)) throw new Error(`Duplicate path in .omni bundle: ${source.name}`);
     seen.add(source.name);
     const size = await sourceSize(source);
@@ -369,14 +380,10 @@ export async function writeStreamingZip(
   }
 
   const parent = dirname(resolve(destination));
-  await options.checkDisk?.(
-    parent,
-    checkedNumber(
-      payloadBytes + BigInt(prepared.length * 256 + 4096),
-      "projected export bytes"
-    )
-  );
-  await ensureDiskReserve(parent, payloadBytes + BigInt(prepared.length * 256 + 4096));
+  const overhead = prepared.length * 256 + nameBytes * 2 + 4096;
+  const projected = checkedNumber(payloadBytes + BigInt(overhead), "projected export bytes");
+  await options.checkDisk?.(parent, projected);
+  await ensureDiskReserve(parent, projected);
   const temporaryRoot = await mkdtemp(join(parent, ".omni-export-"));
   const temporary = join(temporaryRoot, basename(destination));
   let handle: Awaited<ReturnType<typeof open>>;
@@ -398,7 +405,7 @@ export async function writeStreamingZip(
       Math.max(
         0,
         checkedNumber(payloadBytes, "export payload bytes") - bytesCompleted
-      ) + prepared.length * 256 + 4096
+      ) + overhead
     );
     await options.checkpoint?.({
       filesCompleted,
@@ -602,12 +609,14 @@ function decodeName(value: Buffer, utf8: boolean): string {
 
 async function parseCentralDirectory(
   archivePath: string,
-  windowsApplication?: StreamingZipOperationOptions["windowsApplication"]
-): Promise<{ entries: ParsedCentralEntry[]; centralOffset: number; filesystemObjects: number }> {
-  const archive = await stat(archivePath);
-  if (!archive.isFile()) throw new Error("The selected .omni bundle is not a regular file.");
+  options: StreamingZipOperationOptions
+) {
+  const { windowsApplication } = options;
   const handle = await open(archivePath, "r");
   try {
+    const identity = await handle.stat({ bigint: true });
+    if (!identity.isFile()) throw new Error("The selected .omni bundle is not a regular file.");
+    const archive = { size: checkedNumber(identity.size, "archive size") };
     if (archive.size < 22) throw new Error("The .omni ZIP container is truncated.");
     const tailLength = Math.min(archive.size, 22 + UINT16_MAX);
     const tailOffset = archive.size - tailLength;
@@ -665,10 +674,8 @@ async function parseCentralDirectory(
       centralSize = zip64.readBigUInt64LE(40);
       centralOffset = zip64.readBigUInt64LE(48);
     }
-    if (
-      count > BigInt(MAX_ZIP_ENTRIES) ||
-      centralSize > BigInt(MAX_ZIP_CENTRAL_DIRECTORY_BYTES)
-    ) {
+    if (count * 46n > centralSize || centralOffset + centralSize > BigInt(endOffset) ||
+        windowsApplication && (count > 50_000n || centralSize > 32n * 1024n * 1024n)) {
       throw new Error("The .omni ZIP directory exceeds its structural limits.");
     }
     const entryCount = checkedNumber(count, "ZIP entry count");
@@ -684,11 +691,12 @@ async function parseCentralDirectory(
 
     const seen = new Set<string>();
     const windowsPaths = new Map<string, { path: string; directory: boolean }>();
-    const filesystemPaths = new Set<string>();
+    const indexBudget = await zipIndex(options, entryCount, centralBytes);
     const entries: ParsedCentralEntry[] = [];
     let cursor = centralStart;
-    let totalNameBytes = 0;
     for (let index = 0; index < entryCount; index += 1) {
+      options.signal?.throwIfAborted();
+      if (cursor + 46 > centralStart + centralBytes) throw new Error("Truncated ZIP directory record.");
       const fixed = await readExactly(handle, cursor, 46);
       if (fixed.readUInt32LE(0) !== ZIP_CENTRAL_HEADER) {
         throw new Error("The .omni ZIP central directory is invalid.");
@@ -702,13 +710,8 @@ async function parseCentralDirectory(
       const nameLength = fixed.readUInt16LE(28);
       const extraLength = fixed.readUInt16LE(30);
       const commentLength = fixed.readUInt16LE(32);
-      totalNameBytes += nameLength;
-      if (
-        nameLength > MAX_ZIP_ENTRY_NAME_BYTES ||
-        totalNameBytes > MAX_ZIP_TOTAL_NAME_BYTES
-      ) {
-        throw new Error("The .omni ZIP entry names exceed their cumulative size limit.");
-      }
+      if (cursor + 46 + nameLength + extraLength + commentLength > centralStart + centralBytes)
+        throw new Error("The ZIP entry exceeds the declared directory.");
       const variable = await readExactly(
         handle,
         cursor + 46,
@@ -717,8 +720,7 @@ async function parseCentralDirectory(
       const name = decodeName(variable.subarray(0, nameLength), (flags & 0x0800) !== 0);
       const directory = Boolean(windowsApplication && name.endsWith("/"));
       const path = directory ? name.slice(0, -1) : name;
-      const pathParts = boundedArchivePath(path, nameLength);
-      const filesystemObjects = admitFilesystemPaths(pathParts, filesystemPaths);
+      const filesystemObjects = await indexBudget.add(path);
       if (seen.has(path)) throw new Error(windowsApplication ? `Windows ZIP path collision: ${path}` : `Duplicate path in .omni bundle: ${path}`);
       seen.add(path);
       const externalAttributes = fixed.readUInt32LE(38);
@@ -779,6 +781,9 @@ async function parseCentralDirectory(
     }
     const payloadRanges: Array<{ start: number; end: number; name: string }> = [];
     for (const entry of entries) {
+      options.signal?.throwIfAborted();
+      if ((entry.compression === 0 && entry.compressedSize !== entry.uncompressedSize) ||
+          (!entry.compressedSize && entry.uncompressedSize)) throw new Error("ZIP entry has inconsistent stored lengths.");
       const dataOffset = await entryDataOffset(handle, entry, centralStart);
       payloadRanges.push({
         start: entry.localOffset,
@@ -794,7 +799,8 @@ async function parseCentralDirectory(
         );
       }
     }
-    return { entries, centralOffset: centralStart, filesystemObjects: filesystemPaths.size };
+    return { entries, centralOffset: centralStart, filesystemObjects: indexBudget.objects,
+      metadataBytes: indexBudget.bytes, identity };
   } finally {
     await handle.close();
   }
@@ -831,6 +837,58 @@ async function entryDataOffset(
   return offset;
 }
 
+function requireSameArchive(before: BigIntStats, now: BigIntStats): void {
+  if (before.dev !== now.dev || before.ino !== now.ino || before.size !== now.size ||
+      before.ctimeNs !== now.ctimeNs || before.mtimeNs !== now.mtimeNs)
+    throw new Error("The selected archive changed during verification. Select it again.");
+}
+
+// Read by position from the validated descriptor. One FileHandle stream per
+// record would retain a close listener for every entry until the whole ZIP closes.
+async function* entryChunks(archive: Awaited<ReturnType<typeof open>>, offset: number, size: number, signal?: AbortSignal) {
+  for (let consumed = 0; consumed < size;) {
+    signal?.throwIfAborted();
+    const chunk = await readExactly(archive, offset + consumed, Math.min(size - consumed, 64 * 1024));
+    consumed += chunk.length;
+    yield chunk;
+  }
+}
+
+// Read only verified metadata from the same descriptor used for extraction.
+// Account for the retained manifest, checksum map and parsed documents, not
+// just the small compressed representations advertised on disk.
+async function inspectBeforeExtraction(archive: Awaited<ReturnType<typeof open>>,
+  parsed: Awaited<ReturnType<typeof parseCentralDirectory>>, options: StreamingZipOperationOptions) {
+  if (!options.inspectBrain) return;
+  const members = new Map(parsed.entries.map(entry => [entry.name, entry]));
+  const inventory = new Map(parsed.entries.map(entry => [entry.name, entry.uncompressedSize]));
+  let footprint = parsed.metadataBytes;
+  return options.inspectBrain(inventory, async name => {
+    const entry = members.get(name);
+    if (!entry || entry.directory) throw new Error(`The .omni bundle is missing ${name}.`);
+    if (entry.uncompressedSize > bufferLimits.MAX_STRING_LENGTH) throw new Error("Brain metadata exceeds this runtime's string capacity.");
+    footprint += entry.uncompressedSize * 12;
+    await admitZipMemory(options, footprint);
+    const offset = await entryDataOffset(archive, entry, parsed.centralOffset);
+    const result = Buffer.alloc(entry.uncompressedSize), crc = new Crc32();
+    let size = 0;
+    const collect = new Writable({ write(chunk: Buffer, _encoding, done) {
+      if (size + chunk.length > result.length) return done(new Error("Brain metadata expands beyond its declared size."));
+      crc.updateStreamChunk(chunk);
+      chunk.copy(result, size);
+      size += chunk.length;
+      done();
+    } });
+    if (entry.compressedSize) {
+      const input = entryChunks(archive, offset, entry.compressedSize, options.signal);
+      if (entry.compression === 8) await pipeline(input, createInflateRaw(), collect, { signal: options.signal });
+      else await pipeline(input, collect, { signal: options.signal });
+    }
+    if (size !== result.length || crc.digest() !== entry.crc32) throw new Error(`ZIP entry ${name} failed length or CRC validation.`);
+    return result;
+  });
+}
+
 /**
  * Extract a ZIP/ZIP64 archive to a new temporary directory. Structural
  * complexity, paths, duplicates, Unix symlinks, encryption, CRC, declared
@@ -842,13 +900,18 @@ export async function extractStreamingZip(
   options: StreamingZipOperationOptions = {}
 ): Promise<ExtractedZipArchive> {
   options.signal?.throwIfAborted();
-  const parsed = await parseCentralDirectory(archivePath, options.windowsApplication);
+  const parsed = await parseCentralDirectory(archivePath, options);
   const total = parsed.entries.reduce(
     (sum, entry) => sum + BigInt(entry.uncompressedSize),
     0n
   );
   const totalBytes = checkedNumber(total, "import payload bytes");
-  const filesystemBytes = (parsed.filesystemObjects + 1) * ZIP_FILESYSTEM_OBJECT_BYTES;
+  await mkdir(temporaryParent, { recursive: true });
+  const fs = await statfs(temporaryParent, { bigint: true });
+  if (fs.files > 0n && fs.ffree >= 0n && BigInt(parsed.filesystemObjects + 1) > fs.ffree)
+    throw new Error("The destination lacks enough free filesystem objects for this archive.");
+  const allocationUnit = Math.max(4096, checkedNumber(fs.bsize, "filesystem allocation unit"));
+  const filesystemBytes = (parsed.filesystemObjects + 1) * allocationUnit;
   const admittedBytes = checkedNumber(
     total + BigInt(filesystemBytes),
     "import payload and filesystem metadata bytes"
@@ -857,18 +920,22 @@ export async function extractStreamingZip(
   // The real operation hook measures this filesystem with statfs. On first
   // import the private staging parent may not exist yet; create only that
   // directory, never extracted payloads, before either disk admission check.
-  await mkdir(temporaryParent, { recursive: true });
   options.signal?.throwIfAborted();
   await options.checkDisk?.(temporaryParent, admittedBytes);
   if (!options.windowsApplication || !options.checkDisk) {
     await ensureDiskReserve(temporaryParent, total + BigInt(filesystemBytes));
   }
-  const root = await mkdtemp(join(temporaryParent, ".omni-import-"));
-  let archive: Awaited<ReturnType<typeof open>>;
+  const archive = await open(archivePath, "r");
+  let root: string, expected: void | ReadonlyMap<string, string>;
   try {
-    archive = await open(archivePath, "r");
+    requireSameArchive(parsed.identity, await archive.stat({ bigint: true }));
+    expected = await inspectBeforeExtraction(archive, parsed, options);
+    options.signal?.throwIfAborted();
+    requireSameArchive(parsed.identity, await archive.stat({ bigint: true }));
+    root = await mkdtemp(join(temporaryParent, ".omni-import-"));
   } catch (error) {
-    return retireArchiveRoot(root, error);
+    await archive.close();
+    throw error;
   }
   const extracted = new Map<string, ExtractedZipEntry>();
   let filesCompleted = 0;
@@ -883,7 +950,7 @@ export async function extractStreamingZip(
       temporaryParent,
       Math.max(0, totalBytes - bytesCompleted) +
         Math.max(0, parsed.filesystemObjects - filesystemObjectsCompleted) *
-          ZIP_FILESYSTEM_OBJECT_BYTES
+          allocationUnit
     );
     await options.checkpoint?.({
       filesCompleted,
@@ -899,7 +966,7 @@ export async function extractStreamingZip(
       await checkpoint(true);
       const dataOffset = await entryDataOffset(archive, entry, parsed.centralOffset);
       const path = entry.directory ? entry.name.slice(0, -1) : entry.name;
-      const destination = resolve(root, ...path.split("/"));
+      const destination = resolve(root, path);
       const relativeDestination = relative(resolve(root), destination);
       if (
         relativeDestination === "" ||
@@ -918,6 +985,8 @@ export async function extractStreamingZip(
       }
       await mkdir(dirname(destination), { recursive: true });
       const crc = new Crc32();
+      const digest = expected ? createHash("sha256") : undefined;
+      if (expected && !expected.has(entry.name)) throw new Error(`Missing brain checksum for ${entry.name}.`);
       let bytes = 0;
       const meter = new Transform({
         transform(chunk: Buffer, _encoding, callback) {
@@ -928,6 +997,7 @@ export async function extractStreamingZip(
             return;
           }
           crc.updateStreamChunk(chunk);
+          digest?.update(chunk);
           void checkpoint().then(
             () => callback(null, chunk),
             (error: Error) => callback(error)
@@ -940,23 +1010,22 @@ export async function extractStreamingZip(
         }
         await open(destination, "wx", 0o600).then((file) => file.close());
       } else {
-        const input = createReadStream(archivePath, {
-          start: dataOffset,
-          end: dataOffset + entry.compressedSize - 1
-        });
+        const input = entryChunks(archive, dataOffset, entry.compressedSize, options.signal);
         const output = createWriteStream(destination, {
           flags: "wx",
           mode: 0o600
         });
         if (entry.compression === 8) {
-          await pipeline(input, createInflateRaw(), meter, output);
+          await pipeline(input, createInflateRaw(), meter, output, { signal: options.signal });
         } else {
-          await pipeline(input, meter, output);
+          await pipeline(input, meter, output, { signal: options.signal });
         }
       }
       if (bytes !== entry.uncompressedSize || crc.digest() !== entry.crc32) {
         throw new Error(`ZIP entry ${entry.name} failed length or CRC validation.`);
       }
+      if (expected && digest?.digest("hex") !== expected.get(entry.name))
+        throw new Error(`Checksum validation failed for ${entry.name}.`);
       extracted.set(entry.name, {
         name: entry.name,
         path: destination,
@@ -968,6 +1037,7 @@ export async function extractStreamingZip(
       filesCompleted += 1;
       await checkpoint(true);
     }
+    requireSameArchive(parsed.identity, await archive.stat({ bigint: true }));
     return { root, entries: extracted };
   } catch (error) {
     return await retireArchiveRoot(root, error);

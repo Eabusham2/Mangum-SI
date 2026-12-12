@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, statfs, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { zipSync } from "fflate";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ensureDiskReserve,
@@ -121,7 +122,7 @@ describe("streaming ZIP/ZIP64 container", () => {
     expect(await readdir(root)).toEqual([`${label.replace(" ", "-")}.omni`]);
   });
 
-  it("rejects cumulative names, deep paths, and excessive filesystem objects before staging", async () => {
+  it("uses the active metadata budget for large names and paths before staging", async () => {
     const root = await mkdtemp(join(tmpdir(), "omni-zip-path-limits-"));
     roots.push(root);
     const cumulativePath = join(root, "cumulative.omni");
@@ -141,12 +142,11 @@ describe("streaming ZIP/ZIP64 container", () => {
       )].join("/")
     )));
 
-    await expect(extractStreamingZip(cumulativePath, join(root, "cumulative-extract")))
-      .rejects.toThrow(/cumulative size limit/);
-    await expect(extractStreamingZip(deepPath, join(root, "deep-extract")))
-      .rejects.toThrow(/depth limit/);
-    await expect(extractStreamingZip(objectsPath, join(root, "objects-extract")))
-      .rejects.toThrow(/filesystem-object limit/);
+    for (const file of [cumulativePath, deepPath, objectsPath]) {
+      await expect(extractStreamingZip(file, join(root, "blocked"), {
+        admitMetadata: bytes => { if (bytes > 64 * 1024) throw new Error("RCC refused index"); }
+      })).rejects.toThrow("RCC refused index");
+    }
     expect((await readdir(root)).sort()).toEqual([
       "cumulative.omni",
       "deep.omni",
@@ -154,17 +154,66 @@ describe("streaming ZIP/ZIP64 container", () => {
     ]);
   });
 
+  it("admits 50,001 records when memory permits and rejects the same inventory under a smaller RCC budget", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-zip-dynamic-"));
+    roots.push(root);
+    const sources = Array.from({ length: 50_001 }, (_, index) => ({ name: "parts/" + index, contents: Buffer.alloc(0) }));
+    const checkDisk = async () => { throw new Error("reached disk admission"); };
+    for (const budget of [128 * 1024, 256 * 1024 ** 2]) {
+      await expect(writeStreamingZip(join(root, "large.omni"), sources, {
+        admitMetadata: bytes => { if (bytes > budget) throw new Error("RCC refused index"); }, checkDisk
+      })).rejects.toThrow(budget < 1024 ** 2 ? "RCC refused index" : "reached disk admission");
+    }
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it("verifies the brain header before creating payload files, then checks each streamed digest", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-zip-inspect-"));
+    roots.push(root);
+    const file = join(root, "inspect.omni"), parent = join(root, "unpack");
+    await writeStreamingZip(file, [{ name: "weights.bin", contents: Buffer.from("test") },
+      { name: "manifest.json", contents: Buffer.from("{}") }]);
+    await expect(extractStreamingZip(file, parent, { inspectBrain: async (entries, read) => {
+      expect(entries.get("weights.bin")).toBe(4);
+      expect((await read("manifest.json")).toString()).toBe("{}");
+      expect(await readdir(parent)).toEqual([]);
+      throw new Error("Not an actual brain");
+    } })).rejects.toThrow("Not an actual brain");
+    await expect(extractStreamingZip(file, parent, {
+      inspectBrain: async () => new Map([["weights.bin", "0".repeat(64)]])
+    })).rejects.toThrow(/checksum/i);
+    expect(await readdir(parent)).toEqual([]);
+  });
+
+  it("charges actual expanded bytes against disk admission and stops an overstated compression claim", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-zip-meter-"));
+    roots.push(root);
+    const path = join(root, "sample.omni"), parent = join(root, "unpack");
+    const fixture = Buffer.from(zipSync({ "ordinary.bin": Buffer.alloc(8192) }));
+    await writeFile(path, fixture);
+    await expect(extractStreamingZip(path, parent, { checkDisk: async (_path, bytes) => {
+      if (bytes >= 8192) throw new Error("destination budget refused");
+    } })).rejects.toThrow("destination budget refused");
+    expect(await readdir(parent)).toEqual([]);
+    const record = fixture.readUInt32LE(fixture.length - 6);
+    fixture.writeUInt32LE(1024, record + 24);
+    await writeFile(path, fixture);
+    await expect(extractStreamingZip(path, parent)).rejects.toThrow(/expands beyond/);
+    expect(await readdir(parent)).toEqual([]);
+  });
+
   it("charges filesystem metadata while preserving ordinary empty-file extraction", async () => {
     const root = await mkdtemp(join(tmpdir(), "omni-zip-empty-file-"));
     roots.push(root);
     const archivePath = join(root, "empty.omni");
-    const checkDisk = vi.fn(async () => undefined);
+    const checkDisk = vi.fn(async (_path: string, _bytes: number) => undefined);
     await writeStreamingZip(archivePath, [
       { name: "nested/empty.txt", contents: Buffer.alloc(0) }
     ]);
 
     const extracted = await extractStreamingZip(archivePath, join(root, "extract"), { checkDisk });
-    expect(checkDisk.mock.calls[0]?.[1]).toBe(3 * 4_096);
+    const unit = Math.max(4096, (await statfs(root)).bsize);
+    expect(checkDisk.mock.calls[0]?.[1]).toBe(3 * unit);
     await expect(readFile(extracted.entries.get("nested/empty.txt")!.path)).resolves.toHaveLength(0);
   });
 
