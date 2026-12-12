@@ -40,6 +40,7 @@ import { inspectSealedPortableRuntimeRecovery, prepareSealedPortableRuntimeUpdat
 import { OfficialMcpCatalog } from "./officialMcpCatalog";
 import { findMcpLibrary } from "./mcpLibraryFinder";
 import { registerMcpLibraryIpc } from "./mcpLibraryIpc";
+import { openM8venDirectory } from "./m8venDirectory";
 import { desktopUpdateMode, prepareDesktopUpdateInstall, registerDesktopUpdatesIpc } from "./desktopUpdateIntegration";
 import { PortableWorkspaceService } from "./portableWorkspaceService";
 import { portableUpdateSavedRoots } from "./portableUpdateSavedRoots";
@@ -3312,6 +3313,11 @@ async function bootstrap(): Promise<void> {
   if (!remoteServerRequested) {
     const library = new OfficialMcpCatalog();
     disposeMcpLibraryIpc = registerMcpLibraryIpc({ ipc: ipcMain, requireTrustedSender,
+      browseM8ven: async (query, event) => {
+        const owner = BrowserWindow.fromWebContents(event.sender);
+        if (!owner || owner.isDestroyed() || quitCleanupInProgress) throw new Error("The MCP library is closed.");
+        await openM8venDirectory(owner, query);
+      },
       page: query => library.page(query, mcp.globalLibraryEntries()),
       entry: id => library.get(id),
       suggest: async (query, signal) => {
