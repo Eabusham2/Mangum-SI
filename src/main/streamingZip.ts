@@ -29,6 +29,14 @@ const ZIP_END = 0x06054b50;
 const ZIP64_EXTRA = 0x0001;
 const UTF8_AND_DESCRIPTOR_FLAGS = 0x0808;
 const UNIX_REGULAR_FILE_ATTRIBUTES = (0o100600 * 0x1_0000) >>> 0;
+// Shared read/write limits keep parser state and extracted filesystem objects bounded.
+const MAX_ZIP_ENTRIES = 50_000;
+const MAX_ZIP_CENTRAL_DIRECTORY_BYTES = 32 * 1024 * 1024;
+const MAX_ZIP_ENTRY_NAME_BYTES = 4 * 1024;
+const MAX_ZIP_TOTAL_NAME_BYTES = 8 * 1024 * 1024;
+const MAX_ZIP_PATH_DEPTH = 64;
+const MAX_ZIP_FILESYSTEM_OBJECTS = 100_000;
+const ZIP_FILESYSTEM_OBJECT_BYTES = 4 * 1024;
 
 export interface StreamingZipSource {
   name: string;
@@ -74,6 +82,7 @@ interface CentralEntry {
 interface ParsedCentralEntry {
   name: string;
   directory?: boolean;
+  filesystemObjects: number;
   crc32: number;
   compressedSize: number;
   uncompressedSize: number;
@@ -167,6 +176,34 @@ export function assertSafeArchivePath(path: string): void {
   if (!safeArchivePath(path)) throw new Error(`Unsafe path in .omni bundle: ${path}`);
 }
 
+function boundedArchivePath(path: string, nameBytes: number): string[] {
+  if (nameBytes > MAX_ZIP_ENTRY_NAME_BYTES) {
+    throw new Error("The .omni ZIP entry name exceeds its size limit.");
+  }
+  assertSafeArchivePath(path);
+  const parts = path.split("/");
+  if (parts.length > MAX_ZIP_PATH_DEPTH) {
+    throw new Error("The .omni ZIP entry path exceeds its depth limit.");
+  }
+  return parts;
+}
+
+function admitFilesystemPaths(parts: string[], paths: Set<string>): number {
+  let prefix = "";
+  let admitted = 0;
+  for (const part of parts) {
+    prefix = prefix ? `${prefix}/${part}` : part;
+    if (!paths.has(prefix)) {
+      paths.add(prefix);
+      admitted += 1;
+    }
+    if (paths.size > MAX_ZIP_FILESYSTEM_OBJECTS) {
+      throw new Error("The .omni ZIP entries exceed the filesystem-object limit.");
+    }
+  }
+  return admitted;
+}
+
 function validateWindowsArchivePath(path: string, directory: boolean, seen: Map<string, { path: string; directory: boolean }>): void {
   if (path.length > 1024) throw new Error(`Unsafe Windows ZIP path: ${path}`);
   const parts = path.split("/");
@@ -235,11 +272,11 @@ function sourceSize(source: StreamingZipSource): Promise<number> | number {
   });
 }
 
-async function retireUnopenedArchiveRoot(root: string, error: unknown): Promise<never> {
+async function retireArchiveRoot(root: string, error: unknown): Promise<never> {
   try {
-    await rm(root, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   } catch (cleanupError) {
-    // Keep the actual open failure (including its filesystem code) primary.
+    // Keep the actual archive failure (including its filesystem code) primary.
     // Preserve the cleanup failure for a caller that inspects this error.
     try {
       if (error instanceof Error) Object.defineProperty(error, "archiveCleanupError", { value: cleanupError });
@@ -305,17 +342,24 @@ export async function writeStreamingZip(
   sources: StreamingZipSource[],
   options: StreamingZipOperationOptions = {}
 ): Promise<void> {
+  if (sources.length > MAX_ZIP_ENTRIES) {
+    throw new Error("The .omni ZIP directory exceeds its structural limits.");
+  }
   const seen = new Set<string>();
+  const filesystemPaths = new Set<string>();
   const prepared: Array<StreamingZipSource & { size: number }> = [];
   let payloadBytes = 0n;
+  let totalNameBytes = 0;
   for (const source of sources) {
     options.signal?.throwIfAborted();
-    assertSafeArchivePath(source.name);
+    const nameBytes = Buffer.byteLength(source.name, "utf8");
+    totalNameBytes += nameBytes;
+    if (totalNameBytes > MAX_ZIP_TOTAL_NAME_BYTES) {
+      throw new Error("The .omni ZIP entry names exceed their cumulative size limit.");
+    }
+    admitFilesystemPaths(boundedArchivePath(source.name, nameBytes), filesystemPaths);
     if (seen.has(source.name)) throw new Error(`Duplicate path in .omni bundle: ${source.name}`);
     seen.add(source.name);
-    if (Buffer.byteLength(source.name, "utf8") > UINT16_MAX) {
-      throw new Error(`Archive path ${source.name} exceeds the physical ZIP filename field.`);
-    }
     const size = await sourceSize(source);
     if (!Number.isSafeInteger(size) || size < 0) {
       throw new Error(`Archive source ${source.name} has an invalid size.`);
@@ -339,7 +383,7 @@ export async function writeStreamingZip(
   try {
     handle = await open(temporary, "wx", 0o600);
   } catch (error) {
-    return retireUnopenedArchiveRoot(temporaryRoot, error);
+    return retireArchiveRoot(temporaryRoot, error);
   }
   let offset = 0;
   let filesCompleted = 0;
@@ -559,7 +603,7 @@ function decodeName(value: Buffer, utf8: boolean): string {
 async function parseCentralDirectory(
   archivePath: string,
   windowsApplication?: StreamingZipOperationOptions["windowsApplication"]
-): Promise<{ entries: ParsedCentralEntry[]; centralOffset: number }> {
+): Promise<{ entries: ParsedCentralEntry[]; centralOffset: number; filesystemObjects: number }> {
   const archive = await stat(archivePath);
   if (!archive.isFile()) throw new Error("The selected .omni bundle is not a regular file.");
   const handle = await open(archivePath, "r");
@@ -621,10 +665,15 @@ async function parseCentralDirectory(
       centralSize = zip64.readBigUInt64LE(40);
       centralOffset = zip64.readBigUInt64LE(48);
     }
+    if (
+      count > BigInt(MAX_ZIP_ENTRIES) ||
+      centralSize > BigInt(MAX_ZIP_CENTRAL_DIRECTORY_BYTES)
+    ) {
+      throw new Error("The .omni ZIP directory exceeds its structural limits.");
+    }
     const entryCount = checkedNumber(count, "ZIP entry count");
     const centralStart = checkedNumber(centralOffset, "ZIP central-directory offset");
     const centralBytes = checkedNumber(centralSize, "ZIP central-directory length");
-    if (windowsApplication && (entryCount > 50_000 || centralBytes > 32 * 1024 * 1024)) throw new Error("The Windows ZIP directory exceeds its size limit.");
     if (
       centralStart < 0 ||
       centralBytes < 0 ||
@@ -635,8 +684,10 @@ async function parseCentralDirectory(
 
     const seen = new Set<string>();
     const windowsPaths = new Map<string, { path: string; directory: boolean }>();
+    const filesystemPaths = new Set<string>();
     const entries: ParsedCentralEntry[] = [];
     let cursor = centralStart;
+    let totalNameBytes = 0;
     for (let index = 0; index < entryCount; index += 1) {
       const fixed = await readExactly(handle, cursor, 46);
       if (fixed.readUInt32LE(0) !== ZIP_CENTRAL_HEADER) {
@@ -651,6 +702,13 @@ async function parseCentralDirectory(
       const nameLength = fixed.readUInt16LE(28);
       const extraLength = fixed.readUInt16LE(30);
       const commentLength = fixed.readUInt16LE(32);
+      totalNameBytes += nameLength;
+      if (
+        nameLength > MAX_ZIP_ENTRY_NAME_BYTES ||
+        totalNameBytes > MAX_ZIP_TOTAL_NAME_BYTES
+      ) {
+        throw new Error("The .omni ZIP entry names exceed their cumulative size limit.");
+      }
       const variable = await readExactly(
         handle,
         cursor + 46,
@@ -659,7 +717,8 @@ async function parseCentralDirectory(
       const name = decodeName(variable.subarray(0, nameLength), (flags & 0x0800) !== 0);
       const directory = Boolean(windowsApplication && name.endsWith("/"));
       const path = directory ? name.slice(0, -1) : name;
-      assertSafeArchivePath(path);
+      const pathParts = boundedArchivePath(path, nameLength);
+      const filesystemObjects = admitFilesystemPaths(pathParts, filesystemPaths);
       if (seen.has(path)) throw new Error(windowsApplication ? `Windows ZIP path collision: ${path}` : `Duplicate path in .omni bundle: ${path}`);
       seen.add(path);
       const externalAttributes = fixed.readUInt32LE(38);
@@ -695,6 +754,7 @@ async function parseCentralDirectory(
       entries.push({
         name,
         ...(directory ? { directory: true } : {}),
+        filesystemObjects,
         crc32: fixed.readUInt32LE(16),
         compressedSize: checkedNumber(
           needsCompressed ? zip64.compressed! : BigInt(rawCompressed),
@@ -734,7 +794,7 @@ async function parseCentralDirectory(
         );
       }
     }
-    return { entries, centralOffset: centralStart };
+    return { entries, centralOffset: centralStart, filesystemObjects: filesystemPaths.size };
   } finally {
     await handle.close();
   }
@@ -772,9 +832,9 @@ async function entryDataOffset(
 }
 
 /**
- * Extract a ZIP/ZIP64 archive to a new temporary directory. Paths, duplicate
- * entries, Unix symlinks, encryption, CRC, declared lengths, and disk reserve
- * are validated before callers inspect any extracted state.
+ * Extract a ZIP/ZIP64 archive to a new temporary directory. Structural
+ * complexity, paths, duplicates, Unix symlinks, encryption, CRC, declared
+ * lengths, and disk reserve are validated before callers inspect extracted state.
  */
 export async function extractStreamingZip(
   archivePath: string,
@@ -788,24 +848,32 @@ export async function extractStreamingZip(
     0n
   );
   const totalBytes = checkedNumber(total, "import payload bytes");
+  const filesystemBytes = (parsed.filesystemObjects + 1) * ZIP_FILESYSTEM_OBJECT_BYTES;
+  const admittedBytes = checkedNumber(
+    total + BigInt(filesystemBytes),
+    "import payload and filesystem metadata bytes"
+  );
   if (options.windowsApplication && total > 32n * 1024n * 1024n * 1024n) throw new Error("The expanded Windows ZIP exceeds its size limit.");
   // The real operation hook measures this filesystem with statfs. On first
   // import the private staging parent may not exist yet; create only that
   // directory, never extracted payloads, before either disk admission check.
   await mkdir(temporaryParent, { recursive: true });
   options.signal?.throwIfAborted();
-  await options.checkDisk?.(temporaryParent, totalBytes);
-  if (!options.windowsApplication || !options.checkDisk) await ensureDiskReserve(temporaryParent, total);
+  await options.checkDisk?.(temporaryParent, admittedBytes);
+  if (!options.windowsApplication || !options.checkDisk) {
+    await ensureDiskReserve(temporaryParent, total + BigInt(filesystemBytes));
+  }
   const root = await mkdtemp(join(temporaryParent, ".omni-import-"));
   let archive: Awaited<ReturnType<typeof open>>;
   try {
     archive = await open(archivePath, "r");
   } catch (error) {
-    return retireUnopenedArchiveRoot(root, error);
+    return retireArchiveRoot(root, error);
   }
   const extracted = new Map<string, ExtractedZipEntry>();
   let filesCompleted = 0;
   let bytesCompleted = 0;
+  let filesystemObjectsCompleted = 0;
   let nextCheckpointBytes = 0;
   const checkpoint = async (force = false): Promise<void> => {
     options.signal?.throwIfAborted();
@@ -813,7 +881,9 @@ export async function extractStreamingZip(
     nextCheckpointBytes = bytesCompleted + 8 * 1024 * 1024;
     await options.checkDisk?.(
       temporaryParent,
-      Math.max(0, totalBytes - bytesCompleted)
+      Math.max(0, totalBytes - bytesCompleted) +
+        Math.max(0, parsed.filesystemObjects - filesystemObjectsCompleted) *
+          ZIP_FILESYSTEM_OBJECT_BYTES
     );
     await options.checkpoint?.({
       filesCompleted,
@@ -842,6 +912,7 @@ export async function extractStreamingZip(
       if (entry.directory) {
         if (entry.uncompressedSize !== 0 || entry.crc32 !== 0 || entry.compressedSize > 64) throw new Error(`Unsafe Windows ZIP directory payload: ${entry.name}`);
         await mkdir(destination, { recursive: true });
+        filesystemObjectsCompleted += entry.filesystemObjects;
         filesCompleted += 1;
         continue;
       }
@@ -893,13 +964,13 @@ export async function extractStreamingZip(
         uncompressedBytes: entry.uncompressedSize,
         crc32: entry.crc32
       });
+      filesystemObjectsCompleted += entry.filesystemObjects;
       filesCompleted += 1;
       await checkpoint(true);
     }
     return { root, entries: extracted };
   } catch (error) {
-    await rm(root, { recursive: true, force: true });
-    throw error;
+    return await retireArchiveRoot(root, error);
   } finally {
     await archive.close();
   }

@@ -14,6 +14,28 @@ vi.mock("node:fs/promises", async original => {
   return { ...actual, statfs: vi.fn(actual.statfs) };
 });
 
+function zipEnd(entries: number, centralBytes: number): Buffer {
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(entries, 8);
+  end.writeUInt16LE(entries, 10);
+  end.writeUInt32LE(centralBytes, 12);
+  return end;
+}
+
+function centralDirectoryOnly(names: string[]): Buffer {
+  const records = names.map((name) => {
+    const encoded = Buffer.from(name, "utf8");
+    const record = Buffer.alloc(46 + encoded.byteLength);
+    record.writeUInt32LE(0x02014b50, 0);
+    record.writeUInt16LE(encoded.byteLength, 28);
+    encoded.copy(record, 46);
+    return record;
+  });
+  const central = Buffer.concat(records);
+  return Buffer.concat([central, zipEnd(names.length, central.byteLength)]);
+}
+
 describe("streaming ZIP/ZIP64 container", () => {
   const roots: string[] = [];
 
@@ -82,6 +104,69 @@ describe("streaming ZIP/ZIP64 container", () => {
   // few seconds in isolation, but the full suite runs other filesystem-heavy
   // coverage tests concurrently on shared CI disks.
   }, 90_000);
+
+  it.each([
+    ["entry count", zipEnd(50_001, 0)],
+    ["central directory", zipEnd(0, 32 * 1024 * 1024 + 1)]
+  ] as const)("rejects an excessive %s declaration before staging", async (label, archive) => {
+    const root = await mkdtemp(join(tmpdir(), "omni-zip-structure-limit-"));
+    roots.push(root);
+    const archivePath = join(root, `${label.replace(" ", "-")}.omni`);
+    const checkDisk = vi.fn(async () => undefined);
+    await writeFile(archivePath, archive);
+
+    await expect(extractStreamingZip(archivePath, join(root, "extract"), { checkDisk }))
+      .rejects.toThrow(/structural limits/);
+    expect(checkDisk).not.toHaveBeenCalled();
+    expect(await readdir(root)).toEqual([`${label.replace(" ", "-")}.omni`]);
+  });
+
+  it("rejects cumulative names, deep paths, and excessive filesystem objects before staging", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-zip-path-limits-"));
+    roots.push(root);
+    const cumulativePath = join(root, "cumulative.omni");
+    const deepPath = join(root, "deep.omni");
+    const objectsPath = join(root, "objects.omni");
+    const longNames = Array.from(
+      { length: 2_049 },
+      (_, index) => `${index.toString().padStart(4, "0")}-${"x".repeat(4_090)}`
+    );
+    await writeFile(cumulativePath, centralDirectoryOnly(longNames));
+    await writeFile(deepPath, centralDirectoryOnly([Array.from({ length: 65 }, () => "x").join("/")]));
+    await writeFile(objectsPath, centralDirectoryOnly(Array.from(
+      { length: 1_563 },
+      (_, index) => [index.toString().padStart(4, "0"), ...Array.from(
+        { length: 63 },
+        (__, depth) => depth.toString().padStart(2, "0")
+      )].join("/")
+    )));
+
+    await expect(extractStreamingZip(cumulativePath, join(root, "cumulative-extract")))
+      .rejects.toThrow(/cumulative size limit/);
+    await expect(extractStreamingZip(deepPath, join(root, "deep-extract")))
+      .rejects.toThrow(/depth limit/);
+    await expect(extractStreamingZip(objectsPath, join(root, "objects-extract")))
+      .rejects.toThrow(/filesystem-object limit/);
+    expect((await readdir(root)).sort()).toEqual([
+      "cumulative.omni",
+      "deep.omni",
+      "objects.omni"
+    ]);
+  });
+
+  it("charges filesystem metadata while preserving ordinary empty-file extraction", async () => {
+    const root = await mkdtemp(join(tmpdir(), "omni-zip-empty-file-"));
+    roots.push(root);
+    const archivePath = join(root, "empty.omni");
+    const checkDisk = vi.fn(async () => undefined);
+    await writeStreamingZip(archivePath, [
+      { name: "nested/empty.txt", contents: Buffer.alloc(0) }
+    ]);
+
+    const extracted = await extractStreamingZip(archivePath, join(root, "extract"), { checkDisk });
+    expect(checkDisk.mock.calls[0]?.[1]).toBe(3 * 4_096);
+    await expect(readFile(extracted.entries.get("nested/empty.txt")!.path)).resolves.toHaveLength(0);
+  });
 
   it("streams file payloads and rejects duplicate or symbolic-link-style paths", async () => {
     const root = await mkdtemp(join(tmpdir(), "omni-streaming-file-"));
