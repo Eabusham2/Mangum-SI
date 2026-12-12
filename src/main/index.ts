@@ -40,6 +40,7 @@ import { inspectSealedPortableRuntimeRecovery, prepareSealedPortableRuntimeUpdat
 import { OfficialMcpCatalog } from "./officialMcpCatalog";
 import { findMcpLibrary } from "./mcpLibraryFinder";
 import { registerMcpLibraryIpc } from "./mcpLibraryIpc";
+import { openM8venDirectory } from "./m8venDirectory";
 import { desktopUpdateMode, prepareDesktopUpdateInstall, registerDesktopUpdatesIpc } from "./desktopUpdateIntegration";
 import { PortableWorkspaceService } from "./portableWorkspaceService";
 import { portableUpdateSavedRoots } from "./portableUpdateSavedRoots";
@@ -2986,7 +2987,7 @@ async function bootstrap(): Promise<void> {
     questions,
     taskAttachments,
     {
-      export: async (brainId, destination, mode, signal) => {
+      export: async (brainId, destination, mode, signal, includeRawHistory) => {
         const manager = storageOperationRuntime;
         if (!manager) throw new Error("Studio backup operations are unavailable.");
         const operationId = randomUUID(), session = manager.create(operationId, "export", brainId);
@@ -2994,7 +2995,7 @@ async function bootstrap(): Promise<void> {
         signal.addEventListener("abort", abort, { once: true });
         try {
           signal.throwIfAborted();
-          await repository.exportBundle(brainId, destination, mode, session.hooks, async () => {
+          await repository.exportBundle(brainId, destination, mode, { ...session.hooks, includeRawHistory }, async () => {
             if (mode === "origin") return;
             const paused = (mode === "current" || mode === "private-archive") &&
               (await repository.readConnectedMiniLifecycleSource(brainId, session.hooks.signal))?.suspendedCheckpointId;
@@ -3312,6 +3313,11 @@ async function bootstrap(): Promise<void> {
   if (!remoteServerRequested) {
     const library = new OfficialMcpCatalog();
     disposeMcpLibraryIpc = registerMcpLibraryIpc({ ipc: ipcMain, requireTrustedSender,
+      browseM8ven: async (query, event) => {
+        const owner = BrowserWindow.fromWebContents(event.sender);
+        if (!owner || owner.isDestroyed() || quitCleanupInProgress) throw new Error("The MCP library is closed.");
+        await openM8venDirectory(owner, query);
+      },
       page: query => library.page(query, mcp.globalLibraryEntries()),
       entry: id => library.get(id),
       suggest: async (query, signal) => {

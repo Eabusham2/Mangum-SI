@@ -3405,7 +3405,7 @@ export interface OmniApi {
       snapshotId: string,
       operationId?: string
     ): Promise<BrainDocument>;
-    export(id: string, mode?: BrainExportMode, operationId?: string): Promise<string | null>;
+    export(id: string, mode?: BrainExportMode, operationId?: string, includeRawHistory?: boolean): Promise<string | null>;
     importFile(operationId?: string): Promise<BrainDocument | null>;
     onImported(listener: (brain: BrainDocument) => void): () => void;
     onImportFailed(listener: (failure: BrainImportFailure) => void): () => void;
@@ -3493,6 +3493,8 @@ export interface OmniApi {
   };
   mcp: {
     searchLibrary?: import("./mcpLibrary").McpLibraryApi["searchLibrary"];
+    browseM8ven?: import("./mcpLibrary").McpLibraryApi["browseM8ven"];
+    checkM8ven?: import("./mcpLibrary").McpLibraryApi["checkM8ven"];
     suggestLibrary?: import("./mcpLibrary").McpLibraryApi["suggestLibrary"];
     stageLibrary?: import("./mcpLibrary").McpLibraryApi["stageLibrary"];
     tasks?: import("./mcpTasks").McpTasksApi;

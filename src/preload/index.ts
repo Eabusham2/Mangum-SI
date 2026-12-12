@@ -441,8 +441,8 @@ const api: OmniApi = {
     listSnapshots: (id) => invoke(IPC.brain.listSnapshots, id),
     restoreSnapshot: (id, snapshotId, operationId) =>
       invoke(IPC.brain.restoreSnapshot, id, snapshotId, operationId),
-    export: (id, mode, operationId) =>
-      invoke(IPC.brain.export, id, mode, operationId),
+    export: (id, mode, operationId, includeRawHistory = true) =>
+      invoke(IPC.brain.export, id, mode, operationId, includeRawHistory),
     importFile: (operationId) => invoke(IPC.brain.importFile, operationId),
     onImported: (listener) => {
       const wrapped = (_event: Electron.IpcRendererEvent, brain: Parameters<typeof listener>[0]): void =>
@@ -622,6 +622,8 @@ const api: OmniApi = {
   mcp: {
     ...(!hostedRenderer ? {
       searchLibrary: (request: import("../shared/mcpLibrary").McpLibraryQuery) => invoke<import("../shared/mcpLibrary").McpLibraryPage>(IPC.mcpLibrary.search, request),
+      browseM8ven: (request: { query: string }) => invoke<void>(IPC.mcpLibrary.browseM8ven, request),
+      checkM8ven: (request: { id: string; identifier: string }) => invoke<import("../shared/mcpLibrary").M8venReport>(IPC.mcpLibrary.checkM8ven, request),
       suggestLibrary: (request: { query: string }) => invoke<import("../shared/mcpLibrary").McpLibrarySuggestions>(IPC.mcpLibrary.suggest, request),
       stageLibrary: (request: { id: string }) => invoke<import("../shared/mcpLibrary").McpLibraryStageResult>(IPC.mcpLibrary.stage, request)
     } : {}),
