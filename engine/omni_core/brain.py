@@ -4137,6 +4137,15 @@ class AdaptiveBrain:
 
     def learn_supplementary_capabilities(self, pack, *, steps=2, cancel_check=None):
         """Commit declared native teaching separately from the immutable origin."""
+        from .initial_curriculum_replay import REPLAY_FORMAT, teach_initial_curriculum_replay
+        if isinstance(pack, Mapping) and pack.get("format") == REPLAY_FORMAT:
+            from .basic_learning import basic_domain_for_brain, basic_operation_session
+            with ExitStack() as scope:
+                if basic_domain_for_brain(self) is not None:
+                    scope.enter_context(basic_operation_session(self))
+                    scope.enter_context(basic_operation_scope(self))
+                return teach_initial_curriculum_replay(self, pack, cancel_check=cancel_check,
+                    commit=lambda _receipt: self.save())
         from .supplementary_capabilities import teach_supplementary_capabilities
         return teach_supplementary_capabilities(self, pack, steps=steps,
             cancel_check=cancel_check, commit=lambda _receipt: self.save())
@@ -5475,17 +5484,17 @@ class AdaptiveBrain:
                 "Training the random native core on local tool/action examples",
                 self._build_progress_metrics(),
             )
-        mini_progress = {}
-        if mini_native and progress is not None:
+        curriculum_progress = {}
+        if progress is not None:
             tool_records = len(GROUND_UP_TOOL_TRAJECTORIES) + len(GROUND_UP_TOOL_NEGATIVE_EXAMPLES)
 
-            def report_mini_tool_record(visited: int) -> None:
+            def report_tool_record(visited: int) -> None:
                 self._starter_records_visited = visited
                 progress("capability-curriculum", 0.18 + 0.26 * visited / tool_records,
                          "Recording local tool and action examples",
                          self._build_progress_metrics(include_checkpoint_metrics=False))
 
-            mini_progress["on_record"] = report_mini_tool_record
+            curriculum_progress["on_record"] = report_tool_record
         tool_curriculum = self._train_starter_tool_curriculum(
             source="built-in-tool-curriculum",
             source_label=str(curriculum["id"]),
@@ -5493,7 +5502,7 @@ class AdaptiveBrain:
             trajectories=GROUND_UP_TOOL_TRAJECTORIES,
             negative_examples=GROUND_UP_TOOL_NEGATIVE_EXAMPLES,
             files_tool_id="system.files",
-            **mini_progress,
+            **curriculum_progress,
         )
         self._starter_records_visited = int(tool_curriculum["recordsVisited"])
         action_training = self._train_starter_action_policy()
@@ -14153,10 +14162,14 @@ class AdaptiveBrain:
             # First spill eligible scratch, then sample the same projected
             # growth again. A successful spill must not leave this operation
             # falsely marked blocked from the pre-spill reading.
-            try:
-                self._maintain_neural_state_resources()
-            except NeuralStateResourcePause:
-                pass
+            # Ultra's growth callback holds its source admission fence.
+            # Maintenance traverses that same source's paged attention and
+            # must wait for an outer safe boundary, not reenter its cache.
+            if not getattr(getattr(self, "memory", None), "_admitting", False):
+                try:
+                    self._maintain_neural_state_resources()
+                except NeuralStateResourcePause:
+                    pass
             policy = self.resource_policy.status(
                 estimated_write_bytes=estimated_bytes * 2,
                 estimated_ram_bytes=estimated_bytes,

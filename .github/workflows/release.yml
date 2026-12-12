@@ -49,7 +49,7 @@ jobs:
         env:
           REQUESTED_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$REQUESTED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-r[1-9][0-9]*)?$ ]]
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           VERIFIED_COMMIT="$(git rev-parse --verify "HEAD^{commit}")"
           test "$(git rev-parse --verify "$REQUESTED_TAG^{commit}")" = "$VERIFIED_COMMIT"
@@ -784,7 +784,9 @@ jobs:
             notes=(--generate-notes)
           fi
           RELEASE_PRODUCT="$(node -p "require('./package.json').build.productName")"
+          visibility=()
+          if [[ "$RELEASE_TAG" == *-r* ]]; then visibility=(--prerelease --latest=false); fi
           gh release create "$RELEASE_TAG" "${assets[@]}" \
             --verify-tag \
             --title "$RELEASE_PRODUCT $RELEASE_TAG" \
-            "${notes[@]}"
+            "${visibility[@]}" "${notes[@]}"

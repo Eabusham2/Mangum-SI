@@ -14,3 +14,13 @@ export function stableReleaseVersion(version) {
   }
   return { major, minor, patch, tag: `v${version}`, androidVersionCode };
 }
+
+/** Manual rebuilds are explicit, marketing-version-bound, immutable publications. */
+export function packageReleaseTag(pkg) {
+  const { tag } = stableReleaseVersion(pkg.version);
+  const build = pkg.releaseBuild;
+  if (!build) return tag;
+  if (build.version !== pkg.version || !Number.isSafeInteger(build.revision) || build.revision < 2)
+    throw new Error("Invalid or stale releaseBuild declaration.");
+  return tag + "-r" + build.revision;
+}
