@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import type { McpAppLaunch, McpAppsApi, McpAppHostDisplayMode } from "../../shared/mcpApps";
+import { MCP_APP_MAX_ID_BYTES, MCP_APP_MAX_IN_FLIGHT_REQUESTS, MCP_APP_MAX_METHOD_BYTES, MCP_APP_REQUEST_BURST, MCP_APP_REQUESTS_PER_SECOND, mcpAppBoundedJson,
+  type McpAppLaunch, type McpAppsApi, type McpAppHostDisplayMode } from "../../shared/mcpApps";
 import type { McpAppArtifactSummary } from "../../shared/mcpAppArtifacts";
 import type { McpAppObservationReceipt } from "../../shared/mcpAppTaskData";
 import { subscribeAppObservations } from "./mcpAppObservationChannel";
@@ -65,7 +66,8 @@ function McpAppViewInstance({ brainId, viewId, api = appApi() }: { brainId: stri
   }, [api, brainId, viewId]);
   useLayoutEffect(() => {
     if (!launch || !api) return;
-    let active = true, phase: "proxy" | "initializing" | "initialized" | "ready" | "closed" = "proxy", sequence = 0;
+    let active = true, phase: "proxy" | "initializing" | "initialized" | "ready" | "closed" = "proxy", sequence = 0, inFlight = 0;
+    let requestTokens = MCP_APP_REQUEST_BURST, requestTokenTime = performance.now();
     let currentMode: McpAppHostDisplayMode = "inline", declaredModes: unknown[] = [], displayChanging = false;
     const forward = (message: Record<string, unknown>): void => {
       if (active) frame.current?.contentWindow?.postMessage({ omniMcpApp: launch.viewToken, message }, launch.proxyOrigin);
@@ -114,7 +116,7 @@ function McpAppViewInstance({ brainId, viewId, api = appApi() }: { brainId: stri
     });
     const receive = (event: MessageEvent): void => {
       if (!active || event.source !== frame.current?.contentWindow || event.origin !== launch.proxyOrigin) return;
-      const envelope = record(event.data), message = record(envelope.message);
+      const envelope = record(event.data), rawMessage = envelope.message, message = record(rawMessage);
       if (envelope.omniMcpApp !== launch.viewToken || message.jsonrpc !== "2.0") return;
       const method = typeof message.method === "string" ? message.method : undefined;
       if (!method) return;
@@ -125,10 +127,25 @@ function McpAppViewInstance({ brainId, viewId, api = appApi() }: { brainId: stri
       }
       if (method.startsWith("ui/notifications/sandbox-")) return;
       const hasId = typeof message.id === "string" || typeof message.id === "number";
+      const reject = (code: number, text: string): void => {
+        const id = typeof message.id === "string" ? message.id.length <= MCP_APP_MAX_ID_BYTES &&
+          new TextEncoder().encode(message.id).byteLength <= MCP_APP_MAX_ID_BYTES ? message.id : null
+          : typeof message.id === "number" ? Number.isSafeInteger(message.id) ? message.id : null : undefined;
+        if (id !== undefined) forward({ jsonrpc: "2.0", id, error: { code, message: text } });
+      };
+      const now = performance.now(); requestTokens = Math.min(MCP_APP_REQUEST_BURST,
+        requestTokens + (now - requestTokenTime) * MCP_APP_REQUESTS_PER_SECOND / 1000); requestTokenTime = now;
+      if (requestTokens < 1) { reject(-32000, "App request rate limit exceeded."); return; } requestTokens -= 1;
+      if (method.length > MCP_APP_MAX_METHOD_BYTES || new TextEncoder().encode(method).byteLength > MCP_APP_MAX_METHOD_BYTES ||
+        typeof message.id === "string" && (message.id.length > MCP_APP_MAX_ID_BYTES ||
+          new TextEncoder().encode(message.id).byteLength > MCP_APP_MAX_ID_BYTES)) { reject(-32600, "Invalid app request."); return; }
+      if (!mcpAppBoundedJson(rawMessage)) { reject(-32600, "App request exceeds the message limit."); return; }
+      if (inFlight >= MCP_APP_MAX_IN_FLIGHT_REQUESTS) { reject(-32000, "Too many App requests are in progress."); return; }
       if (phase !== "ready" && method !== "ui/initialize" && method !== "ui/notifications/initialized") {
         if (hasId) forward({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "Finish initialization before requesting host actions." } }); return;
       }
       const id = hasId ? message.id as string | number : `host-notification-${++sequence}`;
+      inFlight += 1;
       void api.request({ brainId, viewId, viewToken: launch.viewToken, id, method, params: record(message.params), ...(!hasId ? { notification: true as const } : {}) }).then(result => {
         if (!active) return;
         if (method === "ui/initialize" && !result.error) {
@@ -153,7 +170,8 @@ function McpAppViewInstance({ brainId, viewId, api = appApi() }: { brainId: stri
           const receipt = record(record(record(result.result)._meta)["omni/appObservation"]);
           if (receipt.artifactId === viewId && receipt.neuralAdmission === "not-yet-admitted" && ["pending-native-admission", "processing-native-admission", "superseded", "dormant"].includes(String(receipt.state))) setObservation(current => newerObservation(current, receipt as unknown as McpAppObservationReceipt));
         }
-      }).catch(failure => { if (active) setError(failure instanceof Error ? failure.message : String(failure)); });
+      }).catch(failure => { if (active) setError(failure instanceof Error ? failure.message : String(failure)); })
+        .finally(() => { inFlight = Math.max(0, inFlight - 1); });
     };
     window.addEventListener("message", receive);
     return () => {

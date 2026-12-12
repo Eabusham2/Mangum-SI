@@ -1,6 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { McpAppCsp, McpAppDescriptor, McpAppHostResult, McpAppLaunch, McpAppRequest, McpAppObservationEvent, McpAppDisplayEvent, McpAppDisplayAcknowledgement } from "../shared/mcpApps";
-import { MCP_APP_MIME, MCP_APP_PROTOCOL, MCP_APP_SCHEME } from "../shared/mcpApps";
+import { MCP_APP_MAX_ID_BYTES, MCP_APP_MAX_IN_FLIGHT_REQUESTS, MCP_APP_MAX_METHOD_BYTES, MCP_APP_MAX_RESERVED_REQUEST_BYTES,
+  MCP_APP_MAX_RETAINED_REQUESTS, MCP_APP_MIME, MCP_APP_PROTOCOL, MCP_APP_REQUEST_BURST, MCP_APP_REQUESTS_PER_SECOND,
+  MCP_APP_SCHEME, mcpAppBoundedJson } from "../shared/mcpApps";
 import type { McpRequestOrigin } from "../shared/mcpInteractions";
 import type { McpToolSummary, ToolExecutionResult, ToolInvocation } from "../shared/types";
 import { mcpAppCsp, mcpAppResource, mcpToolUi } from "./mcpAppMetadata";
@@ -14,6 +16,13 @@ import type { McpAppServerNotification, McpAppServerNotificationMethod } from ".
 import type { McpNegotiatedCapabilities } from "../shared/mcpCapabilities";
 import { McpAppDisplayModeHost, type McpAppDisplayLease } from "./mcpAppDisplayModes";
 
+interface AppRequestRecord {
+  hash: string;
+  promise: Promise<McpAppHostResult>;
+  controller: AbortController;
+  reservation: number;
+  accounted: boolean;
+}
 interface AppView {
   handleId: string;
   descriptor: McpAppDescriptor;
@@ -27,7 +36,11 @@ interface AppView {
   csp?: McpAppCsp;
   phase: "available" | "loading" | "initialized" | "ready" | "closed";
   opening?: Promise<McpAppLaunch>;
-  requests: Map<string, { hash: string; promise: Promise<McpAppHostResult>; controller: AbortController }>;
+  requests: Map<string, AppRequestRecord>;
+  inFlightRequests: number;
+  reservedRequestBytes: number;
+  requestTokens: number;
+  requestTokenUpdatedAt: number;
   captureSha256?: string;
   serverNotifications?: { tools: boolean; resources: boolean };
   display?: McpAppDisplayLease;
@@ -67,6 +80,8 @@ export interface McpAppServiceOptions {
 }
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const sha = (value: string): string => createHash("sha256").update(value).digest("hex");
+const appRequestState = () => ({ requests: new Map<string, AppRequestRecord>(), inFlightRequests: 0, reservedRequestBytes: 0,
+  requestTokens: MCP_APP_REQUEST_BURST, requestTokenUpdatedAt: Date.now() });
 
 /** An untrusted view may propose actions; it never owns a dispatch bridge. */
 export class McpAppService implements McpAppHost {
@@ -79,6 +94,17 @@ export class McpAppService implements McpAppHost {
   private serverNotificationSequence = 0;
   private readonly displayModes = new McpAppDisplayModeHost();
   constructor(private readonly options: McpAppServiceOptions) {}
+  private releaseRequest(view: AppView, request: AppRequestRecord): void {
+    if (!request.accounted) return;
+    request.accounted = false;
+    view.inFlightRequests = Math.max(0, view.inFlightRequests - 1);
+    view.reservedRequestBytes = Math.max(0, view.reservedRequestBytes - request.reservation);
+  }
+  private clearRequests(view: AppView): void {
+    for (const request of view.requests.values()) this.releaseRequest(view, request);
+    view.requests.clear(); view.inFlightRequests = 0; view.reservedRequestBytes = 0;
+    view.requestTokens = MCP_APP_REQUEST_BURST; view.requestTokenUpdatedAt = Date.now();
+  }
   subscribeObservations(listener: (event: McpAppObservationEvent) => void): () => void { this.observationListeners.add(listener); return () => { this.observationListeners.delete(listener); }; }
   publishObservation(event: McpAppObservationEvent): void { for (const listener of this.observationListeners) { try { listener(structuredClone(event)); } catch { /* read-only observers grant no authority */ } } }
   subscribeServerNotifications(listener: (event: McpAppServerNotification) => void): () => void {
@@ -111,7 +137,7 @@ export class McpAppService implements McpAppHost {
     const saved = await this.options.artifacts?.(call.origin.brainId).capture(descriptor.id, call);
     this.options.requireAccess(call.origin);
     this.views.set(`${descriptor.brainId}:${descriptor.id}`, { handleId: randomUUID(), descriptor, origin: structuredClone(call.origin), input: structuredClone(call.arguments), result: structuredClone(call.result), tool: structuredClone(call.tool),
-      controller: new AbortController(), phase: "available", requests: new Map(), ...(saved ? { captureSha256: saved.sha256 } : {}) });
+      controller: new AbortController(), phase: "available", ...appRequestState(), ...(saved ? { captureSha256: saved.sha256 } : {}) });
     return structuredClone(descriptor);
   }
   private view(brainId: string, viewId: string, token?: string): AppView {
@@ -164,11 +190,11 @@ export class McpAppService implements McpAppHost {
       view = { handleId: randomUUID(), descriptor: { id: viewId, brainId, serverId: origin.serverId, serverLabel: origin.serverLabel, resourceUri: saved.capture.resourceUri,
           toolId: saved.capture.tool.id, remoteToolName: saved.capture.tool.remoteName, observedAt: saved.capture.observedAt, untrusted: true },
         origin, input: saved.input, result: saved.result, tool: saved.capture.tool, captureSha256: saved.sha256,
-        controller: new AbortController(), phase: "available", requests: new Map() };
+        controller: new AbortController(), phase: "available", ...appRequestState() };
     }
     if (!view || view.descriptor.brainId !== brainId) throw new Error("This connected-app view is not available for that instance.");
     this.options.requireAccess(view.origin);
-    if (view.phase === "closed") { view.controller = new AbortController(); view.requests.clear(); view.handleId = randomUUID(); view.phase = "available"; }
+    if (view.phase === "closed") { view.controller = new AbortController(); this.clearRequests(view); view.handleId = randomUUID(); view.phase = "available"; }
     if (view.phase !== "available") throw new Error("This view has already been opened. Close it explicitly instead of replaying its effects.");
     // A reconnect can advance the session epoch. This is not a live handle
     // until a permitted resource read and fresh policy checks finish.
@@ -232,14 +258,29 @@ export class McpAppService implements McpAppHost {
       view = this.view(input.brainId, input.viewId, input.viewToken);
     }
     catch (error) { return { error: { code: -32000, message: error instanceof Error ? error.message : String(error) } }; }
-    if (typeof input.id !== "string" && typeof input.id !== "number" || typeof input.id === "number" && !Number.isSafeInteger(input.id) || typeof input.method !== "string" || input.method.includes("\0")) return { error: { code: -32600, message: "Invalid app request." } };
+    if (typeof input.id !== "string" && typeof input.id !== "number" || typeof input.id === "number" && !Number.isSafeInteger(input.id) ||
+      typeof input.id === "string" && Buffer.byteLength(input.id) > MCP_APP_MAX_ID_BYTES || typeof input.method !== "string" ||
+      input.method.includes("\0") || Buffer.byteLength(input.method) > MCP_APP_MAX_METHOD_BYTES) return { error: { code: -32600, message: "Invalid app request." } };
     if (input.notification !== undefined && (input.notification !== true || !/^(?:ui\/)?notifications\//.test(input.method))) return { error: { code: -32600, message: "Invalid app notification discriminator." } };
-    const key = `${input.notification ? "notification" : "rpc"}:${typeof input.id}:${input.id}`, hash = sha(JSON.stringify({ method: input.method, params: input.params })), prior = view.requests.get(key);
+    const now = Date.now(); view.requestTokens = Math.min(MCP_APP_REQUEST_BURST,
+      view.requestTokens + Math.max(0, now - view.requestTokenUpdatedAt) * MCP_APP_REQUESTS_PER_SECOND / 1000); view.requestTokenUpdatedAt = now;
+    if (view.requestTokens < 1) return { error: { code: -32000, message: "App request rate limit exceeded." } }; view.requestTokens -= 1;
+    const bounded = mcpAppBoundedJson(input);
+    if (!bounded) return { error: { code: -32600, message: "App request exceeds the message limit." } };
+    const key = `${input.notification ? "notification" : "rpc"}:${typeof input.id}:${input.id}`, hash = sha(bounded.json), prior = view.requests.get(key);
     if (prior) return prior.hash === hash ? prior.promise : { error: { code: -32600, message: "An app request ID was reused with different content." } };
+    if (view.requests.size >= MCP_APP_MAX_RETAINED_REQUESTS) return { error: { code: -32000, message: "Close and reopen this App before starting more host requests." } };
+    if (view.inFlightRequests >= MCP_APP_MAX_IN_FLIGHT_REQUESTS) return { error: { code: -32000, message: "Too many App requests are in progress." } };
+    const reservation = bounded.bytes * 3;
+    if (reservation > MCP_APP_MAX_RESERVED_REQUEST_BYTES - view.reservedRequestBytes) return { error: { code: -32000, message: "App request memory limit exceeded." } };
     const controller = new AbortController(), signal = AbortSignal.any([view.controller.signal, controller.signal]);
-    const promise = this.options.admit(Buffer.byteLength(JSON.stringify(input)) * 3).then(() =>
+    view.inFlightRequests += 1; view.reservedRequestBytes += reservation;
+    const promise = Promise.resolve().then(() => this.options.admit(reservation)).then(() =>
       this.dispatch(view, input.method, object(input.params), signal, input.notification === true)).then(result => ({ result }), error => ({ error: { code: error instanceof McpHostRequestError ? error.code : -32603, message: (error instanceof Error ? error.message : String(error)).slice(0, 1000) } }));
-    view.requests.set(key, { hash, promise, controller }); return promise;
+    const request: AppRequestRecord = { hash, promise, controller, reservation, accounted: true };
+    view.requests.set(key, request);
+    void promise.finally(() => { this.releaseRequest(view, request); if (input.notification && view.requests.get(key) === request) view.requests.delete(key); });
+    return promise;
   }
   private async dispatch(view: AppView, method: string, params: Record<string, unknown>, signal: AbortSignal, notification: boolean): Promise<unknown> {
     signal.throwIfAborted(); this.options.requireAccess(view.origin);
@@ -309,15 +350,15 @@ export class McpAppService implements McpAppHost {
     view.phase = "closed"; view.controller.abort(new Error("The app view closed; effects were not replayed."));
     if (view.display) this.displayModes.retire(view.display, "The app view closed.");
     this.handles.delete(view.handleId);
-    view.html = undefined; view.csp = undefined; view.requests.clear();
+    view.html = undefined; view.csp = undefined; this.clearRequests(view);
   }
   invalidate(brainId: string, serverId: string, reason?: "session-initialized"): void {
     const targets = reason === "session-initialized" ? [...this.views.values()] : [...this.views.values(), ...this.preparing.values()];
     for (const view of targets) if (view.descriptor.brainId === brainId && view.descriptor.serverId === serverId) {
-      view.phase = "closed"; view.controller.abort(new Error("This MCP connection ended. Explicit reopening is required.")); view.html = undefined; view.csp = undefined; view.requests.clear();
+      view.phase = "closed"; view.controller.abort(new Error("This MCP connection ended. Explicit reopening is required.")); view.html = undefined; view.csp = undefined; this.clearRequests(view);
       if (view.display) this.displayModes.retire(view.display, "This MCP connection ended. Explicit reopening is required.");
       this.handles.delete(view.handleId);
     }
   }
-  dispose(): void { for (const view of [...this.views.values(), ...this.preparing.values()]) view.controller.abort(); this.displayModes.dispose(); this.views.clear(); this.handles.clear(); this.preparing.clear(); this.opening.clear(); this.observationListeners.clear(); this.serverNotificationListeners.clear(); }
+  dispose(): void { for (const view of [...this.views.values(), ...this.preparing.values()]) { view.controller.abort(); this.clearRequests(view); } this.displayModes.dispose(); this.views.clear(); this.handles.clear(); this.preparing.clear(); this.opening.clear(); this.observationListeners.clear(); this.serverNotificationListeners.clear(); }
 }

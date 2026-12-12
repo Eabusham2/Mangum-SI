@@ -11,7 +11,8 @@ import { allowMcpAppFrameNavigation, mcpAppFrameOwner, mcpAppProxyDocument, mcpA
 import { requireStudioIpcSender } from "../src/main/studioIpcTrust";
 import { SecureSecretStore } from "../src/main/secureSecretStore";
 import { ToolExecutor } from "../src/main/toolExecutor";
-import { MCP_APP_EXTENSION, MCP_APP_MIME, MCP_APP_PROTOCOL } from "../src/shared/mcpApps";
+import { MCP_APP_EXTENSION, MCP_APP_MAX_IN_FLIGHT_REQUESTS, MCP_APP_MAX_REQUEST_BYTES, MCP_APP_MAX_REQUEST_DEPTH,
+  MCP_APP_MAX_RETAINED_REQUESTS, MCP_APP_MIME, MCP_APP_PROTOCOL } from "../src/shared/mcpApps";
 import type { McpAppLaunch } from "../src/shared/mcpApps";
 import type { ToolPermissionRecord } from "../src/shared/types";
 
@@ -129,6 +130,53 @@ describe("mediated untrusted MCP Apps", () => {
     expect(await f.apps.request({ ...allowed, id: "model-only", params: { name: "model_only" } })).toMatchObject({ error: { message: expect.stringContaining("not exposed") } });
   });
 
+  it("bounds App message structure, cumulative concurrency, and retained replay state", async () => {
+    const f = await fixture(), launch = await f.open(); await f.ready(launch);
+    const base = { brainId: "first", viewId: launch.view.id, viewToken: launch.viewToken };
+    expect(await f.apps.request({ ...base, id: "oversized", method: "ping", params: { text: "x".repeat(MCP_APP_MAX_REQUEST_BYTES) } }))
+      .toMatchObject({ error: { code: -32600, message: expect.stringContaining("message limit") } });
+    expect(await f.apps.request({ ...base, id: "escaped-overflow", method: "ping",
+      params: { text: "\0".repeat(Math.ceil(MCP_APP_MAX_REQUEST_BYTES / 6)) } }))
+      .toMatchObject({ error: { code: -32600, message: expect.stringContaining("message limit") } });
+    let nested: Record<string, unknown> = {};
+    for (let depth = 0; depth <= MCP_APP_MAX_REQUEST_DEPTH; depth++) nested = { nested };
+    expect(await f.apps.request({ ...base, id: "too-deep", method: "ping", params: nested }))
+      .toMatchObject({ error: { code: -32600, message: expect.stringContaining("message limit") } });
+
+    let decide!: (approved: boolean) => void;
+    const decision = new Promise<boolean>(resolve => { decide = resolve; });
+    f.approveLink.mockImplementation(() => decision);
+    const pending = Array.from({ length: MCP_APP_MAX_IN_FLIGHT_REQUESTS }, (_, index) => f.apps.request({ ...base,
+      id: `pending-link-${index}`, method: "ui/open-link", params: { url: `https://example.org/${index}` } }));
+    await vi.waitFor(() => expect(f.approveLink).toHaveBeenCalledTimes(MCP_APP_MAX_IN_FLIGHT_REQUESTS));
+    expect(await f.apps.request({ ...base, id: "concurrent-overflow", method: "ping" }))
+      .toMatchObject({ error: { code: -32000, message: expect.stringContaining("in progress") } });
+    decide(false); await Promise.all(pending);
+    expect(await f.apps.request({ ...base, id: "ordinary-after-release", method: "ping" })).toEqual({ result: {} });
+  });
+
+  it("releases terminal notifications and enforces a fixed replay window", async () => {
+    const f = await fixture(), launch = await f.open(); await f.ready(launch);
+    const base = { brainId: "first", viewId: launch.view.id, viewToken: launch.viewToken };
+    vi.useFakeTimers();
+    try {
+      for (let index = 0; index <= MCP_APP_MAX_RETAINED_REQUESTS; index++) {
+        vi.advanceTimersByTime(40);
+        expect(await f.apps.request({ ...base, id: `notification-${index}`, notification: true,
+          method: "ui/notifications/size-changed", params: { height: 300 } })).toEqual({ result: {} });
+      }
+      let last = { ...base, id: "", method: "ping" };
+      for (let index = 0; index < MCP_APP_MAX_RETAINED_REQUESTS - 2; index++) {
+        vi.advanceTimersByTime(40); last = { ...base, id: `retained-${index}`, method: "ping" };
+        expect(await f.apps.request(last)).toEqual({ result: {} });
+      }
+      vi.advanceTimersByTime(40);
+      expect(await f.apps.request({ ...base, id: "retained-overflow", method: "ping" }))
+        .toMatchObject({ error: { code: -32000, message: expect.stringContaining("Close and reopen") } });
+      vi.advanceTimersByTime(40); expect(await f.apps.request(last)).toEqual({ result: {} });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("requires explicit exact-origin network/link consent and never widens the grant", async () => {
     const f = await fixture({ connectDomains: ["https://api.example"], resourceDomains: ["https://cdn.example"], frameDomains: ["https://frame.example"] });
     const launch = await f.open(); expect(f.approveNetwork).toHaveBeenCalledOnce();
@@ -181,6 +229,8 @@ describe("mediated untrusted MCP Apps", () => {
     const document = mcpAppProxyDocument("fixture", "private-view-token");
     expect(document.html).toContain('event.source!==app.contentWindow'); expect(document.html).toContain('event.origin!=="null"');
     expect(document.html).toContain('app.sandbox="allow-scripts"'); expect(document.csp).toContain("script-src 'sha256-");
+    expect(document.html).toContain(`maxBytes=${MCP_APP_MAX_REQUEST_BYTES}`); expect(document.html).toContain(`maxDepth=${MCP_APP_MAX_REQUEST_DEPTH}`);
+    expect(document.html).toContain(`maxPending=${MCP_APP_MAX_IN_FLIGHT_REQUESTS}`); expect(document.html).toContain("new TextEncoder");
     const main = {}; const input = { senderId: 4, trustedSenderId: 4, senderFrame: main, mainFrame: main, frameUrl: "file:///studio/index.html#chat", rendererUrl: "file:///studio/index.html" };
     expect(() => requireStudioIpcSender(input)).not.toThrow();
     expect(() => requireStudioIpcSender({ ...input, senderFrame: {} })).toThrow("trusted main frame");
