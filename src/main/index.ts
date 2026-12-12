@@ -1005,6 +1005,22 @@ async function bootstrap(): Promise<void> {
   const acceleratorSdk = new AcceleratorSdkProvisioner({
     engineRoot: acceleratorSdkRoot, cacheRoot: acceleratorSdkCacheRoot, resourcesPath: process.resourcesPath,
     pythonCommands: [process.env.OMNI_PYTHON, process.env.OMNI_AGI_PYTHON, "python3", "python"].filter((command): command is string => Boolean(command)),
+    reviewNetworkInstall: async (review, signal) => {
+      if (signal?.aborted) return false;
+      const owner = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+      const options = {
+        type: "warning" as const,
+        title: `${PRODUCT_NAME} accelerator SDK download`,
+        message: `Review executable ${review.backend.toUpperCase()} SDK packages before downloading.`,
+        detail: `Recipe: ${review.recipeId}\nPackages: ${review.packages.join(", ")}, Omni engine dependencies, and their transitive dependencies.\nIndexes: ${review.packageIndexes.join(", ")}\nVendor setup: ${review.vendorAccessUrl}\nVendor terms: ${review.vendorLicenseUrl}\n\nThese version-pinned wheels are not independently hash-locked. A compromised publisher or package index could run code as your user when the packages are imported. Continue only if you trust these sources.`,
+        buttons: ["Keep existing runtime", "Download and import packages"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true
+      };
+      const decision = owner ? await dialog.showMessageBox(owner, options) : await dialog.showMessageBox(options);
+      return decision.response === 1 && !signal?.aborted;
+    },
     onProgress: progress => engine?.emit("accelerator-sdk-progress", progress)
   });
   engine = new EngineSupervisorPool({
@@ -1025,7 +1041,7 @@ async function bootstrap(): Promise<void> {
       onProgress
     }).prepare(signal)
   });
-  // Installing public SDK dependencies does not activate a compute backend,
+  // Owner-reviewed installation of public SDK dependencies does not activate a compute backend,
   // create/load a brain, or replace any live CUDA/Metal worker. A per-brain
   // explicit compute choice is applied only through its unloaded launch API;
   // an unambiguous accelerator-only host may choose it on its first launch.

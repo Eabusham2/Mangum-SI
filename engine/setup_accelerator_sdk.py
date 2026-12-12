@@ -1,4 +1,4 @@
-"""Install public accelerator dependencies into an app-owned, isolated runtime.
+"""Install reviewed public accelerator dependencies into an app-owned, isolated runtime.
 
 This provisions SDK dependencies, not a model or a native-math qualification.
 Vendor drivers/CANN are never downloaded, installed or relicensed here.
@@ -102,9 +102,12 @@ def strip_separately_licensed_media_executable(runtime_root: Path) -> None:
 
 
 def prepare(backend: str, cache_root: Path, engine_root: Path,
-            portable_base: Path | None = None) -> dict:
+            portable_base: Path | None = None,
+            network_install_reviewed: bool = False) -> dict:
     recipe, digest = load_recipe(backend)
     target = check_target(recipe)
+    if not network_install_reviewed:
+        raise RuntimeError("Executable SDK package downloads require an explicit owner review")
     if portable_base is not None and not recipe["publicEnvironmentRedistributable"]:
         raise RuntimeError("This complete SDK environment includes vendor-licensed components; "
                            "Omni cannot bundle it without a separate redistribution review. "
@@ -148,11 +151,15 @@ def prepare(backend: str, cache_root: Path, engine_root: Path,
         if checked.returncode:
             raise RuntimeError("Installed SDK dependencies cannot be imported: " + checked.stderr[-4000:])
         result = json.loads(checked.stdout)
-        receipt = {"schemaVersion": 1, "backend": backend, "recipeDigest": digest,
+        receipt = {"schemaVersion": 2, "backend": backend, "recipeDigest": digest,
                    "target": target, "role": recipe["role"],
                    "pythonRelativePath": str(python.relative_to(cache_root)),
                    "dependencyImportsChecked": True,
                    "portable": portable_base is not None,
+                   "networkInstallReview": {
+                       "version": 1,
+                       "approvedBeforeDownload": True,
+                   },
                    "nativeArithmeticQualified": False,
                    "externalRuntime": recipe["externalRuntime"]}
         # Keep the receipt adjacent to the environment for offline bundling.
@@ -177,6 +184,7 @@ def main() -> int:
     parser.add_argument("--cache-root", type=Path)
     parser.add_argument("--engine-root", type=Path, default=Path(__file__).resolve().parent)
     parser.add_argument("--portable-base", type=Path)
+    parser.add_argument("--network-install-reviewed", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     try:
         backend = args.probe or args.plan or args.prepare
@@ -188,7 +196,8 @@ def main() -> int:
         else:
             if args.cache_root is None:
                 raise ValueError("--cache-root is required for isolated setup")
-            result = prepare(backend, args.cache_root.resolve(), args.engine_root.resolve(), args.portable_base)
+            result = prepare(backend, args.cache_root.resolve(), args.engine_root.resolve(), args.portable_base,
+                             args.network_install_reviewed)
         print(json.dumps(result))
         return 0
     except Exception as error:

@@ -96,6 +96,50 @@ describe("isolated public accelerator dependency setup", () => {
     expect(result).not.toHaveProperty("nativeArithmeticQualified");
   });
 
+  it("reuses an owner-reviewed cache without another download", async () => {
+    const root = await fixtureRoot();
+    const digest = createHash("sha256").update(await readFile(join(engineRoot, "accelerator-sdk-manifest.json"))).digest("hex");
+    const install = join(root, `tpu-${digest.slice(0, 16)}-fixture`);
+    const python = join(install, "venv/bin/python3");
+    await mkdir(join(install, "venv/bin"), { recursive: true });
+    await writeFile(python, "fixture, never executed");
+    await writeFile(join(install, "omni-sdk-ready.json"), JSON.stringify({
+      schemaVersion: 2, recipeDigest: digest, backend: "tpu", target: "linux-x64", role: "engine-worker",
+      pythonRelativePath: `tpu-${digest.slice(0, 16)}-fixture/venv/bin/python3`, portable: false,
+      networkInstallReview: { version: 1, approvedBeforeDownload: true }
+    }));
+    const run = vi.fn<SdkCommandRunner>(async (command, args) => {
+      if (command === python && args.includes("--probe")) return checked("tpu");
+      throw new Error("Unexpected command");
+    });
+    const result = await new AcceleratorSdkProvisioner({ engineRoot, cacheRoot: root, platform: "linux", architecture: "x64", environment: {}, run }).prepare("tpu");
+    expect(result).toMatchObject({ source: "cache", pythonCommand: python, dependencyImportsChecked: true });
+    expect(run).toHaveBeenCalledOnce();
+  });
+
+  it("rejects legacy caches and owner denial before network access", async () => {
+    const root = await fixtureRoot();
+    const digest = createHash("sha256").update(await readFile(join(engineRoot, "accelerator-sdk-manifest.json"))).digest("hex");
+    const install = join(root, `tpu-${digest.slice(0, 16)}-legacy`);
+    await mkdir(join(install, "venv/bin"), { recursive: true });
+    await writeFile(join(install, "venv/bin/python3"), "legacy fixture, never executed");
+    await writeFile(join(install, "omni-sdk-ready.json"), JSON.stringify({
+      schemaVersion: 1, recipeDigest: digest, backend: "tpu", target: "linux-x64", role: "engine-worker",
+      pythonRelativePath: `tpu-${digest.slice(0, 16)}-legacy/venv/bin/python3`, portable: false
+    }));
+    const run = vi.fn<SdkCommandRunner>();
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const reviewNetworkInstall = vi.fn(async () => false);
+    await expect(new AcceleratorSdkProvisioner({ engineRoot, cacheRoot: root, platform: "linux", architecture: "x64",
+      pythonCommands: [], environment: {}, run, fetch, reviewNetworkInstall }).prepare("tpu")).rejects.toThrow("did not approve");
+    expect(reviewNetworkInstall).toHaveBeenCalledWith(expect.objectContaining({
+      backend: "tpu", packages: ["torch==2.14.0", "torch-tpu==0.2.0", "libtpu==0.0.52"],
+      packageIndexes: ["https://download.pytorch.org/whl/cpu", "https://pypi.org/simple"]
+    }), expect.any(AbortSignal));
+    expect(run).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it("publishes only a successful import-checked SDK receipt from a separate cache", async () => {
     const root = await fixtureRoot();
     const rawManifest = await readFile(join(engineRoot, "accelerator-sdk-manifest.json"));
@@ -111,16 +155,20 @@ describe("isolated public accelerator dependency setup", () => {
         await mkdir(join(root, `tpu-${digest.slice(0, 16)}-fixture`, "venv/bin"), { recursive: true });
         await writeFile(python, "fixture, never executed");
         await writeFile(join(root, `tpu-${digest.slice(0, 16)}-fixture`, "omni-sdk-ready.json"), JSON.stringify({
-          schemaVersion: 1, recipeDigest: digest, backend: "tpu", target: "linux-x64", role: "engine-worker",
-          pythonRelativePath: `tpu-${digest.slice(0, 16)}-fixture/venv/bin/python3`, portable: false
+          schemaVersion: 2, recipeDigest: digest, backend: "tpu", target: "linux-x64", role: "engine-worker",
+          pythonRelativePath: `tpu-${digest.slice(0, 16)}-fixture/venv/bin/python3`, portable: false,
+          networkInstallReview: { version: 1, approvedBeforeDownload: true }
         }));
         return checked("tpu");
       }
       throw new Error("Unexpected command");
     });
-    const result = await new AcceleratorSdkProvisioner({ engineRoot, cacheRoot: root, platform: "linux", architecture: "x64", pythonCommands: ["/fixture/base-python"], environment: { PYTHONPATH: "/must/not/inject", PIP_INDEX_URL: "https://untrusted.invalid", TORCH_NPU_FALLBACK_CPU_DISABLE: "0" }, run }).prepare("tpu");
+    const reviewNetworkInstall = vi.fn(async () => true);
+    const result = await new AcceleratorSdkProvisioner({ engineRoot, cacheRoot: root, platform: "linux", architecture: "x64", pythonCommands: ["/fixture/base-python"], environment: { PYTHONPATH: "/must/not/inject", PIP_INDEX_URL: "https://untrusted.invalid", TORCH_NPU_FALLBACK_CPU_DISABLE: "0" }, run, reviewNetworkInstall }).prepare("tpu");
     expect(result).toMatchObject({ source: "installed", pythonCommand: python });
+    expect(reviewNetworkInstall).toHaveBeenCalledOnce();
     const install = run.mock.calls.find(call => call[1].includes("--prepare"));
+    expect(install?.[1]).toContain("--network-install-reviewed");
     expect(install?.[2].environment.PYTHONPATH).toBeUndefined();
     expect(install?.[2].environment.PIP_INDEX_URL).toBeUndefined();
     expect(install?.[2].environment.TORCH_NPU_FALLBACK_CPU_DISABLE).toBe("0");
@@ -133,10 +181,12 @@ describe("isolated public accelerator dependency setup", () => {
     const install = join(root, `tpu-${digest.slice(0, 16)}-fixture`);
     await mkdir(install);
     await symlink(process.execPath, join(install, "python"));
-    await writeFile(join(install, "omni-sdk-ready.json"), JSON.stringify({ schemaVersion: 1, recipeDigest: digest, backend: "tpu", target: "linux-x64", role: "engine-worker", pythonRelativePath: `tpu-${digest.slice(0, 16)}-fixture/python` }));
+    await writeFile(join(install, "omni-sdk-ready.json"), JSON.stringify({ schemaVersion: 2, recipeDigest: digest, backend: "tpu", target: "linux-x64", role: "engine-worker",
+      pythonRelativePath: `tpu-${digest.slice(0, 16)}-fixture/python`, networkInstallReview: { version: 1, approvedBeforeDownload: true } }));
     const run = vi.fn<SdkCommandRunner>(async () => { throw new Error("Fixture ends before setup"); });
     const fetch = vi.fn<typeof globalThis.fetch>(async () => { throw new Error("Fixture no network"); });
-    await expect(new AcceleratorSdkProvisioner({ engineRoot, cacheRoot: root, platform: "linux", architecture: "x64", pythonCommands: [], environment: {}, run, fetch, readDisk: async () => ({ diskTotalBytes: 1e12, diskFreeBytes: 1e12 }) }).prepare("tpu")).rejects.toThrow("Fixture no network");
+    await expect(new AcceleratorSdkProvisioner({ engineRoot, cacheRoot: root, platform: "linux", architecture: "x64", pythonCommands: [], environment: {}, run, fetch,
+      reviewNetworkInstall: async () => true, readDisk: async () => ({ diskTotalBytes: 1e12, diskFreeBytes: 1e12 }) }).prepare("tpu")).rejects.toThrow("Fixture no network");
     expect(run.mock.calls.some(call => call[0] === join(install, "python"))).toBe(false);
   });
 

@@ -27,6 +27,8 @@ interface SdkRecipe {
   role: "engine-worker";
   targets: string[];
   pythonMinor: string;
+  torchVersion: string;
+  packages: string[];
   publicEnvironmentRedistributable: boolean;
   vendorAccessUrl: string;
   vendorLicenseUrl: string;
@@ -44,6 +46,14 @@ export interface SdkCommandOptions {
   timeoutMs: number;
 }
 export type SdkCommandRunner = (command: string, args: string[], options: SdkCommandOptions) => Promise<string>;
+export interface AcceleratorSdkNetworkInstallReview {
+  backend: AcceleratorSdkBackend;
+  recipeId: string;
+  packages: readonly string[];
+  packageIndexes: readonly string[];
+  vendorAccessUrl: string;
+  vendorLicenseUrl: string;
+}
 export interface AcceleratorSdkProvisionerOptions {
   engineRoot: string;
   cacheRoot?: string;
@@ -55,6 +65,7 @@ export interface AcceleratorSdkProvisionerOptions {
   fetch?: typeof globalThis.fetch;
   readDisk?: DiskSpaceReader;
   run?: SdkCommandRunner;
+  reviewNetworkInstall?: (review: Readonly<AcceleratorSdkNetworkInstallReview>, signal?: AbortSignal) => Promise<boolean>;
   onProgress?: (progress: AcceleratorSdkProgress) => void;
 }
 
@@ -304,7 +315,11 @@ export class AcceleratorSdkProvisioner {
         const metadata = await lstat(installRoot);
         if (!metadata.isDirectory() || metadata.isSymbolicLink()) continue;
         const receipt = JSON.parse(await readFile(join(installRoot, "omni-sdk-ready.json"), "utf8")) as Record<string, unknown>;
-        if (receipt.schemaVersion !== 1 || receipt.recipeDigest !== digest || receipt.backend !== backend ||
+        const review = receipt.networkInstallReview;
+        if (receipt.schemaVersion !== 2 || !review || typeof review !== "object" || Array.isArray(review) ||
+          (review as Record<string, unknown>).version !== 1 ||
+          (review as Record<string, unknown>).approvedBeforeDownload !== true ||
+          receipt.recipeDigest !== digest || receipt.backend !== backend ||
           receipt.target !== this.target || receipt.role !== RECIPES[backend].role ||
           typeof receipt.pythonRelativePath !== "string" || (source === "bundled" && receipt.portable !== true)) continue;
         const python = resolve(root, receipt.pythonRelativePath);
@@ -313,6 +328,28 @@ export class AcceleratorSdkProvisioner {
       } catch { abortIfNeeded(signal); /* Incomplete or stale SDKs never become ready. */ }
     }
     return undefined;
+  }
+
+  private async requireNetworkInstallReview(backend: AcceleratorSdkBackend, signal?: AbortSignal): Promise<void> {
+    const reviewer = this.options.reviewNetworkInstall;
+    if (!reviewer) {
+      throw new AcceleratorSdkUnavailableError(backend,
+        "Downloading executable SDK packages requires an explicit owner review. Existing and bundled runtimes remain available.");
+    }
+    const recipe = RECIPES[backend];
+    const approved = await reviewer(Object.freeze({
+      backend,
+      recipeId: recipe.id,
+      packages: Object.freeze([`torch==${recipe.torchVersion}`, ...recipe.packages]),
+      packageIndexes: Object.freeze(["https://download.pytorch.org/whl/cpu", "https://pypi.org/simple"]),
+      vendorAccessUrl: recipe.vendorAccessUrl,
+      vendorLicenseUrl: recipe.vendorLicenseUrl
+    }), signal);
+    abortIfNeeded(signal);
+    if (approved !== true) {
+      throw new AcceleratorSdkUnavailableError(backend,
+        "The owner did not approve downloading and importing executable SDK packages. The existing worker is unchanged.");
+    }
   }
 
   private async prepareOwned(backend: AcceleratorSdkBackend, signal?: AbortSignal): Promise<PreparedAcceleratorSdk> {
@@ -334,10 +371,11 @@ export class AcceleratorSdkProvisioner {
       const recipe = RECIPES[backend];
       throw new AcceleratorSdkUnavailableError(backend, `The matching Ascend CANN runtime/driver is not installed. Omni does not redistribute these vendor packages. Official setup: ${recipe.vendorAccessUrl}`);
     }
+    await this.requireNetworkInstallReview(backend, signal);
     const python = await this.basePython(backend, vendor.environment, signal);
     this.progress(backend, "installing", "Installing public SDK packages into a separate app-owned environment.");
     const output = JSON.parse(await this.run(python, ["-I", join(this.options.engineRoot, "setup_accelerator_sdk.py"),
-      "--prepare", backend, "--cache-root", this.cacheRoot, "--engine-root", this.options.engineRoot],
+      "--prepare", backend, "--network-install-reviewed", "--cache-root", this.cacheRoot, "--engine-root", this.options.engineRoot],
     { signal, environment: vendor.environment, timeoutMs: 45 * 60_000 })) as Record<string, unknown>;
     abortIfNeeded(signal);
     const prepared = await this.cached(backend, this.cacheRoot, vendor.environment, "cache", signal);
@@ -432,10 +470,11 @@ export class AcceleratorSdkProvisioner {
     }
     const vendor = await this.vendorEnvironment(backend);
     if (!vendor.available) throw new AcceleratorSdkUnavailableError(backend, `A matching vendor SDK is required on the packaging host to verify imports; it will not be bundled. ${RECIPES[backend].vendorAccessUrl}`);
+    await this.requireNetworkInstallReview(backend, signal);
     const python = await this.basePython(backend, vendor.environment, signal, true);
     const base = dirname(dirname(python));
     await this.run(python, ["-I", join(this.options.engineRoot, "setup_accelerator_sdk.py"), "--prepare", backend,
-      "--cache-root", resolve(outputRoot), "--engine-root", this.options.engineRoot, "--portable-base", base],
+      "--network-install-reviewed", "--cache-root", resolve(outputRoot), "--engine-root", this.options.engineRoot, "--portable-base", base],
     { signal, environment: vendor.environment, timeoutMs: 45 * 60_000 });
     const prepared = await this.cached(backend, resolve(outputRoot), vendor.environment, "bundled", signal);
     if (!prepared) throw new Error("Portable SDK public environment did not produce a verified receipt.");

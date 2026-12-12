@@ -7,7 +7,8 @@ accelerator's arithmetic.
 Your existing CPU, CUDA or Metal runtime stays unchanged. A selected local
 accelerator runtime is prepared in a separate app-owned cache and selected only
 on a new, unloaded worker launch. Recognized Linux accelerator hardware starts
-public dependency preparation automatically in the background. On a known
+an owner review for public dependency preparation in the background; declining
+keeps the existing runtime and performs no download. On a known
 NPU-only or TPU-only host, the first new worker can select that runtime
 automatically. An explicit Python/backend choice, known CUDA/AMD/Intel GPU, or
 ambiguous mixed-vendor host preserves the existing runtime and requires an
@@ -17,7 +18,7 @@ discovery.
 
 ## Public packages and vendor runtimes
 
-| Selected runtime | Automatically prepared public dependencies | Separate requirements |
+| Selected runtime | Owner-reviewed public dependencies | Separate requirements |
 | --- | --- | --- |
 | Ascend NPU, Linux x64/arm64 | Python 3.11, CPU Torch 2.14.0, TorchNPU 2.14.0 and Omni's engine dependencies | A matching Ascend driver and CANN 9.2.x |
 | Google TPU, Linux x64 | Python 3.11, CPU Torch 2.14.0, TorchTPU 0.2.0, libtpu 0.0.52 and Omni's engine dependencies | An assigned compatible TPU and host driver; libtpu has Google Cloud Platform terms |
@@ -52,6 +53,14 @@ unavailable, Omni downloads a size- and SHA-256-pinned
 release from its upstream GitHub release hosts. It does not use a frozen
 PyInstaller worker as `python -m venv` or inject SDK packages with `PYTHONPATH`.
 
+The accelerator wheels are version-pinned but are not yet independently
+SHA-256-locked as a complete target-specific dependency closure. Before the
+first network install, Studio lists the recipe, top-level packages, indexes and
+this executable supply-chain risk in a fail-closed owner dialog. Only a receipt
+created after that review is reusable; older cache receipts are ignored. A
+declined or unavailable review leaves existing, bundled and user-managed
+runtimes available without contacting a package index.
+
 Missing vendor runtimes produce their official setup link. Omni does not bypass
 customer access, invoke a guessed installer or claim that public wrappers alone
 are a working native backend. Huawei's CANN license restricts standalone
@@ -68,8 +77,11 @@ source checkout. Public Python/SDK payloads can also be prepared on a matching
 Linux packaging host:
 
 ```sh
-node scripts/bundle-accelerator-sdk.mjs npu
+node scripts/bundle-accelerator-sdk.mjs npu --review-network-install
 ```
+
+The required flag is the packaging owner's explicit acknowledgement of the same
+unhashed executable-wheel risk printed by the command.
 
 This optional command creates a relocatable public dependency environment under
 `engine/accelerator-sdks/`, already included by the existing engine resource rule.
