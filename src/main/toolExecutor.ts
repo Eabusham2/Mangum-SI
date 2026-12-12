@@ -235,6 +235,71 @@ const SOURCE_EDIT_PROTECTED_SEGMENTS = new Set([
   "scripts"
 ]);
 
+interface BrowserRequestPolicy {
+  readonly validate: (url: URL) => Promise<void>;
+}
+
+interface BrowserSessionPolicyState {
+  readonly policies: Map<number, BrowserRequestPolicy>;
+}
+
+const browserSessionPolicyStates = new WeakMap<
+  Electron.Session,
+  BrowserSessionPolicyState
+>();
+
+function registerBrowserRequestPolicy(
+  requestSession: Electron.Session,
+  webContentsId: number,
+  validate: BrowserRequestPolicy["validate"]
+): () => void {
+  let state = browserSessionPolicyStates.get(requestSession);
+  if (!state) {
+    const policies = new Map<number, BrowserRequestPolicy>();
+    state = { policies };
+    browserSessionPolicyStates.set(requestSession, state);
+    // Electron permits one onBeforeRequest listener per Session. Keep this
+    // dispatcher for the Session lifetime so one task cannot replace or clear
+    // another live task's network boundary.
+    requestSession.webRequest.onBeforeRequest((details, callback) => {
+      const policy = policies.get(details.webContentsId ?? -1);
+      if (!policy) {
+        callback({ cancel: true });
+        return;
+      }
+      let url: URL;
+      try {
+        url = new URL(details.url);
+      } catch {
+        callback({ cancel: true });
+        return;
+      }
+      if (["data:", "blob:", "about:"].includes(url.protocol)) {
+        callback({ cancel: false });
+        return;
+      }
+      const validation =
+        url.protocol === "wss:"
+          ? new URL(`https://${url.host}${url.pathname}${url.search}`)
+          : url;
+      void policy.validate(validation).then(
+        () => callback({ cancel: false }),
+        () => callback({ cancel: true })
+      );
+    });
+  }
+  const policy = Object.freeze({ validate });
+  state.policies.set(webContentsId, policy);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    if (state?.policies.get(webContentsId) === policy) {
+      state.policies.delete(webContentsId);
+    }
+  };
+}
+
 interface Approval {
   brainId: string;
   requestId: string;
@@ -2630,30 +2695,14 @@ export class ToolExecutor {
       }
     });
     const requestSession = browser.webContents.session;
-    requestSession.webRequest.onBeforeRequest((details, callback) => {
-      let url: URL;
-      try {
-        url = new URL(details.url);
-      } catch {
-        callback({ cancel: true });
-        return;
-      }
-      if (["data:", "blob:", "about:"].includes(url.protocol)) {
-        callback({ cancel: false });
-        return;
-      }
-      const validation =
-        url.protocol === "wss:"
-          ? new URL(`https://${url.host}${url.pathname}${url.search}`)
-          : url;
-      void (async () => {
+    const removeRequestPolicy = registerBrowserRequestPolicy(
+      requestSession,
+      browser.webContents.id,
+      async (validation) => {
         await assertSafeRemoteUrl(validation);
         if (learningContext && !webUrlWithinScope(validation, (await learningContext.policy()).constraints)) throw new Error("Browser request is outside this learning task's scope.");
-      })().then(
-        () => callback({ cancel: false }),
-        () => callback({ cancel: true })
-      );
-    });
+      }
+    );
     requestSession.setPermissionRequestHandler((_contents, _permission, callback) => {
       callback(false);
     });
@@ -2882,9 +2931,9 @@ export class ToolExecutor {
       };
     } finally {
       signal.removeEventListener("abort", abort);
-      requestSession.webRequest.onBeforeRequest(null);
-      requestSession.removeListener("will-download", preventDownload);
       if (!browser.isDestroyed()) browser.destroy();
+      removeRequestPolicy();
+      requestSession.removeListener("will-download", preventDownload);
     }
   }
 
