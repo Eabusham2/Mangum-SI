@@ -3,6 +3,8 @@ import { createPresetConfig, type BrainConfig, type BuildResourceSelection, type
 import { DEFAULT_MINI_BPW } from "../../shared/miniBpw";
 import { Icon } from "./icons";
 import { MangumGuidanceChoice } from "./MangumGuidanceChoice";
+import { SftPicker } from "./SftPicker";
+import { clearSftBuildSelection } from "./sftDraft";
 import { MANGUM_GUIDANCE_TEXT, stageMangumGuidance } from "./mangumGuidance";
 import { mangumSetupConfig, mangumSetupRequest } from "./mangumSetup";
 import diamond from "./assets/mangum/diamond-liquid-glass.svg";
@@ -25,6 +27,7 @@ export function MangumBuildWizard({ onCancel, onCreate, permissions }: {
 }) {
   const [name, setName] = useState("Mangum");
   const [guidance, setGuidance] = useState(true);
+  const [sftSets, setSftSets] = useState<BuildResourceSelection[]>([]);
   const [plan, setPlan] = useState<WorkingMemoryResourcePlan | null>(null);
   const [checking, setChecking] = useState(Boolean(window.omni));
   const [attempt, setAttempt] = useState(0);
@@ -33,7 +36,8 @@ export function MangumBuildWizard({ onCancel, onCreate, permissions }: {
   const staged = useRef<BuildResourceSelection | null>(null);
   const inFlight = useRef(false);
   const api = window.omni;
-  const sourceBytes = guidance ? new TextEncoder().encode(MANGUM_GUIDANCE_TEXT).byteLength : 0;
+  const sourceBytes = (guidance ? new TextEncoder().encode(MANGUM_GUIDANCE_TEXT).byteLength : 0)
+    + sftSets.reduce((bytes, set) => bytes + (set.bytes ?? 0), 0);
   useEffect(() => {
     if (!api) return;
     let active = true;
@@ -56,15 +60,20 @@ export function MangumBuildWizard({ onCancel, onCreate, permissions }: {
         staged.current ??= await stageMangumGuidance(api.data);
         resources = [staged.current];
       }
+      resources.push(...sftSets);
       await onCreate(config, { architectureChoice: "basic", miniBpw: DEFAULT_MINI_BPW, hardware: "auto",
         initialTraining: resources.length > 0, personalized: false, initialResources: resources,
         modalities: { vision: true, image: true, audio: true, video: true }, tools: permissions });
+      clearSftBuildSelection(sftSets, setSftSets);
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Your SI could not be created. Your settings are kept; try again."); }
     finally { inFlight.current = false; setBuilding(false); }
   };
   return <main className="mangum-setup">
     <section className="mangum-setup__card" aria-labelledby="mangum-setup-title">
-      <button className="button button--ghost mangum-setup__back" onClick={onCancel} disabled={building}><Icon name="arrow" size={15} /> Back</button>
+      <button className="button button--ghost mangum-setup__back" onClick={() => {
+        clearSftBuildSelection(sftSets, setSftSets, api?.data.discardBuildResource);
+        onCancel();
+      }} disabled={building}><Icon name="arrow" size={15} /> Back</button>
       <img className="mangum-setup__diamond" src={diamond} alt="" />
       <p className="mangum-kicker">A little beginning. Room to grow.</p>
       <h1 id="mangum-setup-title">Meet your SI.</h1>
@@ -80,7 +89,8 @@ export function MangumBuildWizard({ onCancel, onCreate, permissions }: {
         {api && !checking ? <button type="button" disabled={building} onClick={() => setAttempt(value => value + 1)}>Check again</button> : null}
       </div>
       <MangumGuidanceChoice value={guidance} disabled={building} onChange={setGuidance} />
-      <details className="mangum-help-note"><summary>What happens next?</summary><p>Mangum starts with the small built-in learning pack, without downloading extra datasets or another AI’s weights. Setup teaches this same SI how to use its features. Afterward, you can talk, share files, and teach it about you.</p><p>Learning takes time. Actions that access your device still ask for permission; learned guidance does not replace those controls.</p></details>
+      <SftPicker phase="build" data={api?.data} disabled={building} selections={sftSets} onConfirm={setSftSets} />
+      <details className="mangum-help-note"><summary>What happens next?</summary><p>Mangum starts with its small built-in learning pack. Optional SFT sets teach it from example replies. You can also add these later under Teach.</p><p>Learning takes time. Actions that access your device still ask for permission; learned guidance does not replace those controls.</p></details>
       {error ? <p className="mangum-error" role="alert">{error}</p> : null}
       <button className="button button--primary mangum-create" disabled={!name.trim() || blocked || building} onClick={() => void create()}>
         <Icon name={building ? "pulse" : "plus"} size={18} />{building ? "Getting started…" : "Add SI"}

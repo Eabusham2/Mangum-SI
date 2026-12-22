@@ -17,6 +17,9 @@ it("offers a single simple creation action without exposing hardware/architectur
   expect(html).toContain("Meet your SI.");
   expect(html).toContain("Add SI");
   expect(html).toContain("Give your SI a name");
+  expect(html).toContain("Choose SFT sets");
+  expect(html).toContain("Supervised fine-tuning");
+  expect(html).not.toContain("Confirm SFT order");
   expect(html).toContain("Interface preview");
   expect(html).toContain('type="checkbox"');
   expect(html).toContain("checked");

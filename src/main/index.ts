@@ -1140,7 +1140,8 @@ async function bootstrap(): Promise<void> {
     resourcePlanner,
     mediaArtifacts,
     registry,
-    () => interfaceSettings.accelerationEnabled()
+    () => interfaceSettings.accelerationEnabled(),
+    join(deviceDataRoot, "staged-learning-text")
   );
   repository.attachMiniConnectedIdentityStager(input => service.stageMiniConnectedIdentity(input));
   service.setChatOutputSourceMemoryReading(outputMemoryReading);
