@@ -3,6 +3,7 @@ import { createPresetConfig, type BrainConfig, type BuildResourceSelection, type
 import { DEFAULT_MINI_BPW } from "../../shared/miniBpw";
 import { Icon } from "./icons";
 import { MangumGuidanceChoice } from "./MangumGuidanceChoice";
+import { RemoteHostingControls } from "./RemoteHostingControls";
 import { SftPicker } from "./SftPicker";
 import { clearSftBuildSelection } from "./sftDraft";
 import { MANGUM_GUIDANCE_TEXT, stageMangumGuidance } from "./mangumGuidance";
@@ -88,6 +89,10 @@ export function MangumBuildWizard({ onCancel, onCreate, permissions }: {
             ? "Memory, storage and processing are configured automatically." : plan?.blockers.join(" ") || "Use Check again after freeing memory or storage."}</span></div>
         {api && !checking ? <button type="button" disabled={building} onClick={() => setAttempt(value => value + 1)}>Check again</button> : null}
       </div>
+      {api?.remoteHosting ? <details className="mangum-help-note">
+        <summary>Use a server or Modal GPU</summary>
+        <RemoteHostingControls page="build" disabled={building} />
+      </details> : null}
       <MangumGuidanceChoice value={guidance} disabled={building} onChange={setGuidance} />
       <SftPicker phase="build" data={api?.data} disabled={building} selections={sftSets} onConfirm={setSftSets} />
       <details className="mangum-help-note"><summary>What happens next?</summary><p>Mangum starts with its small built-in learning pack. Optional SFT sets teach it from example replies. You can also add these later under Teach.</p><p>Learning takes time. Actions that access your device still ask for permission; learned guidance does not replace those controls.</p></details>
