@@ -34,7 +34,7 @@ export function SftPicker(props: PickerProps) {
     <div className="sft-picker__intro">
       <div><strong>Supervised fine-tuning (SFT)</strong>
         <p>{!available ? "Available in the desktop app." : props.phase === "build"
-          ? "Optional. Practice replies after initial datasets and before final replay."
+          ? "Optional. Practice replies after Mangum’s built-in examples."
           : "Teach this SI from example replies in the order you choose."}</p>
       </div>
       <button type="button" className="button button--secondary" aria-haspopup="dialog"
@@ -119,7 +119,7 @@ function SftDialog(props: PickerProps & { release(ids: string[]): void; onClose(
       </header>
       <div className="onboarding-body">
         <p id={description}>Only assistant replies are training targets. Prompts provide context. {props.phase === "build"
-          ? "Build runs these sets after your initial datasets and before final replay."
+          ? "Mangum runs these sets after the built-in examples, then tunes tool choices."
           : "Confirm to update this SI in a separate learning task. Your Teach draft stays unchanged."}</p>
         <div className="sft-dialog__catalog">
           {SFT_CATALOG.map(set => <button key={set.id} type="button" disabled={locked || Boolean(set.download && sampleSelected)}
